@@ -37,7 +37,10 @@ class _SceneCatalogRepository implements CatalogRepository {
         key: 'category_dim_theme',
         name: '全部主题',
         options: comic
-            ? const <(String, String)>[('冒险', 'cate_6003')]
+            ? const <(String, String)>[
+                ('动作', 'cate_9281'),
+                ('冒险', 'cate_6003'),
+              ]
             : const <(String, String)>[('冒险', 'cate_9163')],
       ),
     ];
@@ -113,6 +116,14 @@ void main() {
     expect(repo.filters.last, <String, List<String>>{
       'genre': <String>['comic_series'],
       'category_dim_theme': <String>['cate_6003'],
+    });
+
+    // 组内单选：改选「动作」只替换主题，不会和「冒险」求并集。
+    await tester.tap(_chip('动作'));
+    await tester.pumpAndSettle();
+    expect(repo.filters.last, <String, List<String>>{
+      'genre': <String>['comic_series'],
+      'category_dim_theme': <String>['cate_9281'],
     });
     expect(tester.takeException(), isNull);
   });

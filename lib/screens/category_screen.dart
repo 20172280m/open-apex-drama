@@ -26,7 +26,8 @@ class CategoryScreen extends ConsumerStatefulWidget {
 class _CategoryScreenState extends ConsumerState<CategoryScreen> {
   /// 筛选行收纳：默认只露出第一组（体裁），其余收起、可一键展开。
   bool _filtersExpanded = false;
-  /// 各筛选组选中的 value 集合；缺失或为空表示该组停留在「全部」（第一项）。
+  /// 各筛选组选中的 value：每组单选，至多一个；缺失或为空表示停留在
+  /// 「全部」（第一项）。多选求并集不符合红果客户端的交互。
   final Map<String, Set<String>> _selected = <String, Set<String>>{};
   /// 「加载更多」追加的后续页（firstPage 由 filterResultProvider 缓存）。
   List<Drama> _more = const <Drama>[];
@@ -175,25 +176,8 @@ class _CategoryScreenState extends ConsumerState<CategoryScreen> {
       if (index == 0 || value.isEmpty) {
         _selected.remove(group.key);
       } else {
-        final Set<String> values = _selected.putIfAbsent(
-          group.key,
-          () => <String>{},
-        );
-        if (group.key == 'genre' && _kSceneGenres.contains(value)) {
-          // 体裁单选：漫剧 / AI剧 各自是独立 scene，不能和其他体裁叠加。
-          if (values.length == 1 && values.contains(value)) {
-            values.remove(value);
-          } else {
-            values
-              ..clear()
-              ..add(value);
-          }
-        } else if (!values.add(value)) {
-          values.remove(value);
-        }
-        if (values.isEmpty) {
-          _selected.remove(group.key);
-        }
+        // 组内单选：点其他项直接替换，重复点已选项保持选中（取消走「全部」）。
+        _selected[group.key] = <String>{value};
       }
       // scene 变了：其余组的值是旧 scene 的选项 id，继续留着只会筛出空结果。
       if (_scene() != sceneBefore) {
