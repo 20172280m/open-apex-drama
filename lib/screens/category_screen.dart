@@ -37,6 +37,31 @@ class _CategoryScreenState extends ConsumerState<CategoryScreen> {
   bool _loadingMore = false;
   /// 递增代数：切换筛选条件后，旧「加载更多」请求的结果一律作废。
   int _pagingGeneration = 0;
+  /// 最近一次加载成功的面板：切 scene 时新面板还在路上，先用它渲染标题，
+  /// 避免结果区标题闪回「全部」。
+  List<FilterGroupData>? _lastGroups;
+
+  /// 体裁 scene：default / comic_series / ai_series。
+  ///
+  /// 面板选项和筛选值都按 scene 分组，真人剧与「全部」共用 default scene。
+  static const Set<String> _kSceneGenres = <String>{
+    'short_play',
+    'comic_series',
+    'ai_series',
+  };
+
+  /// 当前选择对应的 scene；多选或非体裁值一律按 default 处理。
+  String _scene() {
+    final Set<String>? genres = _selected['genre'];
+    if (genres == null || genres.length != 1) {
+      return '';
+    }
+    final String genre = genres.first;
+    if (!_kSceneGenres.contains(genre) || genre == 'short_play') {
+      return '';
+    }
+    return genre;
+  }
 
   /// 追加页 + 首页合并后的列表（追加页过期时只展示首页）。
   List<Drama> _mergedDramas(DramaPage? firstPage, String selectionsKey) {
@@ -145,37 +170,54 @@ class _CategoryScreenState extends ConsumerState<CategoryScreen> {
     final String value = options[index].$2;
     setState(() {
       _resetPaging();
+      final String sceneBefore = _scene();
       // 每组第一项是「全部」（value 为空）：点击即回到该组不筛选的状态。
       if (index == 0 || value.isEmpty) {
         _selected.remove(group.key);
-        return;
+      } else {
+        final Set<String> values = _selected.putIfAbsent(
+          group.key,
+          () => <String>{},
+        );
+        if (group.key == 'genre' && _kSceneGenres.contains(value)) {
+          // 体裁单选：漫剧 / AI剧 各自是独立 scene，不能和其他体裁叠加。
+          if (values.length == 1 && values.contains(value)) {
+            values.remove(value);
+          } else {
+            values
+              ..clear()
+              ..add(value);
+          }
+        } else if (!values.add(value)) {
+          values.remove(value);
+        }
+        if (values.isEmpty) {
+          _selected.remove(group.key);
+        }
       }
-      final Set<String> values = _selected.putIfAbsent(
-        group.key,
-        () => <String>{},
-      );
-      if (!values.add(value)) {
-        values.remove(value);
-      }
-      if (values.isEmpty) {
-        _selected.remove(group.key);
+      // scene 变了：其余组的值是旧 scene 的选项 id，继续留着只会筛出空结果。
+      if (_scene() != sceneBefore) {
+        _selected.removeWhere((String key, Set<String> _) => key != 'genre');
       }
     });
   }
 
   /// 缓存键格式 `key=v1,v2;key2=v3`：组内 value 与组间 key 均按字典序排序，
   /// 相同选择无论点选先后都命中同一条缓存；全部不筛选时为空字符串。
-  String _selectionsKey(List<FilterGroupData> groups) {
+  ///
+  /// 直接从当前选择生成，不依赖面板组：面板按 scene 异步切换时也不会
+  /// 把已选的体裁丢掉。
+  String _selectionsKey() {
     final List<String> pairs = <String>[];
-    for (final FilterGroupData group in groups) {
-      final List<String> values = (_selected[group.key] ?? const <String>{})
+    for (final MapEntry<String, Set<String>> entry in _selected.entries) {
+      final List<String> values = entry.value
           .where((String value) => value.isNotEmpty)
           .toList()
         ..sort();
       if (values.isEmpty) {
         continue;
       }
-      pairs.add('${group.key}=${values.join(',')}');
+      pairs.add('${entry.key}=${values.join(',')}');
     }
     pairs.sort();
     return pairs.join(';');
@@ -209,11 +251,16 @@ class _CategoryScreenState extends ConsumerState<CategoryScreen> {
         (gridAreaWidth - (dramaColumns - 1) * 11) / dramaColumns;
     final double dramaExtent = dramaWidth * 4 / 3 + 62;
 
+    // 面板随体裁 scene 切换；新面板未到时沿用上一次的面板渲染标题。
     final AsyncValue<List<FilterGroupData>> panelAsync = ref.watch(
-      filterPanelProvider,
+      filterPanelProvider(_scene()),
     );
-    final List<FilterGroupData>? groups = panelAsync.value;
-    final String selectionsKey = groups == null ? '' : _selectionsKey(groups);
+    final List<FilterGroupData>? panelGroups = panelAsync.value;
+    if (panelGroups != null) {
+      _lastGroups = panelGroups;
+    }
+    final List<FilterGroupData>? groups = panelGroups ?? _lastGroups;
+    final String selectionsKey = _selectionsKey();
     final bool showingAll = selectionsKey.isEmpty;
 
     // 全部/筛选统一走筛选接口：空 selections 即全量真实短剧列表。
@@ -287,7 +334,11 @@ class _CategoryScreenState extends ConsumerState<CategoryScreen> {
       else if (resultAsync.hasError && dramas.isEmpty)
         SliverToBoxAdapter(
           child: _LoadError(
-            message: '筛选结果加载失败，请检查网络后重试',
+            // 按错误码取文案：网络故障才引导检查网络，内容类错误不误导用户。
+            message: switch (resultAsync.error) {
+              final ApiException error => error.userMessage,
+              _ => '筛选结果加载失败，请稍后重试',
+            },
             onRetry: () => ref.invalidate(filterResultProvider(selectionsKey)),
           ),
         )
@@ -508,7 +559,7 @@ class _CategoryScreenState extends ConsumerState<CategoryScreen> {
       ),
       error: (Object _, StackTrace _) => _LoadError(
         message: '筛选项加载失败',
-        onRetry: () => ref.invalidate(filterPanelProvider),
+        onRetry: () => ref.invalidate(filterPanelProvider(_scene())),
       ),
     );
   }
@@ -627,7 +678,7 @@ class _CategoryScreenState extends ConsumerState<CategoryScreen> {
       loading: () => const _PanelSkeleton(),
       error: (Object error, StackTrace stackTrace) => _LoadError(
         message: '筛选面板加载失败，请检查网络后重试',
-        onRetry: () => ref.invalidate(filterPanelProvider),
+        onRetry: () => ref.invalidate(filterPanelProvider(_scene())),
       ),
     );
   }
