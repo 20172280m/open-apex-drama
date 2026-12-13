@@ -1,6 +1,9 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../app_state/category_prefs.dart';
 import '../data/remote/openhongguo_service.dart';
 import '../models/catalog.dart';
 import '../models/drama.dart';
@@ -42,26 +45,39 @@ class _CategoryScreenState extends ConsumerState<CategoryScreen> {
   /// 避免结果区标题闪回「全部」。
   List<FilterGroupData>? _lastGroups;
 
-  /// 体裁 scene：default / comic_series / ai_series。
-  ///
-  /// 面板选项和筛选值都按 scene 分组，真人剧与「全部」共用 default scene。
-  static const Set<String> _kSceneGenres = <String>{
+  /// 当前选中的体裁值：`short_play` / `comic_series` / `ai_series`，空为「全部」。
+  String _genreValue() {
+    final Set<String>? genres = _selected['genre'];
+    if (genres == null || genres.length != 1) {
+      return '';
+    }
+    return genres.first;
+  }
+
+  /// 合法的体裁值；恢复偏好与切 scene 都以此为准。
+  static const Set<String> _kGenreValues = <String>{
     'short_play',
     'comic_series',
     'ai_series',
   };
 
-  /// 当前选择对应的 scene；多选或非体裁值一律按 default 处理。
+  /// 体裁对应的 scene：真人剧与「全部」共用 default scene。
   String _scene() {
-    final Set<String>? genres = _selected['genre'];
-    if (genres == null || genres.length != 1) {
-      return '';
+    final String genre = _genreValue();
+    if (genre == 'comic_series' || genre == 'ai_series') {
+      return genre;
     }
-    final String genre = genres.first;
-    if (!_kSceneGenres.contains(genre) || genre == 'short_play') {
-      return '';
+    return '';
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    // 恢复上次选的体裁：漫剧 / AI剧 是独立 scene，面板与筛选值都要跟着走。
+    final String genre = categoryGenreNotifier.value;
+    if (_kGenreValues.contains(genre)) {
+      _selected['genre'] = <String>{genre};
     }
-    return genre;
   }
 
   /// 追加页 + 首页合并后的列表（追加页过期时只展示首页）。
@@ -192,6 +208,10 @@ class _CategoryScreenState extends ConsumerState<CategoryScreen> {
       // scene 变了：其余组的值是旧 scene 的选项 id，继续留着只会筛出空结果。
       if (_scene() != sceneBefore) {
         _selected.removeWhere((String key, Set<String> _) => key != 'genre');
+      }
+      // 体裁是跨会话偏好：下次打开分类页仍停在同一 scene。
+      if (group.key == 'genre') {
+        unawaited(saveCategoryGenre(_genreValue()));
       }
     });
   }
@@ -348,6 +368,7 @@ class _CategoryScreenState extends ConsumerState<CategoryScreen> {
               onAction: () => setState(() {
                 _resetPaging();
                 _selected.clear();
+                unawaited(saveCategoryGenre(''));
               }),
             ),
           ),

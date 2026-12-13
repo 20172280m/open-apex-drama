@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:apexduanju/app_state/category_prefs.dart';
 import 'package:apexduanju/data/remote/openhongguo_service.dart';
 import 'package:apexduanju/data/repository/repositories.dart';
 import 'package:apexduanju/models/catalog.dart';
@@ -92,6 +94,33 @@ Finder _chip(String label) => find.descendant(
 );
 
 void main() {
+  setUp(() {
+    // 体裁偏好是全局 notifier，用例之间必须复位，避免互相污染。
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    categoryGenreNotifier.value = '';
+  });
+
+  test('体裁偏好落盘并在启动时恢复', () async {
+    await saveCategoryGenre('comic_series');
+    expect(categoryGenreNotifier.value, 'comic_series');
+    // 模拟重启：内存值清空后从 SharedPreferences 读回。
+    categoryGenreNotifier.value = '';
+    await loadCategoryPrefs();
+    expect(categoryGenreNotifier.value, 'comic_series');
+  });
+
+  testWidgets('启动时恢复上次选的体裁（漫剧）', (WidgetTester tester) async {
+    categoryGenreNotifier.value = 'comic_series';
+    final _SceneCatalogRepository repo = _SceneCatalogRepository();
+    await _pumpCategory(tester, repo);
+
+    // 直接按 comic scene 拉面板与筛选结果，不需要用户再点一次。
+    expect(repo.panelGenres, contains('comic_series'));
+    expect(repo.filters.last, <String, List<String>>{
+      'genre': <String>['comic_series'],
+    });
+  });
+
   testWidgets('切到漫剧时按 scene 重取面板并丢弃旧主题', (WidgetTester tester) async {
     final _SceneCatalogRepository repo = _SceneCatalogRepository();
     await _pumpCategory(tester, repo);
@@ -148,6 +177,8 @@ void main() {
     expect(repo.filters.last, <String, List<String>>{
       'genre': <String>['comic_series'],
     });
+    // 体裁立即写入跨会话偏好。
+    expect(categoryGenreNotifier.value, 'comic_series');
 
     // 主题下拉里选漫剧 scene 的冒险。
     await tester.tap(
