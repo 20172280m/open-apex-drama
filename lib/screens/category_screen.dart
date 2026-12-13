@@ -167,6 +167,16 @@ class _CategoryScreenState extends ConsumerState<CategoryScreen> {
     return values.contains(options[index].$2);
   }
 
+  /// 该组当前选中的 value（单选）；未选中时为空串，即「全部」。
+  String _selectedValue(FilterGroupData group) {
+    for (final String value in _selected[group.key] ?? const <String>{}) {
+      if (value.isNotEmpty) {
+        return value;
+      }
+    }
+    return '';
+  }
+
   void _toggle(FilterGroupData group, List<(String, String)> options, int index) {
     final String value = options[index].$2;
     setState(() {
@@ -481,7 +491,7 @@ class _CategoryScreenState extends ConsumerState<CategoryScreen> {
     );
   }
 
-  /// 桌面端左侧固定筛选面板：所有筛选组直接平铺展开，鼠标一键勾选。
+  /// 桌面端左侧筛选面板：每组一个下拉单选，所有组一屏放下、不用滚动。
   Widget _buildDesktopSidebarPanel(
     BuildContext context,
     AsyncValue<List<FilterGroupData>> panelAsync,
@@ -495,40 +505,26 @@ class _CategoryScreenState extends ConsumerState<CategoryScreen> {
             if (group.options.isNotEmpty) group,
         ];
         return Container(
-          padding: const EdgeInsets.all(14),
+          padding: const EdgeInsets.all(12),
           decoration: BoxDecoration(
             color: colors.surface,
             borderRadius: BorderRadius.circular(14),
             border: Border.all(color: colors.hairline, width: 0.8),
           ),
           child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
               for (int g = 0; g < rows.length; g++) ...<Widget>[
-                if (g > 0) const SizedBox(height: 14),
-                Text(
-                  rows[g].name,
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                    color: colors.textSecondary,
-                  ),
-                ),
-                const SizedBox(height: 8),
+                if (g > 0) const SizedBox(height: 8),
                 Builder(
                   builder: (BuildContext context) {
                     final List<(String, String)> options = _optionsFor(rows[g]);
-                    return Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
-                      children: <Widget>[
-                        for (int i = 0; i < options.length; i++)
-                          SoftChip(
-                            label: options[i].$1,
-                            selected: _isSelected(rows[g], options, i),
-                            onTap: () => _toggle(rows[g], options, i),
-                          ),
-                      ],
+                    return _FilterSelect(
+                      group: rows[g],
+                      options: options,
+                      value: _selectedValue(rows[g]),
+                      onSelected: (int index) =>
+                          _toggle(rows[g], options, index),
                     );
                   },
                 ),
@@ -754,6 +750,120 @@ class _SkeletonCard extends StatelessWidget {
           ),
         ),
       ],
+    );
+  }
+}
+
+/// 桌面端筛选组：一行下拉单选（组名 + 当前值），点开是选项菜单。
+///
+/// 用下拉而不是横排 chips，是为了让 8 个筛选组一屏放下，不再需要滚动。
+class _FilterSelect extends StatelessWidget {
+  const _FilterSelect({
+    required this.group,
+    required this.options,
+    required this.value,
+    required this.onSelected,
+  });
+
+  final FilterGroupData group;
+
+  /// 已含「全部」的选项列表（首项 value 为空）。
+  final List<(String, String)> options;
+
+  /// 当前选中的 value；空串即「全部」。
+  final String value;
+
+  /// 回调拿到的是 [options] 里的下标，与 `_toggle` 的参数对齐。
+  final ValueChanged<int> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final AppColors colors = context.colors;
+    final int selected = options.indexWhere(
+      ((String, String) option) => option.$2 == value,
+    );
+    final int index = selected < 0 ? 0 : selected;
+    return PopupMenuButton<int>(
+      key: ValueKey<String>('filter-select-${group.key}'),
+      tooltip: group.name,
+      position: PopupMenuPosition.under,
+      color: colors.surface,
+      elevation: 8,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: colors.hairline, width: 0.8),
+      ),
+      onSelected: onSelected,
+      itemBuilder: (BuildContext context) => <PopupMenuEntry<int>>[
+        for (int i = 0; i < options.length; i++)
+          PopupMenuItem<int>(
+            key: ValueKey<String>('filter-option-${group.key}-${options[i].$2}'),
+            value: i,
+            height: 38,
+            child: Row(
+              children: <Widget>[
+                Expanded(
+                  child: Text(
+                    options[i].$1,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      height: 1.2,
+                      fontWeight: i == index ? FontWeight.w700 : FontWeight.w500,
+                      color: i == index ? colors.brand : colors.textPrimary,
+                    ),
+                  ),
+                ),
+                if (i == index)
+                  Icon(Icons.check_rounded, size: 15, color: colors.brand),
+              ],
+            ),
+          ),
+      ],
+      child: Container(
+        height: 36,
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        decoration: BoxDecoration(
+          color: colors.surfaceMuted,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: colors.hairline, width: 0.8),
+        ),
+        child: Row(
+          children: <Widget>[
+            Text(
+              group.name,
+              style: TextStyle(
+                fontSize: 11,
+                height: 1.2,
+                fontWeight: FontWeight.w600,
+                color: colors.textTertiary,
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                options[index].$1,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.right,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  height: 1.2,
+                  fontWeight: FontWeight.w600,
+                  color: colors.textPrimary,
+                ),
+              ),
+            ),
+            const SizedBox(width: 4),
+            Icon(
+              Icons.keyboard_arrow_down_rounded,
+              size: 18,
+              color: colors.textTertiary,
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

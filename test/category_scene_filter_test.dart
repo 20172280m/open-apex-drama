@@ -66,9 +66,10 @@ class _SceneCatalogRepository implements CatalogRepository {
 
 Future<void> _pumpCategory(
   WidgetTester tester,
-  CatalogRepository repository,
-) async {
-  tester.view.physicalSize = const Size(390, 844);
+  CatalogRepository repository, {
+  Size size = const Size(390, 844),
+}) async {
+  tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
   await tester.pumpWidget(
@@ -124,6 +125,42 @@ void main() {
     expect(repo.filters.last, <String, List<String>>{
       'genre': <String>['comic_series'],
       'category_dim_theme': <String>['cate_9281'],
+    });
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('桌面端每组是下拉单选，切体裁后主题也是单选', (WidgetTester tester) async {
+    final _SceneCatalogRepository repo = _SceneCatalogRepository();
+    await _pumpCategory(tester, repo, size: const Size(1064, 681));
+
+    // 桌面侧栏：每组一个下拉，不再平铺 chips。
+    expect(find.byKey(const ValueKey<String>('filter-select-genre')),
+        findsOneWidget);
+    expect(find.byType(SoftChip), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey<String>('filter-select-genre')));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(const ValueKey<String>('filter-option-genre-comic_series')),
+    );
+    await tester.pumpAndSettle();
+    expect(repo.panelGenres, contains('comic_series'));
+    expect(repo.filters.last, <String, List<String>>{
+      'genre': <String>['comic_series'],
+    });
+
+    // 主题下拉里选漫剧 scene 的冒险。
+    await tester.tap(
+      find.byKey(const ValueKey<String>('filter-select-category_dim_theme')),
+    );
+    await tester.pumpAndSettle();
+    await tester
+        .tap(find.byKey(const ValueKey<String>(
+            'filter-option-category_dim_theme-cate_6003')));
+    await tester.pumpAndSettle();
+    expect(repo.filters.last, <String, List<String>>{
+      'genre': <String>['comic_series'],
+      'category_dim_theme': <String>['cate_6003'],
     });
     expect(tester.takeException(), isNull);
   });
