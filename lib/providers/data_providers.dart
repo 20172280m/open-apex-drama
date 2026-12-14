@@ -149,11 +149,20 @@ final filterResultProvider = FutureProvider.family<DramaPage, String>(
   retry: _noAutoRetry,
 );
 
+/// 分集失败时的重试：只给两次机会就交回调用方。
+///
+/// 详情页没有单独的分集错误位，失败只会表现为「刚要播放」；而播放前会
+/// 等这个 provider 落地（见 `DramaDetailScreen` 的播放入口），默认的
+/// 长退避重试会让按钮一直停在「正在准备播放…」。两次足够应付抖动，
+/// 真失败则尽快把错误交给用户手动重试。
+Duration? _shortEpisodeRetry(int retryCount, Object error) =>
+    retryCount < 2 ? const Duration(milliseconds: 600) : null;
+
 /// 某部短剧的分集列表（mock id 由 mock 仓库处理，真实 id 走 SDK）。
 final episodesProvider =
     FutureProvider.family<List<EpisodeInfo>, String>((Ref ref, String seriesId) {
   return ref.watch(playbackRepositoryProvider).episodes(seriesId);
-});
+}, retry: _shortEpisodeRetry);
 
 /// 详情页聚合（完整数据 + 多季 + 相关推荐）。
 final seriesDetailProvider =
