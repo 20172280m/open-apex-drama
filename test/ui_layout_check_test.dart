@@ -1125,7 +1125,7 @@ void main() {
     expect(find.byType(DramaCard), findsWidgets);
   });
 
-  testWidgets('category multi-select joins values into one selections key', (
+  testWidgets('category filter keeps one selection per group', (
     WidgetTester tester,
   ) async {
     await pumpScreen(
@@ -1156,9 +1156,9 @@ void main() {
     await tester.pump(const Duration(milliseconds: 400));
     await tester.pumpAndSettle();
 
-    // 标题按选项顺序拼接；多选 key 为 genre=年代,古装（mock 命中 3+1 部）。
-    expect(find.text('古装/年代 · 精选短剧'), findsOneWidget);
-    expect(find.text('共 4 部'), findsOneWidget);
+    // 组内单选：后选的「年代」替换「古装」，不做并集（mock 里年代仅 1 部）。
+    expect(find.text('年代 · 精选短剧'), findsOneWidget);
+    expect(find.text('共 1 部'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 

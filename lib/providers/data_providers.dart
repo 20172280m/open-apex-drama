@@ -106,10 +106,20 @@ final searchResultProvider =
   return ref.watch(catalogRepositoryProvider).searchPage(query);
 });
 
-/// 分类筛选面板。
-final filterPanelProvider = FutureProvider<List<FilterGroupData>>((Ref ref) {
-  return ref.watch(catalogRepositoryProvider).filterPanel();
-});
+/// Riverpod 3 默认对失败的 provider 指数退避自动重试。目录类接口已有手动
+/// 重试与降级路径，自动重试只会把错误态拖成长时间骨架屏、反复打上游
+/// （issue #111 的「38 分钟 30 多条请求」），这里显式关掉。
+Duration? _noAutoRetry(int retryCount, Object error) => null;
+
+/// 分类筛选面板。[scene] 为体裁 scene（空 / `short_play` / `comic_series`
+/// / `ai_series`）：各 scene 的选项 id 互不通用，按 scene 分别缓存。
+final filterPanelProvider =
+    FutureProvider.family<List<FilterGroupData>, String>(
+  (Ref ref, String scene) {
+    return ref.watch(catalogRepositoryProvider).filterPanel(genre: scene);
+  },
+  retry: _noAutoRetry,
+);
 
 /// 把筛选缓存键还原成 selections：`key=v1,v2;key2=v3`（键与值均按字典序
 /// 排列，由 CategoryScreen._selectionsKey 生成），加载更多时复用同一解析。
@@ -136,6 +146,7 @@ final filterResultProvider = FutureProvider.family<DramaPage, String>(
         .watch(catalogRepositoryProvider)
         .filter(selections: filterSelectionsFromKey(selectionsKey));
   },
+  retry: _noAutoRetry,
 );
 
 /// 某部短剧的分集列表（mock id 由 mock 仓库处理，真实 id 走 SDK）。
