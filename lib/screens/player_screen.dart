@@ -1650,6 +1650,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         );
       }
       if (superseded()) return;
+      await _configureWindowsAudio(player);
+      if (superseded()) return;
       // play:false —— 不能让 open 自己起播。
       //
       // open 默认会立刻开始播放：断点续播时先从头响了不到一秒，再 seek 到
@@ -2301,6 +2303,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// Platform.isWindows，widget 测试才能以 debugDefaultTargetPlatformOverride
   /// 模拟 Windows；真实 Windows 桌面上二者一致。
   bool get _isWindowsPlatform => defaultTargetPlatform == TargetPlatform.windows;
+
+  Future<void> _configureWindowsAudio(Player player) async {
+    final PlatformPlayer? platform = player.platform;
+    if (_isWindowsPlatform && platform is NativePlayer) {
+      // Windows 的 libmpv 默认在高倍速下静音，放宽变速滤镜的上限。
+      await platform.setProperty('af', 'scaletempo2:max-speed=8');
+    }
+  }
 
   /// 是否走窗口全屏（无标题栏）而不是「强制横屏 + 沉浸式系统栏」。
   ///
@@ -3421,6 +3431,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         kCdnUserAgent,
       );
       if (_isWindowsPlatform) {
+        await _configureWindowsAudio(player);
         await player.open(Media(chosen.url), play: false);
         // Windows 初始化时也会分配 1×1 纹理。等真实尺寸和片头数据，
         // 避免把尚在等 CDN 的播放器当成缓存命中。
@@ -6279,11 +6290,10 @@ class _SpeedSheet extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
             const PlayerSheetHeader(title: '倍速播放', subtitle: '立即生效'),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 18),
+            Flexible(
               child: GridView.builder(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 18),
                 shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
                 gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
                   crossAxisCount: 3,
                   mainAxisSpacing: 10,
