@@ -361,8 +361,22 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   static const double _holdRateHigh = 3.0;
 
   /// 长按倍速必须比用户当前倍速快，否则用户在 2.5x/3x 下长按反而会变慢。
-  double get _activeHoldRate =>
-      _rate >= _holdRate ? _holdRateHigh : _holdRate;
+  /// 3x 以上在共用档位表里取下一档；到顶档（6x）保持原速——但仍占用
+  /// 「长按」语义，桌面松手不能补一次点按快进。
+  double get _activeHoldRate {
+    if (_rate < _holdRate) {
+      return _holdRate;
+    }
+    if (_rate < _holdRateHigh) {
+      return _holdRateHigh;
+    }
+    for (final double rate in kPlaybackRateOptions) {
+      if (rate > _rate) {
+        return rate;
+      }
+    }
+    return _rate;
+  }
 
   /// 桌面 ←/→ 单次快进/快退的步长。
   static const Duration _keyboardSeekStep = Duration(seconds: 5);
