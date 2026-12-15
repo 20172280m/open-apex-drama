@@ -361,8 +361,22 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   static const double _holdRateHigh = 3.0;
 
   /// 长按倍速必须比用户当前倍速快，否则用户在 2.5x/3x 下长按反而会变慢。
-  double get _activeHoldRate =>
-      _rate >= _holdRate ? _holdRateHigh : _holdRate;
+  /// 3x 以上在共用档位表里取下一档；到顶档（6x）保持原速——但仍占用
+  /// 「长按」语义，桌面松手不能补一次点按快进。
+  double get _activeHoldRate {
+    if (_rate < _holdRate) {
+      return _holdRate;
+    }
+    if (_rate < _holdRateHigh) {
+      return _holdRateHigh;
+    }
+    for (final double rate in kPlaybackRateOptions) {
+      if (rate > _rate) {
+        return rate;
+      }
+    }
+    return _rate;
+  }
 
   /// 桌面 ←/→ 单次快进/快退的步长。
   static const Duration _keyboardSeekStep = Duration(seconds: 5);
@@ -1650,6 +1664,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         );
       }
       if (superseded()) return;
+      await _configureWindowsAudio(player);
+      if (superseded()) return;
       // play:false —— 不能让 open 自己起播。
       //
       // open 默认会立刻开始播放：断点续播时先从头响了不到一秒，再 seek 到
@@ -2301,6 +2317,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// Platform.isWindows，widget 测试才能以 debugDefaultTargetPlatformOverride
   /// 模拟 Windows；真实 Windows 桌面上二者一致。
   bool get _isWindowsPlatform => defaultTargetPlatform == TargetPlatform.windows;
+
+  Future<void> _configureWindowsAudio(Player player) async {
+    final PlatformPlayer? platform = player.platform;
+    if (_isWindowsPlatform && platform is NativePlayer) {
+      // Windows 的 libmpv 默认在高倍速下静音，放宽变速滤镜的上限。
+      await platform.setProperty('af', 'scaletempo2:max-speed=8');
+    }
+  }
 
   /// 是否走窗口全屏（无标题栏）而不是「强制横屏 + 沉浸式系统栏」。
   ///
@@ -3421,6 +3445,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         kCdnUserAgent,
       );
       if (_isWindowsPlatform) {
+        await _configureWindowsAudio(player);
         await player.open(Media(chosen.url), play: false);
         // Windows 初始化时也会分配 1×1 纹理。等真实尺寸和片头数据，
         // 避免把尚在等 CDN 的播放器当成缓存命中。
@@ -6279,11 +6304,10 @@ class _SpeedSheet extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
             const PlayerSheetHeader(title: '倍速播放', subtitle: '立即生效'),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 18),
+            Flexible(
               child: GridView.builder(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 18),
                 shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
                 gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
                   crossAxisCount: 3,
                   mainAxisSpacing: 10,
