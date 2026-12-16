@@ -9,7 +9,6 @@ import 'package:apexduanju/player/playback_health.dart';
 import 'package:apexduanju/providers/data_providers.dart';
 import 'package:apexduanju/screens/player_screen.dart';
 import 'package:apexduanju/theme/app_theme.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -226,62 +225,62 @@ void main() {
     expect(find.text('内容暂时获取失败，请稍后重试'), findsNothing);
   });
 
-  testWidgets('切集解析失败时旧集残余进度推进不应清除新集错误提示', (
-    WidgetTester tester,
-  ) async {
-    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
-    addTearDown(() => debugDefaultTargetPlatformOverride = null);
-    tester.view.physicalSize = const Size(1280, 720);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+  testWidgets(
+    '切集解析失败时旧集残余进度推进不应清除新集错误提示',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1280, 720);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
 
-    final PlaybackBundle bundle = PlaybackBundle(
-      episodeId: 'mock-hero-ep1',
-      streams: <StreamInfo>[
-        StreamInfo(
-          definition: '720p',
-          url: 'https://cdn.example/main.m3u8',
-          backupUrl: '',
-          height: 720,
-        ),
-      ],
-    );
-
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          catalogRepositoryProvider.overrideWithValue(MockCatalogRepository()),
-          playbackRepositoryProvider.overrideWithValue(
-            _FailAfterFirstResolveRepository(bundle),
+      final PlaybackBundle bundle = PlaybackBundle(
+        episodeId: 'mock-hero-ep1',
+        streams: <StreamInfo>[
+          StreamInfo(
+            definition: '720p',
+            url: 'https://cdn.example/main.m3u8',
+            backupUrl: '',
+            height: 720,
           ),
-          rankRepositoryProvider.overrideWithValue(MockRankRepository()),
         ],
-        child: MaterialApp(
-          theme: AppTheme.light,
-          home: PlayerScreen(drama: mockHero, environment: environment()),
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            catalogRepositoryProvider.overrideWithValue(MockCatalogRepository()),
+            playbackRepositoryProvider.overrideWithValue(
+              _FailAfterFirstResolveRepository(bundle),
+            ),
+            rankRepositoryProvider.overrideWithValue(MockRankRepository()),
+          ],
+          child: MaterialApp(
+            theme: AppTheme.light,
+            home: PlayerScreen(drama: mockHero, environment: environment()),
+          ),
         ),
-      ),
-    );
-    for (int i = 0; i < 12; i++) {
-      await tester.pump(const Duration(milliseconds: 200));
-    }
-    await tester.pumpAndSettle();
+      );
+      for (int i = 0; i < 12; i++) {
+        await tester.pump(const Duration(milliseconds: 200));
+      }
+      await tester.pumpAndSettle();
 
-    created.single.tickPosition(const Duration(seconds: 10));
-    await tester.pump();
+      created.single.tickPosition(const Duration(seconds: 10));
+      await tester.pump();
 
-    // 切到第 2 集，第 2 集解析失败。
-    await tester.sendKeyEvent(LogicalKeyboardKey.pageDown);
-    for (int i = 0; i < 12; i++) {
-      await tester.pump(const Duration(milliseconds: 200));
-    }
-    await tester.pumpAndSettle();
+      // 切到第 2 集，第 2 集解析失败。
+      await tester.sendKeyEvent(LogicalKeyboardKey.pageDown);
+      for (int i = 0; i < 12; i++) {
+        await tester.pump(const Duration(milliseconds: 200));
+      }
+      await tester.pumpAndSettle();
 
-    expect(find.text('内容暂时获取失败，请稍后重试'), findsOneWidget);
+      expect(find.text('内容暂时获取失败，请稍后重试'), findsOneWidget);
 
-    // 旧集播放器仍在推进进度，不应清除第 2 集的错误提示。
-    created.single.tickPosition(const Duration(seconds: 12));
-    await tester.pumpAndSettle();
-    expect(find.text('内容暂时获取失败，请稍后重试'), findsOneWidget);
-  });
+      // 旧集播放器仍在推进进度，不应清除第 2 集的错误提示。
+      created.single.tickPosition(const Duration(seconds: 12));
+      await tester.pumpAndSettle();
+      expect(find.text('内容暂时获取失败，请稍后重试'), findsOneWidget);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
 }
