@@ -87,7 +87,7 @@ class UpdateDownloader {
     final Directory dir = directory ?? await getTemporaryDirectory();
     final String savePath =
         '${dir.path}${Platform.pathSeparator}$filePrefix$name';
-    if (await _reuseVerified(savePath)) {
+    if (await _reuseVerified(savePath, expectedSha256: expectedSha256)) {
       onProgress?.call(1);
       return savePath;
     }
@@ -117,21 +117,25 @@ class UpdateDownloader {
 
   /// 临时目录里已有同名文件时，只有带「已校验」标记且内容与标记一致才
   /// 复用（安装授权失败后用户再次点击更新时无需重新下载）。旧版本下载的
-  /// 包没有标记，内容被改过的包标记对不上，一律删掉重下。
-  static Future<bool> _reuseVerified(String savePath) async {
+  /// 包没有标记，内容被改过的包标记对不上；有 [expectedSha256] 时标记还
+  /// 必须与它一致，否则一律删掉重下。
+  static Future<bool> _reuseVerified(
+    String savePath, {
+    String? expectedSha256,
+  }) async {
     final File cached = File(savePath);
     final File marker = File('$savePath.sha256');
     try {
-      if (!await cached.exists() || await cached.length() == 0) {
-        return false;
-      }
-      final bool verified =
-          await marker.exists() &&
-          await marker.readAsString() == await UpdateIntegrity.sha256File(
-            savePath,
-          );
-      if (verified) {
-        return true;
+      if (await cached.exists() && await cached.length() > 0) {
+        final String? recorded =
+            await marker.exists() ? await marker.readAsString() : null;
+        final String? expected = expectedSha256;
+        if (recorded != null &&
+            (expected == null || recorded == expected) &&
+            recorded ==
+                await UpdateIntegrity.sha256File(savePath)) {
+          return true;
+        }
       }
     } catch (_) {
       // 读不了就当没校验过。

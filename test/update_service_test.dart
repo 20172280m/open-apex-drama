@@ -395,6 +395,38 @@ void main() {
       }
     });
 
+    test('缓存里的 downloadUrl 不合规时不吃缓存，重新检查', () async {
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        'update.checkedAt': DateTime.now().millisecondsSinceEpoch,
+        'update.version': '1.5.1',
+        'update.downloadUrl':
+            'https://evil.example/foo/bar/releases/download/v1.5.1/'
+                'ApexDrama-v1.5.1-arm64-v8a.apk',
+        'update.notes': 'cached',
+      });
+      final String url = gh('v1.5.1', 'ApexDrama-v1.5.1-arm64-v8a.apk');
+      server.listen((HttpRequest request) {
+        final String body = jsonEncode(<String, dynamic>{
+          'tag_name': 'v1.5.1',
+          'body': 'fresh',
+          'assets': <Map<String, dynamic>>[
+            asset('ApexDrama-v1.5.1-arm64-v8a.apk', url),
+          ],
+        });
+        request.response
+          ..statusCode = HttpStatus.ok
+          ..write(body);
+        request.response.close();
+      });
+      final UpdateInfo? info = await UpdateService.check(
+        '1.5.0',
+        apiUrl: '$base/latest',
+        manifestUrls: <String>['$base/updates.json'],
+        targetOverride: UpdateTarget.android,
+      );
+      expect(info?.downloadUrl, url);
+    });
+
     test('digest 随更新信息写进缓存，窗口内复用', () async {
       final String url = gh('v1.5.1', 'ApexDrama-v1.5.1-arm64-v8a.apk');
       final UpdateInfo? first = await checkAssets(<Map<String, dynamic>>[

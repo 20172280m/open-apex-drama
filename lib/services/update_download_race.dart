@@ -215,13 +215,13 @@ class UpdateRace {
     final Completer<void> done = Completer<void>();
     final StallWatch stall = StallWatch(stallTimeout, done);
     int received = 0;
+    StreamSubscription<List<int>>? sub;
     try {
       stall.touch();
-      late StreamSubscription<List<int>> sub;
       sub = response.listen(
         (List<int> chunk) {
           if (isCancelled()) {
-            sub.cancel();
+            sub?.cancel();
             if (!done.isCompleted) {
               done.complete();
             }
@@ -248,6 +248,7 @@ class UpdateRace {
       );
       await done.future;
       await sub.cancel();
+      sub = null;
       await sink.flush();
       await sink.close();
       // 已有别的候选先通过校验：丢弃自己的半截文件。
@@ -257,6 +258,10 @@ class UpdateRace {
       }
       return partPath;
     } catch (_) {
+      // stall 超时等失败路径也必须取消响应订阅，否则迟到数据会写进已
+      // 关闭的 sink，抛出未处理的 StateError。
+      await sub?.cancel();
+      sub = null;
       await sink.close().catchError((Object _) => sink);
       await _deletePart(partPath);
       return null;

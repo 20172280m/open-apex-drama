@@ -121,12 +121,20 @@ class UpdateIntegrity {
     if (!named) {
       return false;
     }
+    // Windows 与 macOS 都用 .zip，必须再按平台标识区分，否则两个平台的
+    // 包会互相放行。
+    final String lower = name.toLowerCase();
     return switch (target) {
-      UpdateTarget.android => name.endsWith('.apk'),
+      UpdateTarget.android => lower.endsWith('.apk'),
       UpdateTarget.windows =>
-        name.endsWith('.exe') || name.endsWith('.zip') || name.endsWith('.msix'),
-      UpdateTarget.linux => name.endsWith('.tar.gz'),
-      UpdateTarget.macos => name.endsWith('.zip'),
+        lower.contains('-windows') &&
+            (lower.endsWith('.exe') ||
+                lower.endsWith('.zip') ||
+                lower.endsWith('.msix')),
+      UpdateTarget.linux =>
+        lower.contains('-linux') && lower.endsWith('.tar.gz'),
+      UpdateTarget.macos =>
+        lower.contains('-macos') && lower.endsWith('.zip'),
     };
   }
 

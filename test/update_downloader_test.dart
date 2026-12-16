@@ -310,6 +310,25 @@ void main() {
       expect(stale.readAsStringSync(), 'fake-apk-content');
     });
 
+    test('缓存复用也要服从本次传入的可信摘要', () async {
+      const String name = 'ApexDrama-v9.9.9-arm64-v8a.apk';
+      final File cached = File(
+        '${tempDir.path}${Platform.pathSeparator}apexduanju-update-$name',
+      )..writeAsStringSync('old-bytes');
+      File('${cached.path}.sha256').writeAsStringSync(shaOf('old-bytes'));
+
+      server = await serve('new-bytes');
+      assetUrl = 'http://127.0.0.1:${server.port}/$name';
+      final String? path = await UpdateDownloader.download(
+        assetUrl,
+        directory: tempDir,
+        urls: <String>[assetUrl],
+        expectedSha256: shaOf('new-bytes'),
+      );
+      expect(path, isNotNull);
+      expect(File(path!).readAsStringSync(), 'new-bytes');
+    });
+
     test('资产名带路径分隔符或 .. 直接返回 null', () async {
       final String? path = await UpdateDownloader.download(
         'http://127.0.0.1:${server.port}/..%2Fevil.apk',
@@ -425,6 +444,58 @@ void main() {
       );
       expect(path, isNull);
       expect(tempDir.listSync(), isEmpty);
+    });
+
+    test('卡死清理后迟到的数据不会写进已关闭的 sink', () async {
+      final HttpServer stalling = await HttpServer.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
+      addTearDown(() => stalling.close(force: true));
+      unawaited(
+        stalling.forEach((HttpRequest request) async {
+          try {
+            request.response
+              ..statusCode = HttpStatus.ok
+              ..headers.contentLength = 10;
+            request.response.add(<int>[1, 2, 3]);
+            await request.response.flush();
+            await Future<void>.delayed(const Duration(milliseconds: 700));
+            request.response.add(<int>[4, 5, 6, 7, 8, 9, 10]);
+            await request.response.flush();
+            await request.response.close();
+          } catch (_) {
+            // 客户端取消订阅 / 断开后写入失败属预期。
+          }
+        }),
+      );
+      final HttpServer good = await serve(
+        'good-bytes',
+        delay: const Duration(milliseconds: 1500),
+      );
+      addTearDown(() => good.close(force: true));
+
+      final List<Object> zoneErrors = <Object>[];
+      await runZonedGuarded(
+        () async {
+          final String? path = await UpdateDownloader.download(
+            'http://127.0.0.1:${good.port}/ApexDrama-v9.9.9-arm64-v8a.apk',
+            directory: tempDir,
+            urls: <String>[
+              'http://127.0.0.1:${stalling.port}/bad',
+              'http://127.0.0.1:${good.port}/good',
+            ],
+            stallTimeout: const Duration(milliseconds: 300),
+            expectedSha256: shaOf('good-bytes'),
+          );
+          expect(path, isNotNull);
+        },
+        (Object error, StackTrace stack) {
+          zoneErrors.add(error);
+        },
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+      expect(zoneErrors, isEmpty);
     });
   });
 

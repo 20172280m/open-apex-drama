@@ -497,10 +497,21 @@ class UpdateService {
         !UpdateManifest.isNewerVersion(version, currentVersion)) {
       return null;
     }
+    // 缓存里的地址同样要过白名单：旧版本写入的缓存或脏数据不能绕过
+    // 下载地址准入。
+    final String? trustedUrl = UpdateIntegrity.allowedDownloadUrl(
+      url,
+      owner: _owner,
+      repo: _repo,
+      version: version,
+    );
+    if (trustedUrl == null) {
+      return null;
+    }
     return UpdateInfo(
       version: version,
       notes: prefs.getString(_cacheKey(_cNotes, channel)) ?? '',
-      downloadUrl: url,
+      downloadUrl: trustedUrl,
       // 缓存是自己写的；仍按摘要格式解析一遍，脏值不当校验依据。
       sha256: UpdateIntegrity.parseDigest(
         'sha256:${prefs.getString(_cacheKey(_cSha256, channel)) ?? ''}',

@@ -215,6 +215,23 @@ void main() {
         ),
         isFalse,
       );
+      // Windows 与 macOS 都用 .zip，不能只看扩展名互相放行。
+      expect(
+        UpdateIntegrity.isExpectedAssetName(
+          'ApexDrama-1.9.2-macos-universal.zip',
+          version: version,
+          target: UpdateTarget.windows,
+        ),
+        isFalse,
+      );
+      expect(
+        UpdateIntegrity.isExpectedAssetName(
+          'ApexDrama-1.9.2-windows-x64.zip',
+          version: version,
+          target: UpdateTarget.macos,
+        ),
+        isFalse,
+      );
       expect(
         UpdateIntegrity.isExpectedAssetName(
           'ApexDrama-v1.9.1-arm64-v8a.apk',
