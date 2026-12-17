@@ -23,6 +23,7 @@ import '../models/drama.dart';
 import '../models/playback.dart';
 import '../models/series_detail.dart';
 import '../player/episode_head_cache.dart';
+import '../player/mac_playback_activity.dart';
 import '../player/playback_health.dart';
 import '../player/playback_recovery.dart';
 import '../player/player_environment.dart';
@@ -962,6 +963,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   void _onPlayingChanged(bool playing) {
     final bool wasPlaying = _playing;
     _playing = playing;
+    MacPlaybackActivity.setActive(this, playing);
     if (playing) {
       _switchKeepsControlsHidden = false;
       _pendingControlsReveal?.cancel();
@@ -1243,6 +1245,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _pendingTapTimer?.cancel();
     // macOS 置顶必须在退页时复位，否则退出播放页后窗口永久悬浮。
     _resetWindowPin();
+    MacPlaybackActivity.setActive(this, false);
     if (_miniPlayer) {
       unawaited(_miniPlayerChannel.invokeMethod<void>('exit').catchError(
         (Object error) => debugPrint('mini player restore error: $error'),
