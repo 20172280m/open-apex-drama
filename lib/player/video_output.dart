@@ -72,9 +72,14 @@ VideoControllerConfiguration videoOutputConfiguration(VideoOutputMode mode) {
         hwdec: 'auto-safe',
       );
     case VideoOutputMode.texture:
-      // 决断实验：enableHardwareAcceleration=false 排查 ANGLE/D3D11 路径死锁。
-      return const VideoControllerConfiguration(
-        enableHardwareAcceleration: false,
+      // Windows / Linux 保持关闭：当初为排查 ANGLE/D3D11 路径死锁做的决断实验。
+      // Darwin（iOS / macOS）不能沿用：原生侧会退到 TextureSW，走 mpv 软件
+      // render API，每帧转成 bgr0 后由 CPU 拷进 CVPixelBuffer，1080p 播放时
+      // CPU 飙升、机身严重发热（issue #125）。Darwin 走默认的 TextureHW。
+      return VideoControllerConfiguration(
+        enableHardwareAcceleration:
+            defaultTargetPlatform == TargetPlatform.iOS ||
+            defaultTargetPlatform == TargetPlatform.macOS,
       );
   }
 }
