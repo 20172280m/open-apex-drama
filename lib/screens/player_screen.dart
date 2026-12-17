@@ -1650,17 +1650,21 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       }
 
       // Surface 就绪后再 open，否则 MediaCodec 会因 surface 为空初始化失败。
-      // 桌面窗口在后台/被遮挡时无 VSync 帧回调，endOfFrame 会一直挂起导致
-      // 后台切集与加载卡死；加短超时兜底，前台正常一帧即过，后台不阻塞开流。
+      // macOS 窗口在后台/被遮挡时无 VSync 帧回调，endOfFrame 会一直挂起导致
+      // 后台切集与加载卡死；macOS 加短超时兜底，其余平台保持原行为。
       if (!androidAutoAdvance ||
           _currentStream == null ||
           _videoWidth <= 0 ||
           _videoHeight <= 0) {
         if (mounted) setState(() {});
-        await WidgetsBinding.instance.endOfFrame.timeout(
-          const Duration(milliseconds: 100),
-          onTimeout: () {},
-        );
+        if (defaultTargetPlatform == TargetPlatform.macOS) {
+          await WidgetsBinding.instance.endOfFrame.timeout(
+            const Duration(milliseconds: 100),
+            onTimeout: () {},
+          );
+        } else {
+          await WidgetsBinding.instance.endOfFrame;
+        }
         await Future<void>.delayed(const Duration(milliseconds: 350));
       }
       if (superseded()) {
