@@ -959,11 +959,20 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     });
   }
 
+  /// 同步 macOS 后台播放保活：播放中、加载中或自动连播过渡期间持续持有，
+  /// 避免切集间隙落入 App Nap。
+  void _syncMacPlaybackActivity() {
+    MacPlaybackActivity.setActive(
+      this,
+      _playing || _loading || _autoAdvanceTransition,
+    );
+  }
+
   /// 播放状态流回调：维护 [_playing] 并驱动控制层自动隐藏。
   void _onPlayingChanged(bool playing) {
     final bool wasPlaying = _playing;
     _playing = playing;
-    MacPlaybackActivity.setActive(this, playing);
+    _syncMacPlaybackActivity();
     if (playing) {
       _switchKeepsControlsHidden = false;
       _pendingControlsReveal?.cancel();
@@ -1535,6 +1544,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _errorPosition = null;
       _miniSeekPreview = null;
     });
+    _syncMacPlaybackActivity();
     try {
       final PlaybackRepository repo = ref.read(playbackRepositoryProvider);
       List<EpisodeInfo> episodes;
@@ -1640,12 +1650,17 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       }
 
       // Surface 就绪后再 open，否则 MediaCodec 会因 surface 为空初始化失败。
+      // 桌面窗口在后台/被遮挡时无 VSync 帧回调，endOfFrame 会一直挂起导致
+      // 后台切集与加载卡死；加短超时兜底，前台正常一帧即过，后台不阻塞开流。
       if (!androidAutoAdvance ||
           _currentStream == null ||
           _videoWidth <= 0 ||
           _videoHeight <= 0) {
         if (mounted) setState(() {});
-        await WidgetsBinding.instance.endOfFrame;
+        await WidgetsBinding.instance.endOfFrame.timeout(
+          const Duration(milliseconds: 100),
+          onTimeout: () {},
+        );
         await Future<void>.delayed(const Duration(milliseconds: 350));
       }
       if (superseded()) {
@@ -1776,6 +1791,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           // 也不再出现；下一帧起就是正常播放的观感。
           _autoAdvanceTransition = false;
         });
+        _syncMacPlaybackActivity();
         _autoAdvanceTimeout?.cancel();
         _autoAdvanceTimeout = null;
         _scheduleFreezeFrameRelease();
@@ -1812,6 +1828,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           _errorPosition = player.state.position;
           _endAutoAdvanceTransition(revealControls: true);
         });
+        _syncMacPlaybackActivity();
       }
     } catch (error) {
       if (superseded()) {
@@ -1839,6 +1856,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           _errorPosition = player.state.position;
           _endAutoAdvanceTransition(revealControls: true);
         });
+        _syncMacPlaybackActivity();
       }
     } finally {
       if (!identical(warmedHead, _activeHead)) unawaited(warmedHead?.close());

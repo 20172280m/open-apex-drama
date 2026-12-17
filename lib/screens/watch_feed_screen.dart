@@ -793,8 +793,11 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
 
   Future<bool> _openMedia(_FeedMedia media) async {
     try {
-      // 页面已先挂上 Video/Surface，再 open。
-      await WidgetsBinding.instance.endOfFrame;
+      // 页面已先挂上 Video/Surface，再 open；窗口在后台无 VSync 时不死等。
+      await WidgetsBinding.instance.endOfFrame.timeout(
+        const Duration(milliseconds: 100),
+        onTimeout: () {},
+      );
       await Future<void>.delayed(const Duration(milliseconds: 250));
       // 这 250ms 里用户很可能已经翻页了，作废就别再开流。
       if (media.cancelled || !_isAttached(media)) return false;

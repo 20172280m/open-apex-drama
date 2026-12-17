@@ -146,7 +146,7 @@ class PlaybackActivityManager: NSObject {
     if active {
       guard activityToken == nil else { return }
       activityToken = ProcessInfo.processInfo.beginActivity(
-        options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+        options: [.userInitiated, .latencyCritical],
         reason: "Continuous media playback")
     } else {
       guard let token = activityToken else { return }
