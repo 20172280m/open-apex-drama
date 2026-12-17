@@ -3411,6 +3411,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (!_seamlessPreloadEnabled) {
       return;
     }
+    // macOS 窗口不在前台时无 VSync 帧回调，media_kit_video 的 VideoController
+    // 构造会死等 addPostFrameCallback；而 media_kit 的 NativePlayer.lock 是
+    // 全局静态锁，后台新建预加载播放器会占死全局锁并拖垮主播放器自动连播。
+    if (defaultTargetPlatform == TargetPlatform.macOS &&
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+      return;
+    }
     final Player? player = _player;
     if (player == null) {
       return;
@@ -3473,6 +3480,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           ? _prefetchedBundle!
           : await ref.read(playbackRepositoryProvider).resolve(info.id);
       if (superseded()) {
+        return;
+      }
+      if (defaultTargetPlatform == TargetPlatform.macOS &&
+          WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
         return;
       }
       final StreamInfo chosen = _pickStream(bundle, _currentStream);
