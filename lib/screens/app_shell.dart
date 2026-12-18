@@ -10,11 +10,15 @@ import '../services/update_mirror_probe.dart';
 import '../services/update_prompt.dart';
 import '../services/update_service.dart';
 import '../theme/app_colors.dart';
+import '../widgets/ambient_glow.dart';
 import '../widgets/app_bottom_nav.dart';
+import '../widgets/app_side_nav.dart';
 import 'category_screen.dart';
 import 'following_screen.dart';
 import 'home_screen.dart';
 import 'profile_screen.dart';
+import 'rank_screen.dart';
+import 'recent_updates_screen.dart';
 import 'watch_feed_screen.dart';
 
 class AppShell extends ConsumerStatefulWidget {
@@ -25,7 +29,12 @@ class AppShell extends ConsumerStatefulWidget {
 }
 
 class _AppShellState extends ConsumerState<AppShell> {
-  static const int _followingIndex = 3;
+  // IndexedStack 页索引（与两套导航条目的 tab 一致）：
+  // 0 首页 / 1 分类 / 2 看剧 / 3 榜单 / 4 最近更新 / 5 追剧 / 6 我的。
+  // 榜单、最近更新只有桌面侧边栏展示，移动端底部导航不含，但页始终在栈内。
+  static const int _rankTab = 3;
+  static const int _updatesTab = 4;
+  static const int _followingTabIndex = 5;
 
   /// 宽窗断点：达到即用左侧导航栏（桌面），否则底部导航（移动端）。
   /// 手机竖屏宽度（含平板 1/2 分屏）远低于该值，行为不变。
@@ -34,9 +43,13 @@ class _AppShellState extends ConsumerState<AppShell> {
   int _index = 0;
   FollowingTab _followingTab = FollowingTab.continueWatching;
 
+  /// 桌面侧边栏收起态（只显示图标），由侧边栏底部按钮切换，仅会话内生效。
+  bool _sideNavCollapsed = false;
+
   /// 导航条目的焦点节点：TV 端「返回」要把焦点逐级收回导航用。
+  /// 按页索引（7 页）建节点，两套导航按各自条目的 tab 取用。
   late final List<FocusNode> _navNodes = List<FocusNode>.generate(
-    AppBottomNav.entries.length,
+    AppSideNav.entries.length,
     (int i) => FocusNode(debugLabel: 'nav$i'),
   );
 
@@ -149,7 +162,7 @@ class _AppShellState extends ConsumerState<AppShell> {
 
   void _openFollowing(FollowingTab tab) {
     setState(() {
-      _index = _followingIndex;
+      _index = _followingTabIndex;
       _followingTab = tab;
     });
   }
@@ -185,13 +198,18 @@ class _AppShellState extends ConsumerState<AppShell> {
           final Widget content = IndexedStack(
             index: _index,
             children: <Widget>[
-              const HomeScreen(),
+              HomeScreen(
+                onOpenRankTab: () => _selectTab(_rankTab),
+                onOpenUpdatesTab: () => _selectTab(_updatesTab),
+              ),
               const CategoryScreen(),
               // 焦点停在导航上时停播只对遥控器成立：触屏下 _navHasFocus
               // 可能是上一次遥控留下的，不能继续压着看剧的 active。
               WatchFeedScreen(
                 active: _index == 2 && !(_remoteInput && _navHasFocus),
               ),
+              const RankScreen(showBack: false),
+              const RecentUpdatesScreen(showBack: false),
               FollowingScreen(
                 selectedTab: _followingTab,
                 onTabChanged: (FollowingTab tab) =>
@@ -218,15 +236,26 @@ class _AppShellState extends ConsumerState<AppShell> {
             child: Scaffold(
               backgroundColor: colors.page,
               body: wide
-                  ? Row(
+                  ? Stack(
                       children: <Widget>[
-                        AppSideNav(
-                          index: _index,
-                          onChanged: _selectTab,
-                          focusNodes: _navNodes,
-                          onNavFocusChange: _onNavFocusChange,
+                        // 光晕铺满全窗，玻璃侧边栏背后取色用的就是这层；
+                        // 内容页各自的 AmbientGlow 会盖住内容区，不受影响。
+                        const Positioned.fill(child: AmbientGlowBackdrop()),
+                        Row(
+                          children: <Widget>[
+                            AppSideNav(
+                              index: _index,
+                              onChanged: _selectTab,
+                              focusNodes: _navNodes,
+                              onNavFocusChange: _onNavFocusChange,
+                              collapsed: _sideNavCollapsed,
+                              onToggleCollapse: () => setState(
+                                () => _sideNavCollapsed = !_sideNavCollapsed,
+                              ),
+                            ),
+                            Expanded(child: content),
+                          ],
                         ),
-                        Expanded(child: content),
                       ],
                     )
                   : content,
