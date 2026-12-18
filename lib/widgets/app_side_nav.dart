@@ -185,15 +185,6 @@ class AppSideNav extends StatelessWidget {
                       ),
                     ),
                   ),
-                if (!collapsed)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(20, 0, 20, 4),
-                    child: Text(
-                      '桌面宽窗专用',
-                      style:
-                          TextStyle(fontSize: 11, color: colors.textTertiary),
-                    ),
-                  ),
               ],
             ),
           ),
