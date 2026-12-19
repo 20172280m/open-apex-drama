@@ -1,9 +1,11 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../app_state/search_history.dart';
+import '../app_state/tv_prefs.dart';
 import '../data/mappers.dart';
 import '../data/remote/openhongguo_service.dart';
 import '../data/repository/repositories.dart';
@@ -11,6 +13,7 @@ import '../models/catalog.dart';
 import '../models/drama.dart';
 import '../models/search_results.dart';
 import '../providers/data_providers.dart';
+import '../services/device_profile.dart';
 import '../theme/app_colors.dart';
 import '../widgets/ambient_glow.dart';
 import '../widgets/app_icon_button.dart';
@@ -77,6 +80,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _focusNode.removeListener(_onSearchFocusChange);
     _debounce?.cancel();
     _focusNode.dispose();
     _controller.dispose();
@@ -87,6 +91,42 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _focusNode.addListener(_onSearchFocusChange);
+  }
+
+  /// 电视遥控模式下，搜索框一拿到焦点就强制调起系统输入法（issue #135）：
+  /// 电视上光聚焦不弹键盘，Flutter 的隐式调起也经常不弹，必须走原生
+  /// SHOW_FORCED。已经弹着时不再重复调起；调起失败（insets 一直为 0）
+  /// 时 didChangeMetrics 不会误判成「已收起」，焦点也不会被扔掉。
+  void _onSearchFocusChange() {
+    if (!tvControlModeNotifier.value || !_focusNode.hasFocus || _imeVisible) {
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _focusNode.hasFocus) {
+        unawaited(showTvSystemKeyboard());
+      }
+    });
+  }
+
+  /// 输入框已聚焦（autofocus 或方向键移入）时按遥控器「确定」键再调起：
+  /// 此时焦点没变、Tap 不会重发，确定键事件冒泡到输入框外层这里接住。
+  /// 输入法已经弹着时放行，交给输入法窗口自己处理按键。
+  KeyEventResult _handleTvConfirmKey(FocusNode node, KeyEvent event) {
+    if (!tvControlModeNotifier.value || _imeVisible) {
+      return KeyEventResult.ignored;
+    }
+    if (event is! KeyDownEvent) {
+      return KeyEventResult.ignored;
+    }
+    final LogicalKeyboardKey key = event.logicalKey;
+    if (key != LogicalKeyboardKey.select &&
+        key != LogicalKeyboardKey.enter &&
+        key != LogicalKeyboardKey.numpadEnter) {
+      return KeyEventResult.ignored;
+    }
+    unawaited(showTvSystemKeyboard());
+    return KeyEventResult.handled;
   }
 
   /// 输入法收起后把焦点还给页面：否则方向键一直被输入框占着，
@@ -290,10 +330,19 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
                 borderRadius: BorderRadius.circular(21),
                 border: Border.all(color: colors.hairline, width: 0.8),
               ),
-              child: TextField(
+              // 外层 Focus 只接确定键冒泡（电视调起输入法），自己不请求焦点。
+              child: Focus(
+                canRequestFocus: false,
+                onKeyEvent: _handleTvConfirmKey,
+                child: TextField(
                 controller: _controller,
                 focusNode: _focusNode,
                 autofocus: true,
+                onTap: () {
+                  if (tvControlModeNotifier.value) {
+                    unawaited(showTvSystemKeyboard());
+                  }
+                },
                 textInputAction: TextInputAction.search,
                 cursorColor: colors.brand,
                 style: TextStyle(
@@ -330,6 +379,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
                 ),
                 onSubmitted: _submit,
                 onChanged: _onChanged,
+                ),
               ),
             ),
           ),

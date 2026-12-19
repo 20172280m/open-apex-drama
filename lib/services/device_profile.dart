@@ -46,6 +46,27 @@ String? preferredAndroidAbiToken(List<String> supportedAbis) {
 Future<String?> deviceAndroidAbiToken() async =>
     preferredAndroidAbiToken(await deviceSupportedAbis());
 
+/// 强制调起系统软键盘（电视端专用，issue #135）。
+///
+/// Flutter 的 `TextInput.show` 走隐式调起（SHOW_IMPLICIT），在安卓电视上
+/// 经常被系统压住不弹；原生侧用 `SHOW_FORCED` 对当前焦点视图强制显示，
+/// 这是原生电视应用的惯用调法。通道缺失（非安卓壳）返回 false。
+Future<bool> showTvSystemKeyboard() async {
+  if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
+    return false;
+  }
+  try {
+    final Object? shown = await _deviceChannel.invokeMethod<Object>(
+      'showKeyboard',
+    );
+    return shown == true;
+  } on MissingPluginException {
+    return false; // 老安装包没有这个方法时按没调起来处理。
+  } on PlatformException {
+    return false;
+  }
+}
+
 /// 当前是否安卓电视 / 盒子。桌面与 iOS 没有注册这个通道，一律 false。
 Future<bool> detectTvEnvironment() async {
   if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
