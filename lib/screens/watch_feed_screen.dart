@@ -14,7 +14,6 @@ import '../data/mock_data.dart';
 import '../data/recommend_rotation.dart';
 import '../models/drama.dart';
 import '../models/playback.dart';
-import '../player/mac_playback_activity.dart';
 import '../player/player_environment.dart';
 import '../player/video_output.dart';
 import '../providers/data_providers.dart';
@@ -209,7 +208,6 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
     await media.player.setVolume(_muted ? 0 : 100);
     if (_ownsAudio(media)) {
       await media.player.play();
-      MacPlaybackActivity.setActive(this, true);
     }
   });
 
@@ -218,9 +216,6 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
       if (media == null) return;
       await media.player.setVolume(0);
       await media.player.pause();
-      if (identical(_current, media)) {
-        MacPlaybackActivity.setActive(this, false);
-      }
     });
   }
 
@@ -266,7 +261,6 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
     unawaited(_retire(pending));
     unawaited(_retire(_current));
     unawaited(_retire(_next));
-    MacPlaybackActivity.setActive(this, false);
     _controller.dispose();
     super.dispose();
   }
@@ -363,8 +357,8 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
   /// paused，播放器不受影响，声音会一直响到进程被杀。
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    // macOS 桌面允许切到后台或失去焦点后继续播放/听剧；App Nap 节流由原生
-    // ProcessInfo.beginActivity 处理，不因窗口失焦或隐藏主动暂停。
+    // macOS 桌面允许切到后台或失去焦点后继续播放/听剧，不因窗口失焦或隐藏
+    // 主动暂停。
     if (defaultTargetPlatform == TargetPlatform.macOS) {
       return;
     }
@@ -430,7 +424,6 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
     _current = null;
     _next = null;
     _pending = null;
-    MacPlaybackActivity.setActive(this, false);
     _loadToken++;
     // 在途那一轮的 _ensureCurrent 会在 token 校验处直接 return，不会把
     // _loading 复位；不复位的话返回本页后 _togglePlay 永远被它挡住。
