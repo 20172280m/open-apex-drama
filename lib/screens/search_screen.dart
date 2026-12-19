@@ -51,6 +51,10 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
   final TextEditingController _controller = TextEditingController();
   final FocusNode _focusNode = FocusNode();
 
+  /// 联想词条目的焦点节点（按行号缓存，首行带 debugLabel 供测试断言）：
+  /// 电视键盘的「搜索」键把焦点移交到这里，不直接提交第一位候选。
+  final Map<int, FocusNode> _suggestFocusNodes = <int, FocusNode>{};
+
   /// 上一次输入法是否弹起。
   ///
   /// 遥控器/键盘场景下，输入法收起后输入框仍持有焦点，方向键会被它吃掉，
@@ -83,6 +87,9 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
     WidgetsBinding.instance.removeObserver(this);
     _focusNode.removeListener(_onSearchFocusChange);
     _debounce?.cancel();
+    for (final FocusNode node in _suggestFocusNodes.values) {
+      node.dispose();
+    }
     _focusNode.dispose();
     _controller.dispose();
     super.dispose();
@@ -347,9 +354,15 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
     _onChanged(next);
   }
 
-  /// 键盘上的「搜索」键：拼音串本身不能喂搜索接口，提交当前联想第一位
-  /// （已落地时）；还没有联想结果就先等防抖落地，不拿拼音直搜。
-  void _tvSearchFirst() {
+  /// 键盘上的「搜索」键：只把焦点移交到右侧第一条候选词，不直接搜索。
+  ///
+  /// 拼音串不能喂搜索接口，而联想第一位常是一部具体剧名（如拼 zongcai
+  /// 时第一位是某部总裁剧全名），直接提交会搜偏；由用户按确定选中
+  /// 哪条候选词再搜。联想还没落地时不做事，等防抖出结果。
+  void _tvFocusFirstCandidate() {
+    if (_showResults) {
+      return;
+    }
     final String query = _draft.trim();
     if (query.isEmpty || query != _suggestQuery) {
       return;
@@ -359,7 +372,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
     if (candidates == null || candidates.isEmpty) {
       return;
     }
-    _submit(candidates.first);
+    _suggestFocusNodes[0]?.requestFocus();
   }
 
   Widget _buildTvLayout(
@@ -409,7 +422,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
                         onAppend: _tvAppend,
                         onDelete: _tvDelete,
                         onClear: _clear,
-                        onSearch: _tvSearchFirst,
+                        onSearch: _tvFocusFirstCandidate,
                       ),
                     ],
                   ),
@@ -737,6 +750,14 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
                   final String word = words[index];
                   return _SuggestRow(
                     word: word,
+                    focusNode: _suggestFocusNodes.putIfAbsent(
+                      index,
+                      () => FocusNode(
+                        debugLabel: index == 0
+                            ? 'search.suggest.first'
+                            : 'search.suggest.$index',
+                      ),
+                    ),
                     onTap: () => _submit(word),
                   );
                 },
@@ -1026,10 +1047,13 @@ class _HotRow extends StatelessWidget {
 
 /// 联想词条目：点击即提交搜索。
 class _SuggestRow extends StatelessWidget {
-  const _SuggestRow({required this.word, required this.onTap});
+  const _SuggestRow({required this.word, required this.onTap, this.focusNode});
 
   final String word;
   final VoidCallback onTap;
+
+  /// 遥控焦点节点：电视键盘「搜索」键把焦点移交到首行用。
+  final FocusNode? focusNode;
 
   @override
   Widget build(BuildContext context) {
@@ -1039,6 +1063,7 @@ class _SuggestRow extends StatelessWidget {
       label: '搜索$word',
       child: InkWell(
         onTap: onTap,
+        focusNode: focusNode,
         borderRadius: BorderRadius.circular(10),
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 12),

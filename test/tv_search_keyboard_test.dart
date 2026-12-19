@@ -112,7 +112,7 @@ void main() {
     expect(find.textContaining('「ab 短剧」'), findsWidgets);
   });
 
-  testWidgets('键盘搜索键提交联想第一位而不是拼音本身', (
+  testWidgets('键盘搜索键只把焦点移到首条候选词不直接搜索', (
     WidgetTester tester,
   ) async {
     tvControlModeNotifier.value = true;
@@ -127,11 +127,13 @@ void main() {
 
     await tester.tap(find.widgetWithText(AppPillButton, '搜索'));
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 500));
-    await tester.pumpAndSettle();
 
-    // 提交的是中文候选词「ab 短剧」，不是拼音串「ab」。
-    expect(find.textContaining('「ab 短剧」'), findsWidgets);
+    // 焦点落在第一条候选词上，且没有提交搜索（结果态标题不出现）。
+    expect(
+      FocusManager.instance.primaryFocus?.debugLabel,
+      'search.suggest.first',
+    );
+    expect(find.textContaining('「ab 短剧」'), findsNothing);
   });
 
   testWidgets('非遥控模式进搜索页不调起系统键盘', (
