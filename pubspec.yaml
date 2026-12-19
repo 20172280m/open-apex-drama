@@ -22,7 +22,7 @@ dependencies:
     git:
       url: https://github.com/Sxuan-Coder/openhongguo.git
       path: bindings/flutter
-      ref: "b650442"
+      ref: "6d9ccfa5c179ae05fdd5ae1761a932e6b841cc1c"
   flutter_riverpod: ^3.4.3
   media_kit: ^1.2.6
   media_kit_video: ^2.0.1
