@@ -23,6 +23,7 @@ import '../widgets/empty_state.dart';
 import '../widgets/page_layout.dart';
 import '../widgets/section_header.dart';
 import '../widgets/soft_chip.dart';
+import '../widgets/tv_search_keyboard.dart';
 import 'drama_detail_screen.dart';
 
 /// 搜索页入口：压栈全屏搜索页。
@@ -251,7 +252,10 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
   /// 清空输入回到首页态（也是空结果的兜底动作）。
   void _clear() {
     _debounce?.cancel();
-    _focusNode.requestFocus();
+    // 电视键盘布局下文本框不在树上，焦点留在键盘上即可，不要抢回去。
+    if (!tvControlModeNotifier.value) {
+      _focusNode.requestFocus();
+    }
     setState(() {
       _controller.clear();
       _draft = '';
@@ -283,13 +287,24 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
   @override
   Widget build(BuildContext context) {
     final double horizontal = horizontalFormPadding(context, maxWidth: 920);
-    final double contentWidth = pageContentWidth(context);
+    // 电视键盘布局的右栏只占键盘之外的宽度，右栏内边距与结果网格按右栏算。
+    final bool tvMode = tvControlModeNotifier.value;
+    final double sliverHorizontal = tvMode ? 0 : horizontal;
+    final double contentWidth = tvMode
+        ? MediaQuery.sizeOf(context).width - horizontal * 2 - 420 - 24
+        : pageContentWidth(context);
 
     final List<Widget> bodySlivers = _showResults
-        ? _resultSlivers(horizontal, contentWidth)
+        ? _resultSlivers(sliverHorizontal, contentWidth)
         : _showSuggestions
-        ? _suggestSlivers(horizontal)
-        : _homeSlivers(horizontal);
+        ? _suggestSlivers(sliverHorizontal)
+        : _homeSlivers(sliverHorizontal);
+
+    // 电视遥控布局：左边全拼键盘、右边复用同一套三态结果区（issue #135
+    // 后续）。拼音串只能喂联想接口拿中文候选词再搜，不能直喂搜索接口。
+    if (tvMode) {
+      return _buildTvLayout(context, horizontal, bodySlivers);
+    }
 
     return Scaffold(
       body: AmbientGlow(
@@ -301,6 +316,115 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
               ...bodySlivers,
               const SliverToBoxAdapter(child: SizedBox(height: 26)),
             ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------- 电视遥控布局。
+
+  void _tvAppend(String ch) {
+    final String text = _controller.text + ch;
+    _controller.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+    _onChanged(text);
+  }
+
+  void _tvDelete() {
+    final String text = _controller.text;
+    if (text.isEmpty) {
+      return;
+    }
+    final List<int> runes = text.runes.toList()..removeLast();
+    final String next = String.fromCharCodes(runes);
+    _controller.value = TextEditingValue(
+      text: next,
+      selection: TextSelection.collapsed(offset: next.length),
+    );
+    _onChanged(next);
+  }
+
+  /// 键盘上的「搜索」键：拼音串本身不能喂搜索接口，提交当前联想第一位
+  /// （已落地时）；还没有联想结果就先等防抖落地，不拿拼音直搜。
+  void _tvSearchFirst() {
+    final String query = _draft.trim();
+    if (query.isEmpty || query != _suggestQuery) {
+      return;
+    }
+    final List<String>? candidates =
+        ref.read(suggestProvider(query)).asData?.value;
+    if (candidates == null || candidates.isEmpty) {
+      return;
+    }
+    _submit(candidates.first);
+  }
+
+  Widget _buildTvLayout(
+    BuildContext context,
+    double horizontal,
+    List<Widget> bodySlivers,
+  ) {
+    return Scaffold(
+      body: AmbientGlow(
+        child: SafeArea(
+          bottom: false,
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(horizontal, 10, horizontal, 0),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                SizedBox(
+                  width: 420,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      Row(
+                        children: <Widget>[
+                          AppIconButton(
+                            icon: Icons.arrow_back_ios_new_rounded,
+                            tooltip: '返回',
+                            onPressed: () =>
+                                Navigator.of(context).maybePop(),
+                            size: 38,
+                            iconSize: 20,
+                            plain: true,
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            '搜索',
+                            style: TextStyle(
+                              fontSize: 18,
+                              fontWeight: FontWeight.w700,
+                              color: context.colors.textPrimary,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 16),
+                      TvSearchKeyboard(
+                        query: _draft,
+                        onAppend: _tvAppend,
+                        onDelete: _tvDelete,
+                        onClear: _clear,
+                        onSearch: _tvSearchFirst,
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 24),
+                Expanded(
+                  child: CustomScrollView(
+                    slivers: <Widget>[
+                      ...bodySlivers,
+                      const SliverToBoxAdapter(child: SizedBox(height: 26)),
+                    ],
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),

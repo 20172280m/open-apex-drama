@@ -9,6 +9,7 @@ import 'package:apexduanju/data/repository/mock_repositories.dart';
 import 'package:apexduanju/providers/data_providers.dart';
 import 'package:apexduanju/screens/search_screen.dart';
 import 'package:apexduanju/theme/app_theme.dart';
+import 'package:apexduanju/widgets/app_pill_button.dart';
 
 void main() {
   const MethodChannel channel = MethodChannel('apexduanju/device');
@@ -55,14 +56,82 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  testWidgets('遥控模式进搜索页时强制调起系统键盘', (
+  testWidgets('遥控模式进搜索页显示应用内键盘且无文本框', (
     WidgetTester tester,
   ) async {
     tvControlModeNotifier.value = true;
 
     await pumpSearch(tester);
 
-    expect(calls, contains('showKeyboard'));
+    expect(find.byType(TextField), findsNothing);
+    expect(find.text('A'), findsOneWidget);
+    expect(find.text('Z'), findsOneWidget);
+    expect(find.text('删除'), findsOneWidget);
+    expect(find.widgetWithText(AppPillButton, '搜索'), findsOneWidget);
+    // 应用内键盘布局不再走系统输入法强行调起。
+    expect(calls, isNot(contains('showKeyboard')));
+  });
+
+  testWidgets('按字母键拼出拼音并删掉最后一个字符', (
+    WidgetTester tester,
+  ) async {
+    tvControlModeNotifier.value = true;
+    await pumpSearch(tester);
+
+    await tester.tap(find.text('A'));
+    await tester.pump();
+    await tester.tap(find.text('B'));
+    await tester.pump();
+    expect(find.text('ab'), findsOneWidget);
+
+    await tester.tap(find.text('删除'));
+    await tester.pump();
+    expect(find.text('ab'), findsNothing);
+    expect(find.text('a'), findsOneWidget);
+  });
+
+  testWidgets('拼拼音后右侧出现中文联想，点候选词提交搜索', (
+    WidgetTester tester,
+  ) async {
+    tvControlModeNotifier.value = true;
+    await pumpSearch(tester);
+
+    await tester.tap(find.text('A'));
+    await tester.pump();
+    await tester.tap(find.text('B'));
+    await tester.pump();
+    // 防抖 350ms 后联想落地（mock 回显前缀）。
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
+    expect(find.text('ab 短剧'), findsOneWidget);
+
+    await tester.tap(find.text('ab 短剧'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('「ab 短剧」'), findsWidgets);
+  });
+
+  testWidgets('键盘搜索键提交联想第一位而不是拼音本身', (
+    WidgetTester tester,
+  ) async {
+    tvControlModeNotifier.value = true;
+    await pumpSearch(tester);
+
+    await tester.tap(find.text('A'));
+    await tester.pump();
+    await tester.tap(find.text('B'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.widgetWithText(AppPillButton, '搜索'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pumpAndSettle();
+
+    // 提交的是中文候选词「ab 短剧」，不是拼音串「ab」。
+    expect(find.textContaining('「ab 短剧」'), findsWidgets);
   });
 
   testWidgets('非遥控模式进搜索页不调起系统键盘', (
