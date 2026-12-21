@@ -147,6 +147,59 @@ class PlayerScreen extends ConsumerStatefulWidget {
   ConsumerState<PlayerScreen> createState() => _PlayerScreenState();
 }
 
+/// 一个「可见状态 + 空闲超时自动隐藏」槽位。
+///
+/// 控制层与解锁角标共用同一套计时启停、条件校验和显隐入口，避免维护两份
+/// 几乎相同的计时器逻辑；具体状态读写与可隐藏条件由调用方注入。
+class _AutoHideSlot {
+  _AutoHideSlot({
+    required this.readVisible,
+    required this.writeVisible,
+    required this.canHide,
+    required this.delay,
+  });
+
+  final bool Function() readVisible;
+  final void Function(bool visible) writeVisible;
+  final bool Function() canHide;
+  final Duration Function() delay;
+  Timer? _timer;
+
+  void cancel() {
+    _timer?.cancel();
+    _timer = null;
+  }
+
+  void schedule() {
+    cancel();
+    if (!canHide()) return;
+    _timer = Timer(delay(), () {
+      _timer = null;
+      if (canHide()) {
+        writeVisible(false);
+      }
+    });
+  }
+
+  void show({bool autoHide = true}) {
+    if (!readVisible()) {
+      writeVisible(true);
+    }
+    if (autoHide) {
+      schedule();
+    } else {
+      cancel();
+    }
+  }
+
+  void hideNow() {
+    cancel();
+    if (readVisible()) {
+      writeVisible(false);
+    }
+  }
+}
+
 class _PlayerScreenState extends ConsumerState<PlayerScreen>
     with SingleTickerProviderStateMixin {
   // media_kit 依赖原生库；纯 Dart 环境（如 widget 测试）初始化会抛错，
@@ -531,10 +584,58 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
-  /// 控制层自动隐藏延时：桌面鼠标静置 3 秒；移动端全屏 2 秒。
+  /// 控制层自动隐藏延时：桌面 3 秒；移动端 2 秒。
   static const Duration _controlsAutoHideDelay = Duration(seconds: 3);
   static const Duration _mobileControlsAutoHideDelay = Duration(seconds: 2);
-  Timer? _controlsHideTimer;
+
+  /// 解锁角标自动隐藏延时：桌面端与移动端统一 5 秒。
+  static const Duration _unlockAutoHideDelay = Duration(seconds: 5);
+
+  /// 当前按下的指针：按住按钮、拖动滑块期间不自动隐藏控制层/解锁角标。
+  final Set<int> _activePointers = <int>{};
+
+  Duration get _controlsAutoHideDuration => _isMobilePlatform
+      ? _mobileControlsAutoHideDelay
+      : _controlsAutoHideDelay;
+
+  late final _AutoHideSlot _controlsHide = _AutoHideSlot(
+    readVisible: () => _controlsVisible,
+    writeVisible: _setControlsVisible,
+    canHide: () => _canAutoHideControls,
+    delay: () => _controlsAutoHideDuration,
+  );
+
+  void _setControlsVisible(bool visible) {
+    if (!mounted || _controlsVisible == visible) {
+      return;
+    }
+    setState(() => _controlsVisible = visible);
+  }
+
+  /// 当前是否满足控制层自动隐藏前提。
+  ///
+  /// 只判断状态，不关心计时器是否已经启动。
+  bool get _canAutoHideControls =>
+      _controlsVisible &&
+      _playing &&
+      !_scrubbing &&
+      _miniSeekPreview == null &&
+      _activePointers.isEmpty &&
+      _playerRouteCurrent &&
+      !_controlsLocked;
+
+  void _cancelControlsHide() => _controlsHide.cancel();
+
+  /// 安排控制层自动隐藏。
+  ///
+  /// 移动端与桌面统一：播放中 2 秒（桌面 3 秒）后隐藏；
+  /// 暂停、按住/拖动、弹层打开等状态不隐藏，见 [_canAutoHideControls]。
+  void _scheduleControlsHide() => _controlsHide.schedule();
+
+  void _showControls({bool autoHide = true}) =>
+      _controlsHide.show(autoHide: autoHide);
+
+  void _hideControlsNow() => _controlsHide.hideNow();
 
   /// 片尾暂停的「补弹」计时：media_kit 播完先发 playing(false)，此刻还不能
   /// 确定是播完还是用户暂停。先压 350ms，completed 一到就取消；真不是播完
@@ -558,41 +659,47 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// Windows 窗口和移动端横屏提供入口。
   bool _controlsLocked = false;
   bool _unlockVisible = false;
-  Timer? _unlockHideTimer;
-
-  /// 指针是否停在解锁角标上：停住时不再计时隐藏，否则刚要点的按钮会自己消失。
-  bool _unlockHovered = false;
-  bool _overControls = false;
   bool _playerRouteCurrent = true;
+
+  late final _AutoHideSlot _unlockHide = _AutoHideSlot(
+    readVisible: () => _unlockVisible,
+    writeVisible: _setUnlockVisible,
+    canHide: () => _canAutoHideUnlockBadge,
+    delay: () => _unlockAutoHideDelay,
+  );
+
+  void _setUnlockVisible(bool visible) {
+    if (!mounted || _unlockVisible == visible) {
+      return;
+    }
+    setState(() => _unlockVisible = visible);
+  }
 
   bool get _desktopFullscreen =>
       _isWindowFullscreenPlatform && _isFullscreen && !_miniPlayer;
 
-  Widget _controlHover(Widget child) {
-    if (!_desktopFullscreen) return child;
-    return MouseRegion(
-      onEnter: (_) {
-        _overControls = true;
-        _controlsHideTimer?.cancel();
-      },
-      onExit: (_) {
-        _overControls = false;
-        _scheduleControlsHide();
-      },
-      child: child,
-    );
+  /// 当前是否满足解锁角标自动隐藏前提。
+  ///
+  /// 与控件控制层同一套“活动 + 超时”模型：锁定态下任意用户活动显示并
+  /// 重置计时；播放中才按 [_unlockAutoHideDelay] 超时隐藏，暂停时与控制栏
+  /// 一样常显；指针静止在角标上不冻结计时，弹层打开/指针按住期间不隐藏。
+  bool get _canAutoHideUnlockBadge =>
+      _controlsLocked &&
+      _unlockVisible &&
+      _playing &&
+      _activePointers.isEmpty &&
+      _playerRouteCurrent;
+
+  void _cancelUnlockHide() => _unlockHide.cancel();
+  void _scheduleUnlockHide() => _unlockHide.schedule();
+
+  /// 用户活动时显示/保持解锁角标并重置隐藏计时。
+  void _showUnlockBadge({bool autoHide = true}) {
+    if (!_controlsLocked) return;
+    _unlockHide.show(autoHide: autoHide);
   }
 
-  void _showWindowsUnlock() {
-    if (!_unlockVisible) setState(() => _unlockVisible = true);
-    _unlockHideTimer?.cancel();
-    if (_unlockHovered) {
-      return;
-    }
-    _unlockHideTimer = Timer(_controlsAutoHideDelay, () {
-      if (mounted) setState(() => _unlockVisible = false);
-    });
-  }
+  void _hideUnlockBadgeNow() => _unlockHide.hideNow();
 
   /// 定时关闭：倒计时到点或本集播完时停止播放并退出，见 [_closeForSleepTimer]。
   late final SleepTimer _sleepTimer = SleepTimer(
@@ -706,33 +813,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   void _onMouseHover(PointerEvent event) {
     if (_controlsLocked) {
-      if (_isWindowsPlatform) _showWindowsUnlock();
+      _showUnlockBadge();
       return;
     }
-    if (!_controlsVisible) {
-      setState(() => _controlsVisible = true);
-    }
-    _scheduleControlsHide();
-  }
-
-  /// 安排控制层自动隐藏。
-  ///
-  /// 移动端与桌面统一：播放中 2 秒（桌面 3 秒）后隐藏；
-  /// 暂停时常显（见 [_onPlayingChanged]），拖进度中不隐藏（见定时器回调）。
-  void _scheduleControlsHide() {
-    _controlsHideTimer?.cancel();
-    if (_desktopFullscreen && (_overControls || !_playerRouteCurrent)) return;
-    final bool mobile = _isMobilePlatform;
-    final Duration delay = mobile
-        ? _mobileControlsAutoHideDelay
-        : _controlsAutoHideDelay;
-    _controlsHideTimer = Timer(delay, () {
-      // 暂停中不自动隐藏；正在拖动进度也不隐藏。
-      if (mounted && _playing && !_scrubbing &&
-          _miniSeekPreview == null && _controlsVisible) {
-        setState(() => _controlsVisible = false);
-      }
-    });
+    _showControls();
   }
 
   /// 片尾暂停的补弹：先压一小会儿，等 completed 确认是否进入自动连播。
@@ -746,16 +830,55 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       if (!mounted || _playing || _autoAdvanceTransition) {
         return;
       }
-      if (!_controlsVisible) {
-        setState(() => _controlsVisible = true);
-      }
+      _showControls(autoHide: false);
     });
   }
 
-  /// 桌面单击画面：切换播放状态。控制层隐藏时先唤出，再切播放
-  /// （与主流桌面播放器一致：单击永远切播放，控制层靠移动鼠标）。
+  /// 鼠标单击画面：切换播放状态。
+  ///
+  /// 桌面鼠标维持桌面语义（单击立即切播放/暂停，不做双击延迟）；
+  /// 触屏/触控笔点击走 [_handleScreenTapUp] 的来源分流。
   void _onDesktopTap() {
     _togglePlay();
+  }
+
+  /// 触摸/触控笔（含倒置触控笔）属于直接输入，不走桌面鼠标语义。
+  bool _isDirectPointerKind(PointerDeviceKind kind) =>
+      kind == PointerDeviceKind.touch ||
+      kind == PointerDeviceKind.stylus ||
+      kind == PointerDeviceKind.invertedStylus;
+
+  /// Windows 触摸会同时合成鼠标事件：记录最近一次直接输入的位置，
+  /// 在很短的 [_directInputDedupeWindow] 内同一位置的鼠标点击视为同一批
+  /// 合成事件并忽略。窗口不能超过双击判定窗口：Windows 会把鼠标坐标移到
+  /// 触摸位置，过宽的时间窗会把随后同位置的真实鼠标点击误吞。一次真实触摸
+  /// 只吞掉一次合成鼠标点击。
+  static const Duration _directInputDedupeWindow = Duration(milliseconds: 50);
+  static const double _directInputDedupeDistance = 24;
+  Timer? _directInputDedupeTimer;
+  Offset? _lastDirectInputPos;
+
+  void _recordDirectInput(Offset globalPosition) {
+    _lastDirectInputPos = globalPosition;
+    _directInputDedupeTimer?.cancel();
+    _directInputDedupeTimer = Timer(_directInputDedupeWindow, () {
+      _directInputDedupeTimer = null;
+      _lastDirectInputPos = null;
+    });
+  }
+
+  bool _isRecentDirectInput(Offset globalPosition) {
+    final Offset? pos = _lastDirectInputPos;
+    if (pos == null) {
+      return false;
+    }
+    return (globalPosition - pos).distance <= _directInputDedupeDistance;
+  }
+
+  void _consumeDirectInputDedupe() {
+    _directInputDedupeTimer?.cancel();
+    _directInputDedupeTimer = null;
+    _lastDirectInputPos = null;
   }
 
   /// 双击判定窗口。比 Flutter 默认的 300ms 略宽：手速稍慢或设备输入
@@ -766,21 +889,38 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   DateTime? _lastTapAt;
   Offset? _lastTapPos;
 
-  /// 统一的画面点击序列：单击延后 [_doubleTapWindow] 执行，期间来了
-  /// 第二次点击就升级为双击。锁定态直接忽略并清掉待定单击。
+  void _cancelPendingTouchTap() {
+    _pendingTapTimer?.cancel();
+    _pendingTapTimer = null;
+    _lastTapAt = null;
+    _lastTapPos = null;
+  }
+
+  /// 统一的画面点击序列：按 PointerEvent 来源分流。
+  ///
+  /// - 鼠标：立即切换播放/暂停（桌面语义）；真实鼠标点击会取消尚未落地的
+  ///   触摸待定单击，避免触摸单击延迟执行反向覆盖鼠标操作结果；
+  /// - 触摸/触控笔：延后 [_doubleTapWindow] 判定单击/双击。桌面触屏、
+  ///   Android 平板与移动端横屏复用「单击显隐控制栏、双击切播放」；
+  ///   移动端竖屏保留一次点击直接切播放/暂停；
+  /// - Windows 触摸合成的鼠标事件按位置与时间窗去重，优先真实触摸；
+  /// - 锁定态的点击由 `onTapUp` 直接唤出解锁角标，不进入本方法。
   void _handleScreenTapUp(TapUpDetails details) {
-    if (_controlsLocked) {
-      _pendingTapTimer?.cancel();
-      _pendingTapTimer = null;
-      _lastTapAt = null;
+    final DateTime now = DateTime.now();
+    final bool directInput = _isDirectPointerKind(details.kind);
+    if (!directInput && _isRecentDirectInput(details.globalPosition)) {
+      // Windows 触摸合成的鼠标点击：交给真实触摸事件处理，避免同一次
+      // 点按被触摸和合成鼠标各触发一次。
+      _consumeDirectInputDedupe();
       return;
     }
-    // 桌面没有双击语义，单击立即生效，不做 320ms 延迟。
-    if (!_isMobilePlatform) {
+    if (!directInput) {
+      _cancelPendingTouchTap();
       _onDesktopTap();
       return;
     }
-    final DateTime now = DateTime.now();
+    _recordDirectInput(details.globalPosition);
+    final bool touchControlsMode = !_isMobilePlatform || _isWideLayout;
     final bool isDouble =
         _pendingTapTimer != null &&
         _lastTapAt != null &&
@@ -792,7 +932,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _pendingTapTimer = null;
       _lastTapAt = null;
       _lastTapPos = null;
-      _onScreenDoubleTap();
+      _onScreenDoubleTap(touchControlsMode: touchControlsMode);
       return;
     }
     _lastTapAt = now;
@@ -801,67 +941,64 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _pendingTapTimer = null;
       _lastTapAt = null;
       _lastTapPos = null;
-      _onScreenSingleTap();
+      _onScreenSingleTap(touchControlsMode: touchControlsMode);
     });
   }
 
-  /// 单击语义：
-  /// - 桌面：切播放状态（控制层靠鼠标移动唤出）；
+  /// 触摸/触控笔单击语义：
+  /// - 桌面触屏、Android 平板与移动端横屏（长视频惯例）：只管唤出/收起
+  ///   控制栏；暂停态通用常显，不响应收起；
   /// - 移动端竖屏（信息流惯例）：一次点击直接切播放/暂停，
-  ///   控制层跟随播放状态显隐，不再「先出栏、第二下才暂停」；
-  /// - 移动端横屏（长视频惯例）：只管唤出/收起控制栏。
-  void _onScreenSingleTap() {
+  ///   控制层跟随播放状态显隐，不再「先出栏、第二下才暂停」。
+  void _onScreenSingleTap({required bool touchControlsMode}) {
     if (!mounted || _controlsLocked) {
       return;
     }
-    if (!_isMobilePlatform) {
-      _onDesktopTap();
-      return;
-    }
-    if (_isWideLayout) {
-      setState(() => _controlsVisible = !_controlsVisible);
+    if (touchControlsMode) {
+      if (!_playing) {
+        _showControls(autoHide: false);
+        return;
+      }
       if (_controlsVisible) {
-        _scheduleControlsHide();
+        _hideControlsNow();
       } else {
-        _controlsHideTimer?.cancel();
+        _showControls();
       }
       return;
     }
-    if (!_controlsVisible) {
-      setState(() => _controlsVisible = true);
-    }
+    _showControls(autoHide: false);
     _togglePlay();
   }
 
-  /// 双击语义：仅移动端横屏切播放/暂停。竖屏双击留给后续
-  /// 「双击收藏」类交互，这里不切状态，避免与单击互相抵消。
-  void _onScreenDoubleTap() {
+  /// 触摸/触控笔双击语义：桌面触屏与移动端横屏切播放/暂停；移动端
+  /// 竖屏双击留给后续「双击收藏」类交互，这里不切状态，避免与单击抵消。
+  void _onScreenDoubleTap({required bool touchControlsMode}) {
     if (!mounted || _controlsLocked) {
       return;
     }
-    if (_isMobilePlatform && _isWideLayout) {
+    if (touchControlsMode) {
       _togglePlay();
     }
   }
 
-  /// 切换控制层锁定。锁定时立即收起控制层并取消隐藏计时，
-  /// Windows 的解锁按钮随鼠标活动短暂显示。
+  /// 切换控制层锁定。锁定时立即收起控制层并取消隐藏计时，同时显示解锁
+  /// 角标并按“活动 + 5 秒超时”自动隐藏；解锁时收起角标。
   void _toggleLock() {
-    _unlockHideTimer?.cancel();
+    final bool locking = !_controlsLocked;
     setState(() {
-      _controlsLocked = !_controlsLocked;
-      // 角标可能在建/销毁时被指针「压着」，重置悬停态避免状态卡住。
-      _unlockHovered = false;
-      _overControls = false;
-      if (_controlsLocked) {
-        _controlsVisible = false;
-        _controlsHideTimer?.cancel();
-      } else if (_isWindowsPlatform) {
-        _controlsVisible = true;
-        _scheduleControlsHide();
-      }
+      _controlsLocked = locking;
     });
-    if (_isWindowsPlatform && _controlsLocked) _showWindowsUnlock();
+    if (locking) {
+      _activePointers.clear();
+      _hideControlsNow();
+      _showUnlockBadge();
+    } else {
+      _activePointers.clear();
+      _hideUnlockBadgeNow();
+      // 解锁后重新展示一次控制栏作为操作反馈；播放中按当前平台超时自动隐藏，
+      // 暂停时保持常显。
+      _showControls();
+    }
   }
 
   /// 本集是否已经播到片尾。
@@ -974,10 +1111,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _autoAdvanceTimeout = null;
       }
       _scheduleControlsHide();
+      // 锁定态恢复播放后，解锁角标同步恢复超时隐藏计时。
+      _scheduleUnlockHide();
     } else {
       // 暂停时常显，方便操作面板；但片尾自动连播不是用户暂停，控制层
       // 必须保持收起，否则每次切集都会弹出标题栏和进度条。
-      _controlsHideTimer?.cancel();
+      _cancelControlsHide();
+      // 暂停态解锁角标同样常显，不继续倒计时隐藏。
+      _cancelUnlockHide();
       final bool suppress = shouldSuppressPauseControls(
         autoPlay: _autoPlay,
         sleepTimerStopsAtEpisodeEnd: _sleepTimer.stopsAtEpisodeEnd,
@@ -993,9 +1134,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       } else {
         _pendingControlsReveal?.cancel();
         _pendingControlsReveal = null;
-        if (mounted && !_controlsVisible) {
-          setState(() => _controlsVisible = true);
-        }
+        _showControls(autoHide: false);
       }
     }
     // 播放/暂停切换必须重建：中央暂停浮标的透明度读的是 [_playing]，
@@ -1014,8 +1153,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     final current = _route?.isCurrent ?? true;
     if (_playerRouteCurrent != current) {
       _playerRouteCurrent = current;
-      if (_desktopFullscreen) {
-        _controlsVisible = true;
+      if (!current) {
+        _activePointers.clear();
+        _cancelControlsHide();
+        _cancelUnlockHide();
+      } else if (_controlsLocked) {
+        _showUnlockBadge();
+      } else if (_desktopFullscreen) {
+        _showControls();
+      } else {
         _scheduleControlsHide();
       }
     }
@@ -1239,8 +1385,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     // 必须最先释放生命周期监听：后续 _player.dispose() 之后若还有
     // onHide 回调进来，_persistProgress 读到已销毁的 player 会抛。
     _lifecycle.dispose();
-    _unlockHideTimer?.cancel();
+    _cancelUnlockHide();
     _pendingTapTimer?.cancel();
+    _directInputDedupeTimer?.cancel();
     // macOS 置顶必须在退页时复位，否则退出播放页后窗口永久悬浮。
     _resetWindowPin();
     if (_miniPlayer) {
@@ -1283,7 +1430,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
     HardwareKeyboard.instance.removeHandler(_handleKeyEvent);
     _arrowRightHoldTimer?.cancel();
-    _controlsHideTimer?.cancel();
+    _activePointers.clear();
+    _cancelControlsHide();
     _pendingControlsReveal?.cancel();
     _autoAdvanceTimeout?.cancel();
     _lastFrame?.dispose();
@@ -2129,7 +2277,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 旧进度条与下一集集号在同一帧里闪一下。
   void _beginAutoAdvance() {
     _autoAdvanceTransition = true;
-    _controlsHideTimer?.cancel();
+    _cancelControlsHide();
     _pendingControlsReveal?.cancel();
     _pendingControlsReveal = null;
     // 解析挂住 / bytevc2 重试时不能一直“冻结帧 + 无控件 + 无加载圈”。
@@ -2149,7 +2297,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _freezeFrame = null;
       _lastFrame?.dispose();
       _lastFrame = null;
-      setState(() => _controlsVisible = false);
+      _hideControlsNow();
       _promotePreload();
       return;
     }
@@ -2157,7 +2305,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _freezeFrame?.dispose();
     _freezeFrame = _lastFrame;
     _lastFrame = null;
-    setState(() => _controlsVisible = false);
+    _hideControlsNow();
     if (!_onEpisodeCompleted()) {
       _endAutoAdvanceTransition(revealControls: true);
       setState(() {});
@@ -2175,7 +2323,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _pendingControlsReveal?.cancel();
     _pendingControlsReveal = null;
     if (revealControls) {
-      _controlsVisible = true;
+      _showControls(autoHide: false);
     }
     _freezeFrame?.dispose();
     _freezeFrame = null;
@@ -2526,7 +2674,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   Future<void> _toggleFullscreen() async {
     if (_miniPlayer || _windowBusy) return;
     final bool fullscreen = !_isFullscreen;
-    _overControls = false;
     setState(() => _isFullscreen = fullscreen);
     if (_isWindowFullscreenPlatform) {
       _windowBusy = true;
@@ -2543,14 +2690,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _windowBusy = false;
       }
       if (!mounted) return;
-      if (fullscreen) {
-        _scheduleControlsHide();
-      } else {
-        _controlsHideTimer?.cancel();
-        if (mounted && !_controlsVisible) {
-          setState(() => _controlsVisible = true);
-        }
-      }
+      // 桌面进入/退出全屏都重新展示控制栏并重置计时：播放中按空闲超时
+      // 隐藏，暂停时常显。
+      _showControls();
       return;
     }
     if (fullscreen) {
@@ -2563,10 +2705,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _scheduleControlsHide();
     } else {
       // 退出全屏回到竖屏：取消计时并保证控制层可见。
-      _controlsHideTimer?.cancel();
-      if (mounted && !_controlsVisible) {
-        setState(() => _controlsVisible = true);
-      }
+      _showControls(autoHide: false);
       SystemChrome.setPreferredOrientations(<DeviceOrientation>[
         DeviceOrientation.portraitUp,
       ]);
@@ -3649,8 +3788,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _openedSeriesId = _seriesId;
       _openedEpisode = nextEpisode;
       _autoAdvanceTransition = false;
-      _controlsVisible = false;
     });
+    _hideControlsNow();
     _listenCompleted(nextPlayer);
     _observeProgress(nextPlayer);
     unawaited(_persistProgress(force: true));
@@ -3712,6 +3851,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     _scrubbing = true;
+    _cancelControlsHide();
     _scrubTarget = player.state.position;
     setState(() {});
   }
@@ -3864,8 +4004,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                             value: fraction,
                             semanticFormatterCallback: (value) =>
                                 _formatDuration(total * value),
-                            onChangeStart: (value) =>
-                                setState(() => _miniSeekPreview = value),
+                            onChangeStart: (value) {
+                              _cancelControlsHide();
+                              setState(() => _miniSeekPreview = value);
+                            },
                             onChanged: total > Duration.zero
                                 ? (value) =>
                                       setState(() => _miniSeekPreview = value)
@@ -3918,7 +4060,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     // 竖屏胶囊容器：半透明深底 + 细描边，让按钮组在画面上是一个
     // 悬浮工具条而不是散落的大字按钮；横屏（compact=false）保持原样。
     if (!compact) {
-      return _controlHover(rail);
+      return rail;
     }
     return DecoratedBox(
       decoration: BoxDecoration(
@@ -4092,11 +4234,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           child: Scaffold(
             backgroundColor: AppTokens.playerBackground,
             // 手势方案：
-            // - 点击：桌面切播放状态（控制层由鼠标移动唤出，见
-            //   [_onDesktopTap]）；移动端竖屏一次点击直接切播放/暂停；
-            //   移动端横屏单击只管唤出/收起控制栏、双击切播放（长视频惯例），
-            //   单击/双击统一走 [_handleScreenTapUp] 的自建时序（320ms 窗口）。
-            // - 锁定后仅通过角标解锁，Windows 点画面可唤出角标。
+            // - 点击按 PointerEvent 来源分流（[_handleScreenTapUp]）：
+            //   鼠标维持桌面语义，单击立即切播放；触摸/触控笔复用移动横屏
+            //   语义，单击显隐控制栏、双击切播放（桌面触屏同样生效）；
+            //   移动端竖屏触摸保留一次点击切播放/暂停；
+            //   触摸与合成鼠标按位置和时间窗去重，优先真实触摸。
+            // - 锁定后仅通过角标解锁，桌面/移动端点击画面可唤出角标。
             // - 上下滑切集用底层 Listener 直接比对指针位移，绕开手势竞技场，
             //   避免被子级滚动/滑块等识别器抢走；
             // - 长按左/右半屏持续快退/快进，左右滑拖动进度（竞技场里按住不动
@@ -4114,9 +4257,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                 // 不注册 onTap/onDoubleTap，避免 Flutter 默认 300ms 双击
                 // 窗口把手速稍慢的双击退化成两次单击。控制层按钮的点击
                 // 会被手势竞技场吃掉，不会误触发画面点击。
-                onTapUp: windowsLocked
-                    ? (_) => _showWindowsUnlock()
-                    : locked ? null : _handleScreenTapUp,
+                onTapUp: locked
+                    ? (_) => _showUnlockBadge()
+                    : _handleScreenTapUp,
                 // 长按画面：仅移动端临时 2x，松手恢复原倍速。
                 // 桌面端不挂长按，保持原有鼠标/空格交互不变。
                 // 移动端竖屏：长按中间 1/3 弹播放设置，左右两侧仍是临时 2x。
@@ -4174,13 +4317,25 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                   onPointerSignal: _handleWheelSignal,
                   onPointerDown: (PointerDownEvent event) {
                     _pointerStart = event.position;
-                    // 任意点击（含控制栏按钮）都刷新自动隐藏计时，
-                    // 避免操作后控制层一直挂着不隐藏。
-                    if (_controlsVisible) {
+                    _activePointers.add(event.pointer);
+                    if (_isDirectPointerKind(event.kind)) {
+                      _recordDirectInput(event.position);
+                    }
+                    // 按住任意控件（含控制栏按钮）期间先停表，
+                    // 松手后再恢复自动隐藏计时；锁定态则唤出解锁角标。
+                    if (_controlsLocked) {
+                      _showUnlockBadge();
+                    } else {
                       _scheduleControlsHide();
                     }
                   },
                   onPointerUp: (PointerUpEvent event) {
+                    _activePointers.remove(event.pointer);
+                    if (_controlsLocked) {
+                      _scheduleUnlockHide();
+                    } else {
+                      _scheduleControlsHide();
+                    }
                     final Offset? start = _pointerStart;
                     _pointerStart = null;
                     if (_controlsLocked) {
@@ -4201,6 +4356,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                       } else {
                         _playPrevious();
                       }
+                    }
+                  },
+                  onPointerCancel: (PointerCancelEvent event) {
+                    _activePointers.remove(event.pointer);
+                    _pointerStart = null;
+                    if (_controlsLocked) {
+                      _scheduleUnlockHide();
+                    } else {
+                      _scheduleControlsHide();
                     }
                   },
                   child: Stack(
@@ -4377,7 +4541,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                                 children: <Widget>[
                                   Align(
                                     alignment: Alignment.topCenter,
-                                    child: _controlHover(_PlayerTopBar(
+                                    child: _PlayerTopBar(
                                       drama: drama,
                                       episodeNumber: _episode,
                                       qualityLabel:
@@ -4403,7 +4567,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                                       downloadTooltip: _downloadLabelNow.isEmpty
                                           ? '下载本集'
                                           : _downloadLabelNow,
-                                    )),
+                                    ),
                                   ),
                                   // 播放锁与 Windows 缓存开关放在顶栏下方。
                                   if (_lockAvailable)
@@ -4414,7 +4578,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                                           left: 8,
                                           top: 52,
                                         ),
-                                        child: _controlHover(Row(
+                                        child: Row(
                                           mainAxisSize: MainAxisSize.min,
                                           children: [
                                             _GlassSquareButton(
@@ -4434,12 +4598,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                                                 onPressed: _toggleWindowsPreload,
                                               ),
                                           ],
-                                        )),
+                                        ),
                                       ),
                                     ),
                                   Align(
                                     alignment: Alignment.bottomCenter,
-                                    child: _controlHover(Column(
+                                    child: Column(
                                       mainAxisSize: MainAxisSize.min,
                                       children: <Widget>[
                                         if (_player != null)
@@ -4569,7 +4733,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                                           ),
                                         ],
                                       ],
-                                    )),
+                                    ),
                                   ),
                                 ],
                               ),
@@ -4638,30 +4802,19 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                             ),
                           ),
                         ),
-                      // 锁定角标独立于遮罩，移动端常驻，Windows 随鼠标活动显示。
-                      // 与控制层无关地放在最上层，保证锁定态唯一可点目标。
-                      if (locked && (!windowsLocked || _unlockVisible))
+                      // 锁定角标独立于遮罩，桌面端与移动端统一随用户活动显示，
+                      // 按 5 秒超时自动隐藏；与控制层无关地放在最上层，保证
+                      // 锁定态唯一可点目标。
+                      if (locked && _unlockVisible)
                         Align(
                           alignment: Alignment.topLeft,
                           child: SafeArea(
                             child: Padding(
                               padding: const EdgeInsets.only(left: 8, top: 52),
-                              // 指针停在角标上时取消自动隐藏：否则「移过去正要
-                              // 点」的那 3 秒一到，唯一能解锁的按钮会自己消失。
-                              child: MouseRegion(
-                                onEnter: (PointerEnterEvent _) {
-                                  _unlockHovered = true;
-                                  _unlockHideTimer?.cancel();
-                                },
-                                onExit: (PointerExitEvent _) {
-                                  _unlockHovered = false;
-                                  if (_controlsLocked) _showWindowsUnlock();
-                                },
-                                child: _GlassSquareButton(
-                                  icon: Icons.lock_rounded,
-                                  tooltip: '解除锁定',
-                                  onPressed: _toggleLock,
-                                ),
+                              child: _GlassSquareButton(
+                                icon: Icons.lock_rounded,
+                                tooltip: '解除锁定',
+                                onPressed: _toggleLock,
                               ),
                             ),
                           ),

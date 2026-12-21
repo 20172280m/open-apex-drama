@@ -125,4 +125,33 @@ void main() {
       lessThanOrEqualTo(3),
     );
   });
+
+  testWidgets('拖动进度条期间控制栏不自动隐藏，松手后恢复计时', (
+    WidgetTester tester,
+  ) async {
+    await pumpPlayer(tester);
+    await created.single.play();
+    await tester.pump();
+
+    double controlsOpacity() => tester
+        .widget<AnimatedOpacity>(find.byKey(const Key('player-controls')))
+        .opacity;
+    expect(controlsOpacity(), 1);
+
+    final Rect rect = tester.getRect(progressBar());
+    final TestGesture gesture = await tester.startGesture(
+      Offset(rect.left + rect.width * 0.2, rect.center.dy),
+    );
+    for (int i = 0; i < 4; i++) {
+      await gesture.moveBy(Offset(rect.width * 0.1, 0));
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    await tester.pump(const Duration(seconds: 3));
+    expect(controlsOpacity(), 1, reason: '按住拖动进度条期间不自动隐藏控制栏');
+
+    await gesture.up();
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 3));
+    expect(controlsOpacity(), 0, reason: '松手后恢复自动隐藏计时');
+  });
 }
