@@ -806,10 +806,50 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     });
   }
 
-  /// 桌面单击画面：切换播放状态。控制层隐藏时先唤出，再切播放
-  /// （与主流桌面播放器一致：单击永远切播放，控制层靠移动鼠标）。
+  /// 鼠标单击画面：切换播放状态。
+  ///
+  /// 桌面鼠标维持桌面语义（单击立即切播放/暂停，不做双击延迟）；
+  /// 触屏/触控笔点击走 [_handleScreenTapUp] 的来源分流。
   void _onDesktopTap() {
     _togglePlay();
+  }
+
+  /// 触摸/触控笔（含倒置触控笔）属于直接输入，不走桌面鼠标语义。
+  bool _isDirectPointerKind(PointerDeviceKind kind) =>
+      kind == PointerDeviceKind.touch ||
+      kind == PointerDeviceKind.stylus ||
+      kind == PointerDeviceKind.invertedStylus;
+
+  /// Windows 触摸会同时合成鼠标事件：记录最近一次直接输入的位置，
+  /// 在 [_directInputDedupeWindow] 内同一位置的鼠标点击视为合成事件并忽略。
+  /// 用计时器而不是墙上时钟做时间窗，一次真实触摸只吞掉一次合成鼠标点击，
+  /// 避免影响紧随其后的真实鼠标操作。
+  static const Duration _directInputDedupeWindow = Duration(milliseconds: 350);
+  static const double _directInputDedupeDistance = 24;
+  Timer? _directInputDedupeTimer;
+  Offset? _lastDirectInputPos;
+
+  void _recordDirectInput(Offset globalPosition) {
+    _lastDirectInputPos = globalPosition;
+    _directInputDedupeTimer?.cancel();
+    _directInputDedupeTimer = Timer(_directInputDedupeWindow, () {
+      _directInputDedupeTimer = null;
+      _lastDirectInputPos = null;
+    });
+  }
+
+  bool _isRecentDirectInput(Offset globalPosition) {
+    final Offset? pos = _lastDirectInputPos;
+    if (pos == null) {
+      return false;
+    }
+    return (globalPosition - pos).distance <= _directInputDedupeDistance;
+  }
+
+  void _consumeDirectInputDedupe() {
+    _directInputDedupeTimer?.cancel();
+    _directInputDedupeTimer = null;
+    _lastDirectInputPos = null;
   }
 
   /// 双击判定窗口。比 Flutter 默认的 300ms 略宽：手速稍慢或设备输入
@@ -820,8 +860,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   DateTime? _lastTapAt;
   Offset? _lastTapPos;
 
-  /// 统一的画面点击序列：单击延后 [_doubleTapWindow] 执行，期间来了
-  /// 第二次点击就升级为双击。锁定态直接忽略并清掉待定单击。
+  /// 统一的画面点击序列：按 PointerEvent 来源分流。
+  ///
+  /// - 鼠标：立即切换播放/暂停（桌面语义）；
+  /// - 触摸/触控笔：延后 [_doubleTapWindow] 判定单击/双击。桌面触屏与
+  ///   移动端横屏复用「单击显隐控制栏、双击切播放」；移动端竖屏保留
+  ///   一次点击直接切播放/暂停；
+  /// - Windows 触摸合成的鼠标事件按位置与时间窗去重，优先真实触摸；
+  /// - 锁定态直接忽略并清掉待定单击。
   void _handleScreenTapUp(TapUpDetails details) {
     if (_controlsLocked) {
       _pendingTapTimer?.cancel();
@@ -829,12 +875,20 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _lastTapAt = null;
       return;
     }
-    // 桌面没有双击语义，单击立即生效，不做 320ms 延迟。
-    if (!_isMobilePlatform) {
+    final DateTime now = DateTime.now();
+    final bool directInput = _isDirectPointerKind(details.kind);
+    if (!directInput && _isRecentDirectInput(details.globalPosition)) {
+      // Windows 触摸合成的鼠标点击：交给真实触摸事件处理，避免同一次
+      // 点按被触摸和合成鼠标各触发一次。
+      _consumeDirectInputDedupe();
+      return;
+    }
+    if (!directInput) {
       _onDesktopTap();
       return;
     }
-    final DateTime now = DateTime.now();
+    _recordDirectInput(details.globalPosition);
+    final bool touchControlsMode = !_isMobilePlatform || _isWideLayout;
     final bool isDouble =
         _pendingTapTimer != null &&
         _lastTapAt != null &&
@@ -846,7 +900,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _pendingTapTimer = null;
       _lastTapAt = null;
       _lastTapPos = null;
-      _onScreenDoubleTap();
+      _onScreenDoubleTap(touchControlsMode: touchControlsMode);
       return;
     }
     _lastTapAt = now;
@@ -855,24 +909,23 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _pendingTapTimer = null;
       _lastTapAt = null;
       _lastTapPos = null;
-      _onScreenSingleTap();
+      _onScreenSingleTap(touchControlsMode: touchControlsMode);
     });
   }
 
-  /// 单击语义：
-  /// - 桌面：切播放状态（控制层靠鼠标移动唤出）；
+  /// 触摸/触控笔单击语义：
+  /// - 桌面触屏与移动端横屏（长视频惯例）：只管唤出/收起控制栏；
   /// - 移动端竖屏（信息流惯例）：一次点击直接切播放/暂停，
-  ///   控制层跟随播放状态显隐，不再「先出栏、第二下才暂停」；
-  /// - 移动端横屏（长视频惯例）：只管唤出/收起控制栏。
-  void _onScreenSingleTap() {
+  ///   控制层跟随播放状态显隐，不再「先出栏、第二下才暂停」。
+  void _onScreenSingleTap({required bool touchControlsMode}) {
     if (!mounted || _controlsLocked) {
       return;
     }
-    if (!_isMobilePlatform) {
-      _onDesktopTap();
-      return;
-    }
-    if (_isWideLayout) {
+    if (touchControlsMode) {
+      if (!_playing) {
+        _showControls(autoHide: false);
+        return;
+      }
       if (_controlsVisible) {
         _hideControlsNow();
       } else {
@@ -880,17 +933,21 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       }
       return;
     }
+    if (!_isMobilePlatform) {
+      _onDesktopTap();
+      return;
+    }
     _showControls(autoHide: false);
     _togglePlay();
   }
 
-  /// 双击语义：仅移动端横屏切播放/暂停。竖屏双击留给后续
-  /// 「双击收藏」类交互，这里不切状态，避免与单击互相抵消。
-  void _onScreenDoubleTap() {
+  /// 触摸/触控笔双击语义：桌面触屏与移动端横屏切播放/暂停；移动端
+  /// 竖屏双击留给后续「双击收藏」类交互，这里不切状态，避免与单击抵消。
+  void _onScreenDoubleTap({required bool touchControlsMode}) {
     if (!mounted || _controlsLocked) {
       return;
     }
-    if (_isMobilePlatform && _isWideLayout) {
+    if (touchControlsMode) {
       _togglePlay();
     }
   }
@@ -1301,6 +1358,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _lifecycle.dispose();
     _cancelUnlockHide();
     _pendingTapTimer?.cancel();
+    _directInputDedupeTimer?.cancel();
     // macOS 置顶必须在退页时复位，否则退出播放页后窗口永久悬浮。
     _resetWindowPin();
     if (_miniPlayer) {
@@ -4147,11 +4205,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           child: Scaffold(
             backgroundColor: AppTokens.playerBackground,
             // 手势方案：
-            // - 点击：桌面切播放状态（控制层由鼠标移动唤出，见
-            //   [_onDesktopTap]）；移动端竖屏一次点击直接切播放/暂停；
-            //   移动端横屏单击只管唤出/收起控制栏、双击切播放（长视频惯例），
-            //   单击/双击统一走 [_handleScreenTapUp] 的自建时序（320ms 窗口）。
-            // - 锁定后仅通过角标解锁，Windows 点画面可唤出角标。
+            // - 点击按 PointerEvent 来源分流（[_handleScreenTapUp]）：
+            //   鼠标维持桌面语义，单击立即切播放；触摸/触控笔复用移动横屏
+            //   语义，单击显隐控制栏、双击切播放（桌面触屏同样生效）；
+            //   移动端竖屏触摸保留一次点击切播放/暂停；
+            //   触摸与合成鼠标按位置和时间窗去重，优先真实触摸。
+            // - 锁定后仅通过角标解锁，桌面/移动端点击画面可唤出角标。
             // - 上下滑切集用底层 Listener 直接比对指针位移，绕开手势竞技场，
             //   避免被子级滚动/滑块等识别器抢走；
             // - 长按左/右半屏持续快退/快进，左右滑拖动进度（竞技场里按住不动
@@ -4230,6 +4289,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                   onPointerDown: (PointerDownEvent event) {
                     _pointerStart = event.position;
                     _activePointers.add(event.pointer);
+                    if (_isDirectPointerKind(event.kind)) {
+                      _recordDirectInput(event.position);
+                    }
                     // 按住任意控件（含控制栏按钮）期间先停表，
                     // 松手后再恢复自动隐藏计时；锁定态则唤出解锁角标。
                     if (_controlsLocked) {
