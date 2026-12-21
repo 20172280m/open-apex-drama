@@ -147,6 +147,59 @@ class PlayerScreen extends ConsumerStatefulWidget {
   ConsumerState<PlayerScreen> createState() => _PlayerScreenState();
 }
 
+/// 一个「可见状态 + 空闲超时自动隐藏」槽位。
+///
+/// 控制层与解锁角标共用同一套计时启停、条件校验和显隐入口，避免维护两份
+/// 几乎相同的计时器逻辑；具体状态读写与可隐藏条件由调用方注入。
+class _AutoHideSlot {
+  _AutoHideSlot({
+    required this.readVisible,
+    required this.writeVisible,
+    required this.canHide,
+    required this.delay,
+  });
+
+  final bool Function() readVisible;
+  final void Function(bool visible) writeVisible;
+  final bool Function() canHide;
+  final Duration Function() delay;
+  Timer? _timer;
+
+  void cancel() {
+    _timer?.cancel();
+    _timer = null;
+  }
+
+  void schedule() {
+    cancel();
+    if (!canHide()) return;
+    _timer = Timer(delay(), () {
+      _timer = null;
+      if (canHide()) {
+        writeVisible(false);
+      }
+    });
+  }
+
+  void show({bool autoHide = true}) {
+    if (!readVisible()) {
+      writeVisible(true);
+    }
+    if (autoHide) {
+      schedule();
+    } else {
+      cancel();
+    }
+  }
+
+  void hideNow() {
+    cancel();
+    if (readVisible()) {
+      writeVisible(false);
+    }
+  }
+}
+
 class _PlayerScreenState extends ConsumerState<PlayerScreen>
     with SingleTickerProviderStateMixin {
   // media_kit 依赖原生库；纯 Dart 环境（如 widget 测试）初始化会抛错，
@@ -537,7 +590,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   /// 解锁角标自动隐藏延时：桌面端与移动端统一 5 秒。
   static const Duration _unlockAutoHideDelay = Duration(seconds: 5);
-  Timer? _controlsHideTimer;
 
   /// 当前按下的指针：按住按钮、拖动滑块期间不自动隐藏控制层/解锁角标。
   final Set<int> _activePointers = <int>{};
@@ -545,6 +597,20 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   Duration get _controlsAutoHideDuration => _isMobilePlatform
       ? _mobileControlsAutoHideDelay
       : _controlsAutoHideDelay;
+
+  late final _AutoHideSlot _controlsHide = _AutoHideSlot(
+    readVisible: () => _controlsVisible,
+    writeVisible: _setControlsVisible,
+    canHide: () => _canAutoHideControls,
+    delay: () => _controlsAutoHideDuration,
+  );
+
+  void _setControlsVisible(bool visible) {
+    if (!mounted || _controlsVisible == visible) {
+      return;
+    }
+    setState(() => _controlsVisible = visible);
+  }
 
   /// 当前是否满足控制层自动隐藏前提。
   ///
@@ -558,44 +624,18 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _playerRouteCurrent &&
       !_controlsLocked;
 
-  void _cancelControlsHide() {
-    _controlsHideTimer?.cancel();
-    _controlsHideTimer = null;
-  }
+  void _cancelControlsHide() => _controlsHide.cancel();
 
   /// 安排控制层自动隐藏。
   ///
   /// 移动端与桌面统一：播放中 2 秒（桌面 3 秒）后隐藏；
   /// 暂停、按住/拖动、弹层打开等状态不隐藏，见 [_canAutoHideControls]。
-  void _scheduleControlsHide() {
-    _cancelControlsHide();
-    if (!_canAutoHideControls) return;
-    _controlsHideTimer = Timer(_controlsAutoHideDuration, () {
-      _controlsHideTimer = null;
-      // 暂停中不自动隐藏；正在拖动进度也不隐藏。
-      if (mounted && _canAutoHideControls) {
-        setState(() => _controlsVisible = false);
-      }
-    });
-  }
+  void _scheduleControlsHide() => _controlsHide.schedule();
 
-  void _showControls({bool autoHide = true}) {
-    if (!_controlsVisible) {
-      setState(() => _controlsVisible = true);
-    }
-    if (autoHide) {
-      _scheduleControlsHide();
-    } else {
-      _cancelControlsHide();
-    }
-  }
+  void _showControls({bool autoHide = true}) =>
+      _controlsHide.show(autoHide: autoHide);
 
-  void _hideControlsNow() {
-    _cancelControlsHide();
-    if (_controlsVisible) {
-      setState(() => _controlsVisible = false);
-    }
-  }
+  void _hideControlsNow() => _controlsHide.hideNow();
 
   /// 片尾暂停的「补弹」计时：media_kit 播完先发 playing(false)，此刻还不能
   /// 确定是播完还是用户暂停。先压 350ms，completed 一到就取消；真不是播完
@@ -619,8 +659,21 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// Windows 窗口和移动端横屏提供入口。
   bool _controlsLocked = false;
   bool _unlockVisible = false;
-  Timer? _unlockHideTimer;
   bool _playerRouteCurrent = true;
+
+  late final _AutoHideSlot _unlockHide = _AutoHideSlot(
+    readVisible: () => _unlockVisible,
+    writeVisible: _setUnlockVisible,
+    canHide: () => _canAutoHideUnlockBadge,
+    delay: () => _unlockAutoHideDelay,
+  );
+
+  void _setUnlockVisible(bool visible) {
+    if (!mounted || _unlockVisible == visible) {
+      return;
+    }
+    setState(() => _unlockVisible = visible);
+  }
 
   bool get _desktopFullscreen =>
       _isWindowFullscreenPlatform && _isFullscreen && !_miniPlayer;
@@ -637,41 +690,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _activePointers.isEmpty &&
       _playerRouteCurrent;
 
-  void _cancelUnlockHide() {
-    _unlockHideTimer?.cancel();
-    _unlockHideTimer = null;
-  }
-
-  void _scheduleUnlockHide() {
-    _cancelUnlockHide();
-    if (!_canAutoHideUnlockBadge) return;
-    _unlockHideTimer = Timer(_unlockAutoHideDelay, () {
-      _unlockHideTimer = null;
-      if (mounted && _canAutoHideUnlockBadge) {
-        setState(() => _unlockVisible = false);
-      }
-    });
-  }
+  void _cancelUnlockHide() => _unlockHide.cancel();
+  void _scheduleUnlockHide() => _unlockHide.schedule();
 
   /// 用户活动时显示/保持解锁角标并重置隐藏计时。
   void _showUnlockBadge({bool autoHide = true}) {
     if (!_controlsLocked) return;
-    if (!_unlockVisible) {
-      setState(() => _unlockVisible = true);
-    }
-    if (autoHide) {
-      _scheduleUnlockHide();
-    } else {
-      _cancelUnlockHide();
-    }
+    _unlockHide.show(autoHide: autoHide);
   }
 
-  void _hideUnlockBadgeNow() {
-    _cancelUnlockHide();
-    if (_unlockVisible) {
-      setState(() => _unlockVisible = false);
-    }
-  }
+  void _hideUnlockBadgeNow() => _unlockHide.hideNow();
 
   /// 定时关闭：倒计时到点或本集播完时停止播放并退出，见 [_closeForSleepTimer]。
   late final SleepTimer _sleepTimer = SleepTimer(
@@ -863,18 +891,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 统一的画面点击序列：按 PointerEvent 来源分流。
   ///
   /// - 鼠标：立即切换播放/暂停（桌面语义）；
-  /// - 触摸/触控笔：延后 [_doubleTapWindow] 判定单击/双击。桌面触屏与
-  ///   移动端横屏复用「单击显隐控制栏、双击切播放」；移动端竖屏保留
-  ///   一次点击直接切播放/暂停；
+  /// - 触摸/触控笔：延后 [_doubleTapWindow] 判定单击/双击。桌面触屏、
+  ///   Android 平板与移动端横屏复用「单击显隐控制栏、双击切播放」；
+  ///   移动端竖屏保留一次点击直接切播放/暂停；
   /// - Windows 触摸合成的鼠标事件按位置与时间窗去重，优先真实触摸；
-  /// - 锁定态直接忽略并清掉待定单击。
+  /// - 锁定态的点击由 `onTapUp` 直接唤出解锁角标，不进入本方法。
   void _handleScreenTapUp(TapUpDetails details) {
-    if (_controlsLocked) {
-      _pendingTapTimer?.cancel();
-      _pendingTapTimer = null;
-      _lastTapAt = null;
-      return;
-    }
     final DateTime now = DateTime.now();
     final bool directInput = _isDirectPointerKind(details.kind);
     if (!directInput && _isRecentDirectInput(details.globalPosition)) {
@@ -914,7 +936,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   /// 触摸/触控笔单击语义：
-  /// - 桌面触屏与移动端横屏（长视频惯例）：只管唤出/收起控制栏；
+  /// - 桌面触屏、Android 平板与移动端横屏（长视频惯例）：只管唤出/收起
+  ///   控制栏；暂停态通用常显，不响应收起；
   /// - 移动端竖屏（信息流惯例）：一次点击直接切播放/暂停，
   ///   控制层跟随播放状态显隐，不再「先出栏、第二下才暂停」。
   void _onScreenSingleTap({required bool touchControlsMode}) {
@@ -931,10 +954,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       } else {
         _showControls();
       }
-      return;
-    }
-    if (!_isMobilePlatform) {
-      _onDesktopTap();
       return;
     }
     _showControls(autoHide: false);
@@ -2294,7 +2313,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _pendingControlsReveal?.cancel();
     _pendingControlsReveal = null;
     if (revealControls) {
-      _controlsVisible = true;
+      _showControls(autoHide: false);
     }
     _freezeFrame?.dispose();
     _freezeFrame = null;
