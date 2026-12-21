@@ -5535,11 +5535,24 @@ class _RailTextAction extends StatelessWidget {
   }
 }
 
-class _ProgressBar extends StatelessWidget {
+/// 主播放进度条：拖动中只本地预览位置，松手才提交一次 seek。
+///
+/// issue #142：旧实现把每个拖动事件都变成一次 seek，快速拖动时
+/// 每秒几十上百个 seek 连发砸向播放器，画面卡顿甚至整进程崩溃。
+/// 与小窗进度条、全屏滑动调进度同一语义：预览只改显示，松手落点才 seek。
+class _ProgressBar extends StatefulWidget {
   const _ProgressBar({required this.value, required this.onSeek});
 
   final double value;
   final ValueChanged<double> onSeek;
+
+  @override
+  State<_ProgressBar> createState() => _ProgressBarState();
+}
+
+class _ProgressBarState extends State<_ProgressBar> {
+  /// 拖动中的预览分数；非拖动时为 null，显示播放器真实位置。
+  double? _dragPreview;
 
   @override
   Widget build(BuildContext context) {
@@ -5548,21 +5561,42 @@ class _ProgressBar extends StatelessWidget {
       child: LayoutBuilder(
         builder: (BuildContext context, BoxConstraints constraints) {
           final double width = constraints.maxWidth;
-          final double playedWidth = width * value;
+          final double playedWidth = width * (_dragPreview ?? widget.value);
 
-          void handle(Offset localPosition) {
+          double? fractionAt(Offset localPosition) {
             if (width <= 0) {
-              return;
+              return null;
             }
-            onSeek((localPosition.dx / width).clamp(0.0, 1.0));
+            return (localPosition.dx / width).clamp(0.0, 1.0);
           }
 
           return GestureDetector(
+            key: const Key('player-progress-bar'),
             behavior: HitTestBehavior.opaque,
-            onTapDown: (TapDownDetails details) =>
-                handle(details.localPosition),
-            onHorizontalDragUpdate: (DragUpdateDetails details) =>
-                handle(details.localPosition),
+            // 单击：抬起时 seek 一次；拖动获胜后 tap 不再触发，
+            // 故一次拖动全程只在松手时发一次 seek。
+            onTapUp: (TapUpDetails details) {
+              final double? fraction = fractionAt(details.localPosition);
+              if (fraction != null) {
+                widget.onSeek(fraction);
+              }
+            },
+            onHorizontalDragStart: (DragStartDetails details) {
+              setState(() => _dragPreview = fractionAt(details.localPosition));
+            },
+            onHorizontalDragUpdate: (DragUpdateDetails details) {
+              setState(() => _dragPreview = fractionAt(details.localPosition));
+            },
+            onHorizontalDragEnd: (DragEndDetails details) {
+              final double? preview = _dragPreview;
+              setState(() => _dragPreview = null);
+              if (preview != null) {
+                widget.onSeek(preview);
+              }
+            },
+            onHorizontalDragCancel: () {
+              setState(() => _dragPreview = null);
+            },
             child: Stack(
               alignment: Alignment.centerLeft,
               children: <Widget>[
