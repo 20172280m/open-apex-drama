@@ -306,4 +306,72 @@ void main() {
     expect(created.single.state.playing, isFalse);
     expect(controlsOpacity(tester), 1);
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  testWidgets('鼠标点击取消尚未落地的触摸单击', (tester) async {
+    await pumpPlayer(tester);
+    await created.single.pause();
+    await tester.pump();
+    expect(created.single.state.playing, isFalse);
+    expect(controlsOpacity(tester), 1);
+
+    // 暂停态触屏摸一下，程序等 320ms 判定是否双击；鼠标在窗口内点击
+    // 另一位置恢复播放（避开同位置合成鼠标去重），触摸单击不应再落地。
+    await tester.tapAt(screenCenter);
+    await tester.pump(const Duration(milliseconds: 100));
+    final TestGesture mouse = await tester.createGesture(
+      kind: PointerDeviceKind.mouse,
+    );
+    await mouse.addPointer(location: const Offset(300, 200));
+    await mouse.down(const Offset(300, 200));
+    await mouse.up();
+    addTearDown(mouse.removePointer);
+    await tester.pump();
+    expect(created.single.state.playing, isTrue, reason: '鼠标点击恢复播放');
+    expect(controlsOpacity(tester), 1);
+
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(
+      controlsOpacity(tester),
+      1,
+      reason: '被鼠标点击取消的触摸单击不应在稍后落地收起控制栏',
+    );
+
+    await tester.pump(const Duration(seconds: 3));
+    expect(controlsOpacity(tester), 0, reason: '播放中按 3 秒超时正常隐藏');
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  testWidgets('触摸后同位置的真实鼠标点击不被去重丢弃', (tester) async {
+    await pumpPlayer(tester);
+    await created.single.pause();
+    await tester.pump();
+    expect(created.single.state.playing, isFalse);
+    expect(controlsOpacity(tester), 1);
+
+    // 触摸单击后 Windows 会把鼠标坐标移到触摸位置；稍后在同一位置单击真实鼠标。
+    await tester.tapAt(screenCenter);
+    await tester.pump(const Duration(milliseconds: 120));
+    final TestGesture mouse = await tester.createGesture(
+      kind: PointerDeviceKind.mouse,
+    );
+    await mouse.addPointer(location: screenCenter);
+    await mouse.down(screenCenter);
+    await mouse.up();
+    addTearDown(mouse.removePointer);
+    await tester.pump();
+    expect(
+      created.single.state.playing,
+      isTrue,
+      reason: '同位置真实鼠标点击不应被合成鼠标去重误吞',
+    );
+    expect(controlsOpacity(tester), 1);
+
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(
+      controlsOpacity(tester),
+      1,
+      reason: '鼠标点击已取消待定触摸单击，控制栏按播放中规则保持到超时',
+    );
+    await tester.pump(const Duration(seconds: 3));
+    expect(controlsOpacity(tester), 0, reason: '播放中按 3 秒超时正常隐藏');
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 }

@@ -849,10 +849,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       kind == PointerDeviceKind.invertedStylus;
 
   /// Windows 触摸会同时合成鼠标事件：记录最近一次直接输入的位置，
-  /// 在 [_directInputDedupeWindow] 内同一位置的鼠标点击视为合成事件并忽略。
-  /// 用计时器而不是墙上时钟做时间窗，一次真实触摸只吞掉一次合成鼠标点击，
-  /// 避免影响紧随其后的真实鼠标操作。
-  static const Duration _directInputDedupeWindow = Duration(milliseconds: 350);
+  /// 在很短的 [_directInputDedupeWindow] 内同一位置的鼠标点击视为同一批
+  /// 合成事件并忽略。窗口不能超过双击判定窗口：Windows 会把鼠标坐标移到
+  /// 触摸位置，过宽的时间窗会把随后同位置的真实鼠标点击误吞。一次真实触摸
+  /// 只吞掉一次合成鼠标点击。
+  static const Duration _directInputDedupeWindow = Duration(milliseconds: 50);
   static const double _directInputDedupeDistance = 24;
   Timer? _directInputDedupeTimer;
   Offset? _lastDirectInputPos;
@@ -888,9 +889,17 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   DateTime? _lastTapAt;
   Offset? _lastTapPos;
 
+  void _cancelPendingTouchTap() {
+    _pendingTapTimer?.cancel();
+    _pendingTapTimer = null;
+    _lastTapAt = null;
+    _lastTapPos = null;
+  }
+
   /// 统一的画面点击序列：按 PointerEvent 来源分流。
   ///
-  /// - 鼠标：立即切换播放/暂停（桌面语义）；
+  /// - 鼠标：立即切换播放/暂停（桌面语义）；真实鼠标点击会取消尚未落地的
+  ///   触摸待定单击，避免触摸单击延迟执行反向覆盖鼠标操作结果；
   /// - 触摸/触控笔：延后 [_doubleTapWindow] 判定单击/双击。桌面触屏、
   ///   Android 平板与移动端横屏复用「单击显隐控制栏、双击切播放」；
   ///   移动端竖屏保留一次点击直接切播放/暂停；
@@ -906,6 +915,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     if (!directInput) {
+      _cancelPendingTouchTap();
       _onDesktopTap();
       return;
     }
