@@ -35,15 +35,34 @@ enum UpdateChannel {
 final ValueNotifier<UpdateChannel> updateChannelNotifier =
     ValueNotifier<UpdateChannel>(UpdateChannel.prerelease);
 
+/// 用户是否显式选过通道：只有落盘值是合法 [UpdateChannel.storageValue]
+/// 时才为 true。它与「当前通道值」分开，是因为无落盘值时当前值回落到
+/// 默认的预发布——两者通道相同、语义不同（没表达过偏好 vs 明确选过）。
+/// 首次打开的通道引导靠它判断「已经表达过的人永不再弹」。
+final ValueNotifier<bool> updateChannelChosenNotifier = ValueNotifier<bool>(
+  false,
+);
+
 const String _kChannelKey = 'update.channel.v1';
+
+/// 通道引导「稍后再说」的落盘版本：本版本内不再弹，下个版本再弹。
+const String _kGuidePostponedVersionKey = 'update.channel.guidePostponed.v1';
+
+String? _guidePostponedVersion;
+
+/// 「稍后再说」时点过的版本号；未推迟过为 null。
+String? get guidePostponedVersion => _guidePostponedVersion;
 
 /// 启动时恢复更新通道偏好（在 runApp 前调用）。
 Future<void> loadUpdateChannel() async {
   try {
     final SharedPreferences prefs = await SharedPreferences.getInstance();
-    updateChannelNotifier.value = UpdateChannel.parse(
-      prefs.getString(_kChannelKey),
+    final String? raw = prefs.getString(_kChannelKey);
+    updateChannelNotifier.value = UpdateChannel.parse(raw);
+    updateChannelChosenNotifier.value = UpdateChannel.values.any(
+      (UpdateChannel channel) => channel.storageValue == raw,
     );
+    _guidePostponedVersion = prefs.getString(_kGuidePostponedVersionKey);
   } catch (_) {
     // 偏好读不出来不影响使用：按默认预发布通道处理。
   }
@@ -51,10 +70,34 @@ Future<void> loadUpdateChannel() async {
 
 Future<void> saveUpdateChannel(UpdateChannel channel) async {
   updateChannelNotifier.value = channel;
+  updateChannelChosenNotifier.value = true;
   try {
     final SharedPreferences prefs = await SharedPreferences.getInstance();
     await prefs.setString(_kChannelKey, channel.storageValue);
   } catch (_) {
     // 落盘失败不影响本次会话状态。
   }
+}
+
+/// 记录「稍后再说」推迟到的版本（含版本号本身）。版本号精确相等比较：
+/// 同版本不再弹，升到任意后续版本再弹。
+Future<void> saveGuidePostponedVersion(String version) async {
+  _guidePostponedVersion = version;
+  try {
+    final SharedPreferences prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kGuidePostponedVersionKey, version);
+  } catch (_) {
+    // 落盘失败不影响本次会话状态。
+  }
+}
+
+/// 通道引导是否该弹出：从未显式选过通道、且未在本版本推迟过。
+bool shouldShowUpdateChannelGuide({
+  required bool channelChosen,
+  required String? postponedVersion,
+  required String currentVersion,
+}) {
+  return !channelChosen &&
+      currentVersion.isNotEmpty &&
+      postponedVersion != currentVersion;
 }

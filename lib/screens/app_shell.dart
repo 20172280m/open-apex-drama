@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
+import '../app_state/update_channel_prefs.dart';
 import '../providers/sync_providers.dart';
 import '../services/update_mirror_probe.dart';
 import '../services/update_prompt.dart';
@@ -13,6 +14,7 @@ import '../theme/app_colors.dart';
 import '../widgets/ambient_glow.dart';
 import '../widgets/app_bottom_nav.dart';
 import '../widgets/app_side_nav.dart';
+import '../widgets/update_channel_guide.dart';
 import 'category_screen.dart';
 import 'following_screen.dart';
 import 'home_screen.dart';
@@ -114,7 +116,12 @@ class _AppShellState extends ConsumerState<AppShell> {
     // 会一直压着信息流的 active，切回触屏后仍然是暂停状态。
     FocusManager.instance.addHighlightModeListener(_onHighlightModeChanged);
     // 启动默认检查更新：静默模式（失败/已是最新不提示，仅发现新版弹窗）。
-    WidgetsBinding.instance.addPostFrameCallback((_) {
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      // 通道引导先行：它和启动更新检查同为模态，串行避免双弹窗叠加。
+      await _maybeShowChannelGuide();
+      if (!mounted) {
+        return;
+      }
       if (UpdateService.isSupported) {
         _startupUpdateCheck();
       }
@@ -136,6 +143,36 @@ class _AppShellState extends ConsumerState<AppShell> {
       }
     } catch (_) {
       // 同步初始化失败不影响主流程。
+    }
+  }
+
+  /// 首次打开通道引导：从未显式选过通道、本版本未推迟过时弹一次。
+  /// 确认即按所选通道落盘（显式选择后永不再弹）；推迟/关掉则记下当前版本，
+  /// 同版本不再弹、升任意后续版本再弹。
+  Future<void> _maybeShowChannelGuide() async {
+    try {
+      final PackageInfo info = await PackageInfo.fromPlatform();
+      if (!mounted ||
+          !shouldShowUpdateChannelGuide(
+            channelChosen: updateChannelChosenNotifier.value,
+            postponedVersion: guidePostponedVersion,
+            currentVersion: info.version,
+          )) {
+        return;
+      }
+      final UpdateChannel? picked = await showUpdateChannelGuide(context);
+      if (!mounted) {
+        return;
+      }
+      if (picked != null) {
+        await saveUpdateChannel(picked);
+        // 与设置页切换一致：清掉旧通道的检查缓存，紧接着的启动检查会重查。
+        await UpdateService.clearCache();
+      } else {
+        await saveGuidePostponedVersion(info.version);
+      }
+    } catch (_) {
+      // 插件未注册（测试环境）等情况：静默跳过。
     }
   }
 
