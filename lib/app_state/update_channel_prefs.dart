@@ -4,7 +4,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// 应用内更新通道：稳定 / 预发布。
 ///
 /// 稳定通道只收已转正的正式版；预发布通道额外收 GitHub prerelease
-/// Release（版本号同为 vx.y.z，无后缀）。默认稳定。
+/// Release（版本号同为 vx.y.z，无后缀）。默认预发布；已显式选过
+/// 稳定通道的用户有落盘值，不受默认变更影响。
 enum UpdateChannel {
   stable('stable', '稳定', '更稳定'),
   prerelease('prerelease', '预发布', '更新及时，可能不稳定');
@@ -26,13 +27,13 @@ enum UpdateChannel {
         return channel;
       }
     }
-    return UpdateChannel.stable;
+    return UpdateChannel.prerelease;
   }
 }
 
 /// 当前更新通道（文件内 load/save + 顶层 notifier，与其它 app_state 一致）。
 final ValueNotifier<UpdateChannel> updateChannelNotifier =
-    ValueNotifier<UpdateChannel>(UpdateChannel.stable);
+    ValueNotifier<UpdateChannel>(UpdateChannel.prerelease);
 
 const String _kChannelKey = 'update.channel.v1';
 
@@ -44,7 +45,7 @@ Future<void> loadUpdateChannel() async {
       prefs.getString(_kChannelKey),
     );
   } catch (_) {
-    // 偏好读不出来不影响使用：按默认稳定通道处理。
+    // 偏好读不出来不影响使用：按默认预发布通道处理。
   }
 }
 

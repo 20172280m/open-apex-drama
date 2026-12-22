@@ -7,11 +7,14 @@ void main() {
 
   setUp(() {
     SharedPreferences.setMockInitialValues(<String, Object>{});
-    updateChannelNotifier.value = UpdateChannel.stable;
+    updateChannelNotifier.value = UpdateChannel.prerelease;
   });
 
-  test('默认通道是 stable', () {
-    expect(updateChannelNotifier.value, UpdateChannel.stable);
+  test('无落盘值时默认通道是 prerelease', () async {
+    updateChannelNotifier.value = UpdateChannel.stable;
+    await loadUpdateChannel();
+    expect(updateChannelNotifier.value, UpdateChannel.prerelease);
+    expect(UpdateChannel.parse(null), UpdateChannel.prerelease);
   });
 
   test('saveUpdateChannel 更新 notifier 并落盘', () async {
@@ -32,9 +35,17 @@ void main() {
     expect(updateChannelNotifier.value, UpdateChannel.prerelease);
   });
 
-  test('持久化了非法值时回落 stable', () async {
+  test('持久化了非法值时回落默认的 prerelease', () async {
     SharedPreferences.setMockInitialValues(<String, Object>{
       'update.channel.v1': 'bogus',
+    });
+    await loadUpdateChannel();
+    expect(updateChannelNotifier.value, UpdateChannel.prerelease);
+  });
+
+  test('显式选过 stable 后重启仍是 stable，不被新默认覆盖', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      'update.channel.v1': 'stable',
     });
     await loadUpdateChannel();
     expect(updateChannelNotifier.value, UpdateChannel.stable);

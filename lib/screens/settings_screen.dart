@@ -169,22 +169,17 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   }
 
   /// 更新通道入口：稳定 / 预发布，点开弹层切换。
+  /// 走 SettingTile 的 value 路径（不要传 trailing，传了会替换掉默认
+  /// 的 value + 箭头，整行看起来不可点击；见 setting_tile.dart）。
   Widget _updateChannelTile() {
-    return SettingTile(
-      icon: Icons.alt_route_rounded,
-      title: '更新通道',
-      value: null,
-      trailing: ValueListenableBuilder<UpdateChannel>(
-        valueListenable: updateChannelNotifier,
-        builder: (BuildContext context, UpdateChannel channel, _) => Text(
-          channel.label,
-          style: TextStyle(
-            fontSize: 14,
-            color: context.colors.textSecondary,
-          ),
-        ),
+    return ValueListenableBuilder<UpdateChannel>(
+      valueListenable: updateChannelNotifier,
+      builder: (BuildContext context, UpdateChannel channel, _) => SettingTile(
+        icon: Icons.alt_route_rounded,
+        title: '更新通道',
+        value: channel.label,
+        onTap: _pickUpdateChannel,
       ),
-      onTap: _pickUpdateChannel,
     );
   }
 
