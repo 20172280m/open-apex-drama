@@ -6,6 +6,7 @@ import 'package:apexduanju/data/repository/mock_repositories.dart';
 import 'package:apexduanju/providers/data_providers.dart';
 import 'package:apexduanju/screens/settings_screen.dart';
 import 'package:apexduanju/theme/app_theme.dart';
+import 'package:apexduanju/widgets/pill_segmented_control.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -14,6 +15,7 @@ void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     updateChannelNotifier.value = UpdateChannel.prerelease;
+    updateChannelChosenNotifier.value = false;
   });
 
   Future<void> pumpSettings(WidgetTester tester) async {
@@ -35,49 +37,67 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  testWidgets('设置页展示更新通道入口，默认预发布且带箭头', (WidgetTester tester) async {
-    await pumpSettings(tester);
+  Finder channelTile() => find.ancestor(
+    of: find.text('更新通道'),
+    matching: find.byType(InkWell),
+  );
+
+  Future<void> scrollToChannelTile(WidgetTester tester) async {
     await tester.scrollUntilVisible(
       find.text('更新通道'),
       200,
       scrollable: find.byType(Scrollable).first,
     );
     await tester.pumpAndSettle();
+  }
+
+  testWidgets('更新通道是胶囊分段，两项都在行内，默认选中预发布', (
+    WidgetTester tester,
+  ) async {
+    await pumpSettings(tester);
+    await scrollToChannelTile(tester);
     expect(find.text('更新通道'), findsOneWidget);
-    expect(find.text('预发布'), findsWidgets);
-    // 入口行必须有 chevron，否则看起来不可点击（trailing 会替换默认箭头）。
-    final Finder tile = find.ancestor(
-      of: find.text('更新通道'),
-      matching: find.byType(InkWell),
+    final Finder control = find.descendant(
+      of: channelTile(),
+      matching: find.byType(PillSegmentedControl),
     );
+    expect(control, findsOneWidget);
+    final PillSegmentedControl widget =
+        tester.widget<PillSegmentedControl>(control);
+    expect(widget.labels, <String>['稳定', '预发布']);
+    expect(widget.selectedIndex, 1);
     expect(
       find.descendant(
-        of: tile,
+        of: channelTile(),
         matching: find.byIcon(Icons.chevron_right_rounded),
       ),
-      findsOneWidget,
+      findsNothing,
     );
   });
 
-  testWidgets('切换到预发布后 notifier 更新且入口文案变化', (WidgetTester tester) async {
-    updateChannelNotifier.value = UpdateChannel.stable;
+  testWidgets('点稳定段后 notifier 更新且落盘为已选', (
+    WidgetTester tester,
+  ) async {
     await pumpSettings(tester);
-    await tester.scrollUntilVisible(
-      find.text('更新通道'),
-      200,
-      scrollable: find.byType(Scrollable).first,
+    await scrollToChannelTile(tester);
+    await tester.tap(
+      find.descendant(of: channelTile(), matching: find.text('稳定')),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.text('更新通道'));
-    await tester.pumpAndSettle();
+    expect(updateChannelNotifier.value, UpdateChannel.stable);
+    expect(updateChannelChosenNotifier.value, isTrue);
+    final PillSegmentedControl widget = tester.widget<PillSegmentedControl>(
+      find.descendant(
+        of: channelTile(),
+        matching: find.byType(PillSegmentedControl),
+      ),
+    );
+    expect(widget.selectedIndex, 0);
 
-    // 弹出的选择框里两项带说明文案。
-    expect(find.text('预发布更新更及时，稳定更稳定'), findsOneWidget);
-    await tester.tap(find.text('预发布').last);
+    await tester.tap(
+      find.descendant(of: channelTile(), matching: find.text('预发布')),
+    );
     await tester.pumpAndSettle();
-
     expect(updateChannelNotifier.value, UpdateChannel.prerelease);
-    // 入口右侧摘要应显示当前通道。
-    expect(find.text('预发布'), findsWidgets);
   });
 }
