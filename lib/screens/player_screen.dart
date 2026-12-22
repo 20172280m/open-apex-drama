@@ -742,10 +742,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 定时关闭的退页只执行一次（completed 流事件与到点回调可能先后到达）。
   bool _sleepTimerClosing = false;
 
-  /// 当前是否横屏全屏布局（全屏请求或物理旋转任一成立）。
-  bool get _isWideLayout =>
-      _isFullscreen ||
-      MediaQuery.orientationOf(context) == Orientation.landscape;
+  /// 当前是否宽幅布局（全屏请求或窗口本身宽于高）。
+  /// 不用 MediaQuery.orientationOf：折叠屏内屏可能不遵守声明方向而缩放应用，
+  /// 方向与窗口形状对不上时应以形状为准（Apple 的 Duo 适配要求）。
+  bool get _isWideLayout {
+    final Size size = MediaQuery.sizeOf(context);
+    return _isFullscreen || size.width > size.height;
+  }
 
   /// 全屏按钮图标/文案所依据的全屏态。
   ///
@@ -797,8 +800,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   /// 返回前把方向与系统栏恢复成竖屏态，并等系统真正转回竖屏。
   ///
-  /// 轮询 MediaQuery 方向（最多 1.2 秒），旋转完成后再留两帧让详情页
-  /// 先完成竖屏布局，pop 时它就是以竖屏姿态接住转场，不再有横屏帧。
+  /// 轮询窗口形状（最多 1.2 秒）：不看系统报告的方向，折叠屏内屏
+  /// 方向与形状不一致时也不会傻等满 1.2 秒。转回竖形后再留两帧让
+  /// 详情页先完成竖屏布局，pop 时它就是以竖屏姿态接住转场，不再有横屏帧。
   Future<void> _restorePortraitBeforePop() async {
     // 伪横屏（issue #160）先复位整树旋转：不复位的话 MediaQuery 里是
     // 转置后的虚拟尺寸，轮询永远等不到「竖屏」，白白耗满 1.2 秒，
@@ -819,7 +823,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       if (!mounted) {
         return;
       }
-      if (MediaQuery.orientationOf(context) == Orientation.portrait) {
+      final Size windowSize = MediaQuery.sizeOf(context);
+      if (windowSize.height >= windowSize.width) {
         break;
       }
       await Future<void>.delayed(const Duration(milliseconds: 50));
@@ -2925,7 +2930,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         // 走退出分支恢复竖屏，与原物理横屏退出行为一致。
         final bool physicallyLandscape =
             screenRotationTurns.value % 4 == 0 &&
-            MediaQuery.orientationOf(context) == Orientation.landscape;
+            MediaQuery.sizeOf(context).width >
+                MediaQuery.sizeOf(context).height;
         if (!physicallyLandscape) {
           SystemChrome.setPreferredOrientations(<DeviceOrientation>[
             DeviceOrientation.portraitUp,
@@ -4605,12 +4611,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     final int nextEpisode = _episodeCount > 0 && _episode >= _episodeCount
         ? 1
         : _episode + 1;
-    // 横屏布局跟随实际屏幕方向：全屏按钮（SystemChrome 请求）与物理旋转
-    // （系统自动旋转）任一生效即采用横屏布局，避免部分设备方向请求被
-    // 系统忽略时竖屏锚点把操作栏顶到画面上半部。
-    final bool isWide =
-        _isFullscreen ||
-        MediaQuery.orientationOf(context) == Orientation.landscape;
+    // 横屏布局跟随窗口形状：全屏按钮（SystemChrome 请求）与物理旋转
+    // 任一生效都表现为宽>高。避免部分设备方向请求被系统忽略时，竖屏
+    // 锚点把操作栏顶到画面上半部；折叠屏内屏方向与形状不一致时同理。
+    final bool isWide = _isWideLayout;
     // 移动端竖屏：底部只留进度 + 全屏，传输按钮交给点按/滑动。
     final bool compactControls = !isWide && _isMobilePlatform;
     final double screenHeight = MediaQuery.sizeOf(context).height;
