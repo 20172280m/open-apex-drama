@@ -13,7 +13,7 @@ void main() {
 
   setUp(() {
     SharedPreferences.setMockInitialValues(<String, Object>{});
-    updateChannelNotifier.value = UpdateChannel.stable;
+    updateChannelNotifier.value = UpdateChannel.prerelease;
   });
 
   Future<void> pumpSettings(WidgetTester tester) async {
@@ -35,7 +35,7 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  testWidgets('设置页展示更新通道入口，默认稳定', (WidgetTester tester) async {
+  testWidgets('设置页展示更新通道入口，默认预发布且带箭头', (WidgetTester tester) async {
     await pumpSettings(tester);
     await tester.scrollUntilVisible(
       find.text('更新通道'),
@@ -44,10 +44,23 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(find.text('更新通道'), findsOneWidget);
-    expect(find.text('稳定'), findsWidgets);
+    expect(find.text('预发布'), findsWidgets);
+    // 入口行必须有 chevron，否则看起来不可点击（trailing 会替换默认箭头）。
+    final Finder tile = find.ancestor(
+      of: find.text('更新通道'),
+      matching: find.byType(InkWell),
+    );
+    expect(
+      find.descendant(
+        of: tile,
+        matching: find.byIcon(Icons.chevron_right_rounded),
+      ),
+      findsOneWidget,
+    );
   });
 
   testWidgets('切换到预发布后 notifier 更新且入口文案变化', (WidgetTester tester) async {
+    updateChannelNotifier.value = UpdateChannel.stable;
     await pumpSettings(tester);
     await tester.scrollUntilVisible(
       find.text('更新通道'),
