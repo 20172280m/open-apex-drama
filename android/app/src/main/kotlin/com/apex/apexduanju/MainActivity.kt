@@ -40,6 +40,13 @@ class MainActivity : FlutterActivity() {
                     "isTv" -> result.success(isTvEnvironment())
                     "showKeyboard" -> result.success(showKeyboard())
                     "supportedAbis" -> result.success(Build.SUPPORTED_ABIS.toList())
+                    "isSurfaceCompatDevice" -> result.success(isSurfaceCompatDevice())
+                    "setForceSurfaceTexture" -> {
+                        setForceSurfaceProducerGlTextures(
+                            call.argument<Boolean>("enabled") == true,
+                        )
+                        result.success(null)
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -53,6 +60,33 @@ class MainActivity : FlutterActivity() {
         packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
             (getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager)
                 ?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+
+    /**
+     * 视频输出兼容名单（issue #150）：名单机型的 Amlogic HEVC 解码器向
+     * Flutter 默认的 ImageReader Surface 分配输出缓冲失败（报 -1010），
+     * 播放器回退软解；走 SurfaceTexture 分支后硬解正常。只放实测确认
+     * 过的机型（DEVICE 与 MODEL 双条件，与报告者验证补丁同条件），
+     * 新增机型在此追加。放在原生侧是让 Dart 侧探测保持无平台细节。
+     */
+    private fun isSurfaceCompatDevice(): Boolean =
+        Build.DEVICE == "oneday" && Build.MODEL == "MIBOX4"
+
+    /**
+     * 置位 Flutter 引擎的 SurfaceProducer 全局开关：true 时此后创建的
+     * SurfaceProducer 走 SurfaceTexture 分支（已创建的实例不受影响）。
+     * 用反射设公开静态字段，避免编译期绑定引擎内部类——上游改名时
+     * 只降级为默认路径，不让构建断裂；失败时按默认行为继续。
+     */
+    private fun setForceSurfaceProducerGlTextures(enabled: Boolean) {
+        try {
+            val rendererClass =
+                Class.forName("io.flutter.embedding.engine.renderer.FlutterRenderer")
+            rendererClass.getField("debugForceSurfaceProducerGlTextures")
+                .setBoolean(null, enabled)
+        } catch (_: Exception) {
+            // 字段不存在 / 不可达时保持引擎默认输出，不影响其余功能。
+        }
+    }
 
     /**
      * 强制调起系统软键盘（电视端，issue #135）：电视上输入框只聚焦不弹键盘，
