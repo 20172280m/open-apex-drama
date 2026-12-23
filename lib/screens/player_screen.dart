@@ -269,6 +269,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 之后切集一律回退到片头暖存 + embed 重新开流。
   bool _texturePreloadDisabled = false;
 
+  /// 黑帧回退重建进行中（单飞）：期间拒绝切清晰度，避免两条重建链并发。
+  bool _textureBlackRebuilding = false;
+
   /// Windows 和 Android 共用片尾窗口，其余桌面平台保留 8 秒窗口。
   Duration get _preloadLead =>
       _isWindowsPlatform || defaultTargetPlatform == TargetPlatform.android
@@ -1072,6 +1075,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       }
       final ui.Codec codec = await ui.instantiateImageCodec(bytes);
       final ui.FrameInfo frame = await codec.getNextFrame();
+      codec.dispose();
       if (!mounted || player != _player || episode != _episode) {
         frame.image.dispose();
         return;
@@ -2079,7 +2083,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// open 新流可能黑屏，因此走 dispose → 重建 Player → [._boot] 重开
   /// → seek 回原位置的整条链路，Surface 等待时序与首次进场完全一致。
   Future<void> _switchQuality(StreamInfo target) async {
-    if (_switchingQuality || _loading) {
+    if (_switchingQuality || _loading || _textureBlackRebuilding) {
       return;
     }
     final Player? player = _player;
@@ -3844,11 +3848,17 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     // 真机验证为零黑帧时这条只多截一次图；纹理路在某些机型/驱动上出不来
     // 画面时靠它收场，而不是让用户整集看黑屏。
     if (defaultTargetPlatform == TargetPlatform.android) {
-      unawaited(_checkPromotedFrame(nextPlayer, nextEpisode));
+      unawaited(_checkPromotedFrame(nextPlayer, nextEpisode, _bootToken));
     }
     if (info != null) {
       unawaited(_loadDanmaku(info.id));
     }
+    // 本集经暖片头进场时挂在 _activeHead 上的回环服务随上一集播放器一并关掉；
+    // 先捕获局部再置空字段，避免延迟回调关掉新集的头缓存。
+    final EpisodeHeadCache? staleHead = _activeHead;
+    _activeHead = null;
+    // 与 _boot 对齐：提升进入新集后，片尾暖存回退要能重新启动（#149）。
+    _headPrefetchAttempted = false;
     // 旧播放器已经停在片尾；稍等一帧再释放，避免切纹理时抢音频设备。
     if (oldPlayer != null) {
       Future<void>.delayed(const Duration(milliseconds: 300), () async {
@@ -3858,32 +3868,51 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         try {
           await oldPlayer.dispose();
         } catch (_) {}
+        unawaited(staleHead?.close());
       });
+    } else {
+      unawaited(staleHead?.close());
     }
     unawaited(_prefetchNext());
   }
 
   /// 提升后黑帧兜底（issue #149）：第二路纹理播放器在模拟器与个别驱动上
-  /// 会「进度正常推进、画面全黑」，等 1.2 秒截一帧验证，确认全黑才回退；
-  /// 截图本身失败时放弃判定，绝不凭一次失败误杀正常画面。
-  Future<void> _checkPromotedFrame(Player player, int episode) async {
+  /// 会「进度正常推进、画面全黑」。判定必须同时满足：正在播放、没在缓冲、
+  /// 进度已过 1 秒（真黑帧的特征），且间隔 700ms 两次采样都黑——单次采样
+  /// 会把片头淡入/夜戏暗场误判成黑帧，还会误关整场无缝切集。截图本身
+  /// 失败时放弃判定，绝不凭一次失败误杀正常画面。守卫带上启动令牌与
+  /// 加载/投屏状态：prev→next 往返后同一播放器会被 _boot 重新开流，
+  /// 只查实例与集号会把旧判定套到新流上。
+  Future<void> _checkPromotedFrame(Player player, int episode, int token) async {
+    bool stillCurrent() =>
+        mounted &&
+        identical(_player, player) &&
+        _episode == episode &&
+        _cast == null &&
+        !_loading &&
+        token == _bootToken;
+    bool playingWithProgress() =>
+        player.state.playing &&
+        !player.state.buffering &&
+        player.state.position > const Duration(seconds: 1);
+
+    Future<bool> sampleBlack() async {
+      try {
+        return await _frameLooksBlack(player);
+      } catch (_) {
+        return false; // 截图/解码失败不判定，避免误回退。
+      }
+    }
+
     await Future<void>.delayed(const Duration(milliseconds: 1200));
-    if (!mounted || !identical(_player, player) || _episode != episode ||
-        _cast != null) {
-      return;
-    }
-    final bool black;
-    try {
-      black = await _frameLooksBlack(player);
-    } catch (_) {
-      return; // 截图/解码失败不判定，避免误回退。
-    }
-    if (!black || !mounted || !identical(_player, player) ||
-        _episode != episode) {
-      return;
-    }
+    if (!stillCurrent() || !playingWithProgress()) return;
+    if (!await sampleBlack() || !stillCurrent()) return;
+    await Future<void>.delayed(const Duration(milliseconds: 700));
+    if (!stillCurrent() || !playingWithProgress()) return;
+    if (!await sampleBlack() || !stillCurrent()) return;
     debugPrint('[player] 提升后纹理帧全黑，回退 embed 链路');
     _texturePreloadDisabled = true;
+    _disposePreload();
     _probe?.note('player_texture_black_fallback', <String, Object>{
       'episode': episode,
     });
@@ -3895,48 +3924,78 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     final Uint8List? bytes = await player.screenshot(format: 'image/jpeg');
     if (bytes == null || bytes.isEmpty) return false;
     final ui.Codec codec = await ui.instantiateImageCodec(bytes);
-    final ui.FrameInfo frame = await codec.getNextFrame();
     try {
-      final ui.Image image = frame.image;
-      final ByteData? data = await image.toByteData(
-        format: ui.ImageByteFormat.rawRgba,
-      );
-      if (data == null) return false;
-      return frameMostlyBlack(
-        rgba: data.buffer.asUint8List(),
-        width: image.width,
-        height: image.height,
-      );
+      final ui.FrameInfo frame = await codec.getNextFrame();
+      try {
+        final ui.Image image = frame.image;
+        final ByteData? data = await image.toByteData(
+          format: ui.ImageByteFormat.rawRgba,
+        );
+        if (data == null) return false;
+        return frameMostlyBlack(
+          rgba: data.buffer.asUint8List(),
+          width: image.width,
+          height: image.height,
+        );
+      } finally {
+        frame.image.dispose();
+      }
     } finally {
-      frame.image.dispose();
+      codec.dispose();
     }
   }
 
   /// 纹理路已被判黑：销毁它、换回 embed 主播放器，从当前进度重开本集。
   /// 与「硬解失败退软解」的重建路径互为镜像，区别是终点模式。
   Future<void> _rebuildEmbedAfterTextureBlack(Player blackPlayer) async {
+    if (_textureBlackRebuilding) return;
     final StreamInfo? stream = _currentStream;
     if (stream == null) return;
+    _textureBlackRebuilding = true;
     final Duration resume = blackPlayer.state.position;
     final bool wasPlaying = blackPlayer.state.playing;
-    await _completedSub?.cancel();
-    _completedSub = null;
-    _releaseProbe();
     try {
-      await blackPlayer.dispose();
+      await _completedSub?.cancel();
+      _completedSub = null;
+      _releaseProbe();
+      try {
+        await blackPlayer.dispose();
+      } catch (_) {
+        // 旧播放器销毁失败不阻塞重建（与 [_rebuildWithSoftwareDecode] 一致）。
+      }
+      // 等待期间若已被其他路径换掉播放器，不再覆盖现场。
+      if (!mounted || !identical(_player, blackPlayer)) return;
+      _player = null;
+      _controller = null;
+      _outputMode = VideoOutputMode.embed;
+      if (mounted) {
+        setState(() {});
+      }
+      _buildPlayer();
+      await _boot(stream: stream, resumeFrom: resume, playWhenReady: wasPlaying);
     } catch (_) {
-      // 旧播放器销毁失败不阻塞重建（与 [_rebuildWithSoftwareDecode] 一致）。
+      // 与软件重建相同的错误态兜底：重建失败时明确报错，不留无提示黑屏。
+      final PlayerProbe? probe = _probe;
+      if (probe != null) {
+        probe.note('player_open_failure', <String, Object>{
+          'failure': PlayerOpenFailure.exception,
+        });
+      } else {
+        widget.environment.diagnosticSink?.record(
+          'player_open_failure',
+          <String, Object>{'failure': PlayerOpenFailure.exception},
+        );
+      }
+      if (mounted) {
+        setState(() {
+          _loading = false;
+          _error = '播放器初始化失败';
+          _errorPosition = _player?.state.position;
+        });
+      }
+    } finally {
+      _textureBlackRebuilding = false;
     }
-    // 等待期间若已被其他路径换掉播放器，不再覆盖现场。
-    if (!mounted || !identical(_player, blackPlayer)) return;
-    _player = null;
-    _controller = null;
-    _outputMode = VideoOutputMode.embed;
-    if (mounted) {
-      setState(() {});
-    }
-    _buildPlayer();
-    await _boot(stream: stream, resumeFrom: resume, playWhenReady: wasPlaying);
   }
 
   /// 单步 seek（桌面 ←/→ 快捷键用）：在当前位置上叠加
