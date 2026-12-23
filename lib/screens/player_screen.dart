@@ -791,9 +791,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   /// 是否启用第二路预加载实现无缝连播。
   ///
-  /// 桌面与 Android 且未注入假播放器：widget 测试没有原生解码器，注入的
-  /// 假播放器也不该真的多开一路。Android 第二路走纹理管线备首帧，主路仍
-  /// 是 mediacodec_embed；共存失败时预加载记失败集号并回退开流（#149）。
+  /// 仅桌面且未注入假播放器：widget 测试没有原生解码器，注入的假播放器
+  /// 也不该真的多开一路。Android 已关此门禁（理由见
+  /// [seamlessPreloadEnabledForPlatform]），连播走 embed 主路 + 片头暖存。
   bool get _seamlessPreloadEnabled =>
       seamlessPreloadEnabledForPlatform(defaultTargetPlatform) &&
       !_texturePreloadDisabled &&
@@ -5353,16 +5353,16 @@ bool canWarmEpisodeHead({required StreamInfo stream, required Uri? uri}) =>
     uri.hasAuthority &&
     (uri.scheme == 'https' || uri.scheme == 'http');
 
-/// 允许第二路预加载做无缝切集的平台。桌面与 Android 走纹理管线备首帧；
-/// iOS 沿用单播放器开流。
+/// 允许第二路预加载做无缝切集的平台。仅桌面：纹理就是其主播放路径，
+/// 提升前后解码方式一致。Android 与 iOS 都沿用单播放器开流。
 ///
-/// Android 的纹理路预加载在 2026-12-23 模拟器原型验证时提升后画面全黑
-/// （模拟器无 GL 上下文，与当初改用 mediacodec_embed 的原因是同一个），
-/// 逻辑链路（备首帧→提升→续播）本身跑通。此处打开门禁是为了真机验证，
-/// 真机若同样全黑则改回关闭（issue #149）。
+/// Android 曾开纹理路预加载做真机验证（issue #149），二轮复测否决
+/// （issue #150）：第二路按 texture 模式建（vo=gpu + hwdec=no，全软解），
+/// 提升后整集都停在软解——2026-12-23 Mi Box S 一代实测自动连播第 3 集
+/// CPU ~92% 且无硬解资源，直开 embed 硬解仅 ~35%。Android 关门禁后
+/// 连播走 _boot 的 embed 开流，仍吃片头暖存（_nextHead）加速。
 @visibleForTesting
 bool seamlessPreloadEnabledForPlatform(TargetPlatform platform) =>
-    platform == TargetPlatform.android ||
     platform == TargetPlatform.windows ||
     platform == TargetPlatform.macOS ||
     platform == TargetPlatform.linux;
