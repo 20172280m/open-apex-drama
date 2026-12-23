@@ -98,6 +98,95 @@ void main() {
     expect(eligible(1, 2), isFalse);
   });
 
+  test('片头暖存资格：加密渐进 MP4 可暖，HLS/DASH/bytevc2 不可', () {
+    StreamInfo stream({
+      String url = 'https://cdn.example.com/ep.mp4',
+      String codec = 'bytevc1',
+      bool protectedStream = false,
+      String encryption = '',
+      bool hls = false,
+      bool dash = false,
+    }) => StreamInfo(
+      definition: '720p',
+      url: url,
+      backupUrl: '',
+      codec: codec,
+      protected: protectedStream,
+      encryption: encryption,
+      hls: hls,
+      dash: dash,
+    );
+
+    bool can(StreamInfo s, {String? uri}) =>
+        canWarmEpisodeHead(stream: s, uri: uri == null ? null : Uri.parse(uri));
+
+    final Uri good = Uri.parse('https://cdn.example.com/ep.mp4');
+    expect(canWarmEpisodeHead(stream: stream(), uri: good), isTrue);
+    // issue #149：加密 MP4 的字节在回环服务里原样转发，mpv 照常按
+    // decryption_key 解密，所以带密钥的流也要能暖，否则每次冷开流黑屏。
+    expect(
+      canWarmEpisodeHead(
+        stream: stream(protectedStream: true, encryption: 'cenc-aes-ctr'),
+        uri: good,
+      ),
+      isTrue,
+    );
+    expect(canWarmEpisodeHead(stream: stream(hls: true), uri: good), isFalse);
+    expect(canWarmEpisodeHead(stream: stream(dash: true), uri: good), isFalse);
+    expect(
+      canWarmEpisodeHead(stream: stream(codec: 'bytevc2'), uri: good),
+      isFalse,
+    );
+    expect(canWarmEpisodeHead(stream: stream(), uri: null), isFalse, reason: '无 uri');
+    expect(can(stream(), uri: 'ftp://cdn.example.com/ep.mp4'), isFalse);
+    expect(can(stream(url: '')), isFalse, reason: '空地址无 uri 时不可暖');
+  });
+
+  test('无缝预加载平台门禁：安卓与桌面开启，iOS 不开', () {
+    // 安卓门禁为真机验证而开：模拟器纹理路全黑是模拟器无 GL 的环境问题（#149）。
+    expect(seamlessPreloadEnabledForPlatform(TargetPlatform.android), isTrue);
+    expect(seamlessPreloadEnabledForPlatform(TargetPlatform.windows), isTrue);
+    expect(seamlessPreloadEnabledForPlatform(TargetPlatform.macOS), isTrue);
+    expect(seamlessPreloadEnabledForPlatform(TargetPlatform.linux), isTrue);
+    expect(seamlessPreloadEnabledForPlatform(TargetPlatform.iOS), isFalse);
+  });
+
+  test('安卓预加载首帧就绪：尺寸与时长都到位才算备好', () {
+    expect(
+      preloadFirstFrameReady(width: 720, height: 1280, duration: const Duration(seconds: 60)),
+      isTrue,
+    );
+    expect(
+      preloadFirstFrameReady(width: 0, height: 1280, duration: const Duration(seconds: 60)),
+      isFalse,
+    );
+    expect(
+      preloadFirstFrameReady(width: 720, height: 0, duration: const Duration(seconds: 60)),
+      isFalse,
+    );
+    expect(
+      preloadFirstFrameReady(width: 720, height: 1280, duration: Duration.zero),
+      isFalse,
+    );
+  });
+
+  test('黑帧判定：全黑帧判黑，任一采样像素够亮判非黑', () {
+    // 4x2 的纯黑 RGBA。
+    final black = Uint8List(4 * 2 * 4);
+    expect(frameMostlyBlack(rgba: black, width: 4, height: 2), isTrue);
+    // 混入一颗亮像素（采样步长在小图为 1，必然命中）。
+    final bright = Uint8List.fromList(black);
+    bright[0] = 200;
+    expect(frameMostlyBlack(rgba: bright, width: 4, height: 2), isFalse);
+    // 只有微光（< 阈值）仍视为黑，避免真机上死黑以外的噪声漏判。
+    final dim = Uint8List.fromList(black);
+    dim[4] = 4;
+    expect(frameMostlyBlack(rgba: dim, width: 4, height: 2), isTrue);
+    // 无像素数据无法判定，不误判。
+    expect(frameMostlyBlack(rgba: Uint8List(0), width: 0, height: 0), isFalse);
+    expect(frameMostlyBlack(rgba: Uint8List(4), width: 4, height: 2), isFalse);
+  });
+
   testWidgets('安卓竖屏自动下一集复用已出画的播放器并立即开流', (tester) async {
     await pumpPlayer(tester, size: const Size(390, 844));
     final player = created.single;
