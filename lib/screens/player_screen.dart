@@ -784,10 +784,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   /// 是否启用第二路预加载实现无缝连播。
   ///
-  /// 仅桌面且未注入假播放器：widget 测试没有原生解码器，注入的假播放器
-  /// 也不该真的多开一路。Android 的纹理路预加载代码在 _preloadNext 里
-  /// 备着，平台门禁在 seamlessPreloadEnabledForPlatform 处关着——原型
-  /// 在模拟器上提升后全黑，真机验证通过后改那里放行（issue #149）。
+  /// 桌面与 Android 且未注入假播放器：widget 测试没有原生解码器，注入的
+  /// 假播放器也不该真的多开一路。Android 第二路走纹理管线备首帧，主路仍
+  /// 是 mediacodec_embed；共存失败时预加载记失败集号并回退开流（#149）。
   bool get _seamlessPreloadEnabled =>
       seamlessPreloadEnabledForPlatform(defaultTargetPlatform) &&
       widget.environment.platformPlayerFactory == null &&
@@ -5208,15 +5207,16 @@ bool canWarmEpisodeHead({required StreamInfo stream, required Uri? uri}) =>
     uri.hasAuthority &&
     (uri.scheme == 'https' || uri.scheme == 'http');
 
-/// 允许第二路预加载做无缝切集的平台。桌面走纹理管线备首帧；iOS 与
-/// Android 沿用单播放器开流。
+/// 允许第二路预加载做无缝切集的平台。桌面与 Android 走纹理管线备首帧；
+/// iOS 沿用单播放器开流。
 ///
-/// Android 的纹理路预加载已实现（_preloadNext 安卓分支），但 2026-12-23
-/// 模拟器原型验证时提升后画面全黑（纹理路在模拟器无 GL 上下文，与当初
-/// 改用 mediacodec_embed 的原因是同一个），真机未验证前不放行。验证通过
-/// 只需把 android-or 改回来（issue #149）。
+/// Android 的纹理路预加载在 2026-12-23 模拟器原型验证时提升后画面全黑
+/// （模拟器无 GL 上下文，与当初改用 mediacodec_embed 的原因是同一个），
+/// 逻辑链路（备首帧→提升→续播）本身跑通。此处打开门禁是为了真机验证，
+/// 真机若同样全黑则改回关闭（issue #149）。
 @visibleForTesting
 bool seamlessPreloadEnabledForPlatform(TargetPlatform platform) =>
+    platform == TargetPlatform.android ||
     platform == TargetPlatform.windows ||
     platform == TargetPlatform.macOS ||
     platform == TargetPlatform.linux;

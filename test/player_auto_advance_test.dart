@@ -142,9 +142,9 @@ void main() {
     expect(can(stream(url: '')), isFalse, reason: '空地址无 uri 时不可暖');
   });
 
-  test('无缝预加载平台门禁：桌面开启，安卓待真机验证暂不放行，iOS 不开', () {
-    // 安卓纹理路预加载原型在模拟器提升后全黑，真机验证前保持关闭（#149）。
-    expect(seamlessPreloadEnabledForPlatform(TargetPlatform.android), isFalse);
+  test('无缝预加载平台门禁：安卓与桌面开启，iOS 不开', () {
+    // 安卓门禁为真机验证而开：模拟器纹理路全黑是模拟器无 GL 的环境问题（#149）。
+    expect(seamlessPreloadEnabledForPlatform(TargetPlatform.android), isTrue);
     expect(seamlessPreloadEnabledForPlatform(TargetPlatform.windows), isTrue);
     expect(seamlessPreloadEnabledForPlatform(TargetPlatform.macOS), isTrue);
     expect(seamlessPreloadEnabledForPlatform(TargetPlatform.linux), isTrue);
