@@ -8,9 +8,11 @@ import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.util.Log
 import android.view.inputmethod.InputMethodManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.embedding.engine.renderer.FlutterRenderer
 import io.flutter.plugin.common.MethodChannel
 
 /**
@@ -20,6 +22,7 @@ import io.flutter.plugin.common.MethodChannel
  */
 class MainActivity : FlutterActivity() {
     private companion object {
+        const val TAG = "ApexMainActivity"
         const val CHANNEL = "apexduanju/install"
         const val DEVICE_CHANNEL = "apexduanju/device"
     }
@@ -84,18 +87,14 @@ class MainActivity : FlutterActivity() {
     /**
      * 置位 Flutter 引擎的 SurfaceProducer 全局开关：true 时此后创建的
      * SurfaceProducer 走 SurfaceTexture 分支（已创建的实例不受影响）。
-     * 用反射设公开静态字段，避免编译期绑定引擎内部类——上游改名时
-     * 只降级为默认路径，不让构建断裂；失败时按默认行为继续。
+     * 必须编译期直引、不能用反射：release 构建经 R8 混淆后引擎类与
+     * 字段都被改名（issue #150 二轮复测实证：类名变 `e`、字段变 `i`，
+     * 按原名反射找不到字段且异常被吞），直引则由编译器在构建期
+     * 绑定、上游改名时构建直接失败而非静默失效。
      */
     private fun setForceSurfaceProducerGlTextures(enabled: Boolean) {
-        try {
-            val rendererClass =
-                Class.forName("io.flutter.embedding.engine.renderer.FlutterRenderer")
-            rendererClass.getField("debugForceSurfaceProducerGlTextures")
-                .setBoolean(null, enabled)
-        } catch (_: Exception) {
-            // 字段不存在 / 不可达时保持引擎默认输出，不影响其余功能。
-        }
+        FlutterRenderer.debugForceSurfaceProducerGlTextures = enabled
+        Log.i(TAG, "forceSurfaceProducerGlTextures=$enabled")
     }
 
     /**
