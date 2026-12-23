@@ -265,6 +265,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 预加载失败过的集号：失败后在当前集内不再反复重试。
   int? _preloadFailedEpisode;
 
+  /// 纹理路被提升后出现过黑帧：本场页面内不再尝试纹理预加载（#149 兜底），
+  /// 之后切集一律回退到片头暖存 + embed 重新开流。
+  bool _texturePreloadDisabled = false;
+
   /// Windows 和 Android 共用片尾窗口，其余桌面平台保留 8 秒窗口。
   Duration get _preloadLead =>
       _isWindowsPlatform || defaultTargetPlatform == TargetPlatform.android
@@ -789,6 +793,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 是 mediacodec_embed；共存失败时预加载记失败集号并回退开流（#149）。
   bool get _seamlessPreloadEnabled =>
       seamlessPreloadEnabledForPlatform(defaultTargetPlatform) &&
+      !_texturePreloadDisabled &&
       widget.environment.platformPlayerFactory == null &&
       _prefetchEnabled;
 
@@ -3835,6 +3840,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     // Windows 在第零帧暂停开流，交接时 seek 会打断已经准备好的解码管线。
     if (!_isWindowsPlatform) unawaited(nextPlayer.seek(Duration.zero));
     nextPlayer.play();
+    // 安卓兜底：提升后截一帧验真出帧，全黑就回退 embed 重开（#149）。
+    // 真机验证为零黑帧时这条只多截一次图；纹理路在某些机型/驱动上出不来
+    // 画面时靠它收场，而不是让用户整集看黑屏。
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      unawaited(_checkPromotedFrame(nextPlayer, nextEpisode));
+    }
     if (info != null) {
       unawaited(_loadDanmaku(info.id));
     }
@@ -3850,6 +3861,82 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       });
     }
     unawaited(_prefetchNext());
+  }
+
+  /// 提升后黑帧兜底（issue #149）：第二路纹理播放器在模拟器与个别驱动上
+  /// 会「进度正常推进、画面全黑」，等 1.2 秒截一帧验证，确认全黑才回退；
+  /// 截图本身失败时放弃判定，绝不凭一次失败误杀正常画面。
+  Future<void> _checkPromotedFrame(Player player, int episode) async {
+    await Future<void>.delayed(const Duration(milliseconds: 1200));
+    if (!mounted || !identical(_player, player) || _episode != episode ||
+        _cast != null) {
+      return;
+    }
+    final bool black;
+    try {
+      black = await _frameLooksBlack(player);
+    } catch (_) {
+      return; // 截图/解码失败不判定，避免误回退。
+    }
+    if (!black || !mounted || !identical(_player, player) ||
+        _episode != episode) {
+      return;
+    }
+    debugPrint('[player] 提升后纹理帧全黑，回退 embed 链路');
+    _texturePreloadDisabled = true;
+    _probe?.note('player_texture_black_fallback', <String, Object>{
+      'episode': episode,
+    });
+    unawaited(_rebuildEmbedAfterTextureBlack(player));
+  }
+
+  /// 截一帧并判它是否近乎全黑；拿不到帧返回 false（不判定）。
+  Future<bool> _frameLooksBlack(Player player) async {
+    final Uint8List? bytes = await player.screenshot(format: 'image/jpeg');
+    if (bytes == null || bytes.isEmpty) return false;
+    final ui.Codec codec = await ui.instantiateImageCodec(bytes);
+    final ui.FrameInfo frame = await codec.getNextFrame();
+    try {
+      final ui.Image image = frame.image;
+      final ByteData? data = await image.toByteData(
+        format: ui.ImageByteFormat.rawRgba,
+      );
+      if (data == null) return false;
+      return frameMostlyBlack(
+        rgba: data.buffer.asUint8List(),
+        width: image.width,
+        height: image.height,
+      );
+    } finally {
+      frame.image.dispose();
+    }
+  }
+
+  /// 纹理路已被判黑：销毁它、换回 embed 主播放器，从当前进度重开本集。
+  /// 与「硬解失败退软解」的重建路径互为镜像，区别是终点模式。
+  Future<void> _rebuildEmbedAfterTextureBlack(Player blackPlayer) async {
+    final StreamInfo? stream = _currentStream;
+    if (stream == null) return;
+    final Duration resume = blackPlayer.state.position;
+    final bool wasPlaying = blackPlayer.state.playing;
+    await _completedSub?.cancel();
+    _completedSub = null;
+    _releaseProbe();
+    try {
+      await blackPlayer.dispose();
+    } catch (_) {
+      // 旧播放器销毁失败不阻塞重建（与 [_rebuildWithSoftwareDecode] 一致）。
+    }
+    // 等待期间若已被其他路径换掉播放器，不再覆盖现场。
+    if (!mounted || !identical(_player, blackPlayer)) return;
+    _player = null;
+    _controller = null;
+    _outputMode = VideoOutputMode.embed;
+    if (mounted) {
+      setState(() {});
+    }
+    _buildPlayer();
+    await _boot(stream: stream, resumeFrom: resume, playWhenReady: wasPlaying);
   }
 
   /// 单步 seek（桌面 ←/→ 快捷键用）：在当前位置上叠加
@@ -5230,6 +5317,29 @@ bool preloadFirstFrameReady({
   required Duration duration,
 }) =>
     width > 0 && height > 0 && duration > Duration.zero;
+
+/// 一帧是否近乎全黑：采样约 1024 个像素，任一通道最大值达到 8 即判非黑。
+/// 无有效像素数据时不判定（返回 false），避免误回退正常画面。
+@visibleForTesting
+bool frameMostlyBlack({
+  required Uint8List rgba,
+  required int width,
+  required int height,
+}) {
+  if (width <= 0 || height <= 0) return false;
+  final int total = width * height;
+  if (rgba.length < total * 4) return false;
+  final int step = total > 1024 ? total ~/ 1024 : 1;
+  for (int i = 0; i < total; i += step) {
+    final int o = i * 4;
+    final int r = rgba[o];
+    final int g = rgba[o + 1];
+    final int b = rgba[o + 2];
+    final int brightest = r > g ? (r > b ? r : b) : (g > b ? g : b);
+    if (brightest >= 8) return false;
+  }
+  return true;
+}
 
 /// 下一集预解析目标；最后一集或不合法输入返回 0。
 @visibleForTesting

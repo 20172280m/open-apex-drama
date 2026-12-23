@@ -170,6 +170,23 @@ void main() {
     );
   });
 
+  test('黑帧判定：全黑帧判黑，任一采样像素够亮判非黑', () {
+    // 4x2 的纯黑 RGBA。
+    final black = Uint8List(4 * 2 * 4);
+    expect(frameMostlyBlack(rgba: black, width: 4, height: 2), isTrue);
+    // 混入一颗亮像素（采样步长在小图为 1，必然命中）。
+    final bright = Uint8List.fromList(black);
+    bright[0] = 200;
+    expect(frameMostlyBlack(rgba: bright, width: 4, height: 2), isFalse);
+    // 只有微光（< 阈值）仍视为黑，避免真机上死黑以外的噪声漏判。
+    final dim = Uint8List.fromList(black);
+    dim[4] = 4;
+    expect(frameMostlyBlack(rgba: dim, width: 4, height: 2), isTrue);
+    // 无像素数据无法判定，不误判。
+    expect(frameMostlyBlack(rgba: Uint8List(0), width: 0, height: 0), isFalse);
+    expect(frameMostlyBlack(rgba: Uint8List(4), width: 4, height: 2), isFalse);
+  });
+
   testWidgets('安卓竖屏自动下一集复用已出画的播放器并立即开流', (tester) async {
     await pumpPlayer(tester, size: const Size(390, 844));
     final player = created.single;
