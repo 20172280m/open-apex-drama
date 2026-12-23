@@ -785,9 +785,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 是否启用第二路预加载实现无缝连播。
   ///
   /// 仅桌面且未注入假播放器：widget 测试没有原生解码器，注入的假播放器
-  /// 也不该真的多开一路；Android 的 mediacodec_embed 无法共存两路 Surface。
+  /// 也不该真的多开一路。Android 的纹理路预加载代码在 _preloadNext 里
+  /// 备着，平台门禁在 seamlessPreloadEnabledForPlatform 处关着——原型
+  /// 在模拟器上提升后全黑，真机验证通过后改那里放行（issue #149）。
   bool get _seamlessPreloadEnabled =>
-      _isDesktopPlatform && widget.environment.platformPlayerFactory == null &&
+      seamlessPreloadEnabledForPlatform(defaultTargetPlatform) &&
+      widget.environment.platformPlayerFactory == null &&
       _prefetchEnabled;
 
   bool get _prefetchEnabled =>
@@ -2490,7 +2493,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _switchKeepsControlsHidden = !_controlsVisible;
       _episode = next;
     });
-    _boot(androidAutoAdvance: androidAutoAdvance);
+    // 手动切下一集时片头已暖好就同样走快路径：复用已出画的 Surface、
+    // 开流直接读回环缓存，不再白等 350ms 后冷开流（issue #149）。
+    final bool warmedHeadReady =
+        defaultTargetPlatform == TargetPlatform.android &&
+        _nextHead?.playableUri != null;
+    _boot(androidAutoAdvance: androidAutoAdvance || warmedHeadReady);
   }
 
   void _playPrevious() {
@@ -3492,18 +3500,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     )) {
       return;
     }
+    // 第二路预加载已在备首帧就不再重复暖片头下载同一份字节；它若失败
+    // 会记 failed 集号，之后的位置回调仍可在这里补暖作回退（issue #149）。
+    if (_preloadPlayer != null || _preloading) return;
     final bundle = _prefetchedBundle;
     if (bundle == null) return;
     final stream = _pickStream(bundle, null);
     final uri = Uri.tryParse(stream.url);
-    if (bundle.hasKey ||
-        stream.protected ||
-        stream.undecodable ||
-        stream.hls ||
-        stream.dash ||
-        uri == null ||
-        !uri.hasAuthority ||
-        (uri.scheme != 'https' && uri.scheme != 'http') ||
+    if (!canWarmEpisodeHead(stream: stream, uri: uri) ||
         (bundle.expiresAt > 0 &&
             bundle.expiresAt * 1000 <
                 widget.environment.now().add(remaining + const Duration(seconds: 5))
@@ -3511,7 +3515,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     _headPrefetchAttempted = true;
-    final head = EpisodeHeadCache(uri);
+    // canWarmEpisodeHead 已保证 uri 非空，这里用 ! 收口类型。
+    final head = EpisodeHeadCache(uri!);
     _nextHead = head;
     _probe?.note('player_head_start', <String, Object>{
       'episode': _episode + 1,
@@ -3538,6 +3543,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     // 构造会死等 addPostFrameCallback；而 media_kit 的 NativePlayer.lock 是
     // 全局静态锁，后台新建预加载播放器会占死全局锁并拖垮主播放器自动连播。
     if (defaultTargetPlatform == TargetPlatform.macOS &&
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+      return;
+    }
+    // 安卓同理：退后台时新建第二路 VideoController 会等帧回调卡住全局锁，
+    // 先只在前台备下一集，回前台后位置回调自然补上（issue #149）。
+    if (defaultTargetPlatform == TargetPlatform.android &&
         WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
       return;
     }
@@ -3610,7 +3621,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         return;
       }
       final StreamInfo chosen = _pickStream(bundle, _currentStream);
-      if (chosen.url.isEmpty || (_isWindowsPlatform && bundle.allUndecodable)) {
+      if (chosen.url.isEmpty ||
+          ((_isWindowsPlatform ||
+                  defaultTargetPlatform == TargetPlatform.android) &&
+              bundle.allUndecodable)) {
         _preloadFailedEpisode = next;
         widget.environment.diagnosticSink?.record(
           'player_preload_fail',
@@ -3661,6 +3675,27 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               'elapsed_s': deadline.elapsed.inSeconds,
             });
             throw TimeoutException('片头缓冲超时');
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+      } else if (defaultTargetPlatform == TargetPlatform.android) {
+        // 安卓：先暂停开流（play:false），等解出首帧尺寸与时长才算备好。
+        // 等不到就抛超时走 catch 记失败集号，回退暖片头/冷开流的原链路，
+        // 不把一帧未出的播放器提升上来假装无缝（issue #149）。
+        await player.open(Media(chosen.url), play: false);
+        final deadline = Stopwatch()..start();
+        const readyTimeout = Duration(seconds: 5);
+        while (!preloadFirstFrameReady(
+          width: player.state.width ?? 0,
+          height: player.state.height ?? 0,
+          duration: player.state.duration,
+        )) {
+          if (superseded()) return;
+          if (deadline.elapsed >= readyTimeout) {
+            probe?.note('player_preload_timeout', <String, Object>{
+              'elapsed_s': deadline.elapsed.inSeconds,
+            });
+            throw TimeoutException('片头首帧超时');
           }
           await Future<void>.delayed(const Duration(milliseconds: 100));
         }
@@ -3763,6 +3798,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _preloadEpisode = null;
     _preloadBundle = null;
     _preloadStream = null;
+    // 已提升的这一集不再走暖片头开流，挂着的回环服务随提升关掉（issue #149）。
+    _cancelNextHead();
     // 旧主播放器的探针随它一起结束，这一路从现在起是新的主播放器。
     _releaseProbe();
     _probe = promoted;
@@ -4387,7 +4424,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                       if (_swipeDy == 0 || _isMobilePlatform) ...<Widget>[
                         // 下一集预加载画面：先藏在当前画面后面，纹理持续
                         // 出帧；切集时把它提升为主画面，直接换 key 显示。
-                        if (_preloadController != null && !_isMobilePlatform)
+                        // 安卓手机同样挂载预加载纹理：不挂载时第二路帧可能
+                        // 不渲染，挂上后下方的黑底隔断把它盖住，不改变观感。
+                        if (_preloadController != null)
                           IgnorePointer(
                             child: Center(
                               child: Video(
@@ -4402,7 +4441,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                           ),
                         // 黑底隔断：两集画幅不同时，当前集的上下黑边不会
                         // 露出下一集的首帧。
-                        if (_preloadController != null && !_isMobilePlatform)
+                        // 安卓手机同样挂载预加载纹理：不挂载时第二路帧可能
+                        // 不渲染，挂上后下方的黑底隔断把它盖住，不改变观感。
+                        if (_preloadController != null)
                           const Positioned.fill(
                             child: ColoredBox(
                               color: AppTokens.playerBackground,
@@ -5154,6 +5195,41 @@ bool shouldPrefetchAndroidHead({
     remaining <= _nextEpisodeLead &&
     remaining >= const Duration(seconds: 2) &&
     bufferedAhead >= const Duration(seconds: 2);
+
+/// 哪种流值得暖片头：渐进 MP4 的直链才行。加密（cenc）流同样可暖——
+/// 回环服务原样转发密文字节，mpv 在 open 前设的 decryption_key 照常解密
+/// （issue #149 安卓切集黑屏：此前带密钥整批被排除，只能冷开流）。
+@visibleForTesting
+bool canWarmEpisodeHead({required StreamInfo stream, required Uri? uri}) =>
+    !stream.undecodable &&
+    !stream.hls &&
+    !stream.dash &&
+    uri != null &&
+    uri.hasAuthority &&
+    (uri.scheme == 'https' || uri.scheme == 'http');
+
+/// 允许第二路预加载做无缝切集的平台。桌面走纹理管线备首帧；iOS 与
+/// Android 沿用单播放器开流。
+///
+/// Android 的纹理路预加载已实现（_preloadNext 安卓分支），但 2026-12-23
+/// 模拟器原型验证时提升后画面全黑（纹理路在模拟器无 GL 上下文，与当初
+/// 改用 mediacodec_embed 的原因是同一个），真机未验证前不放行。验证通过
+/// 只需把 android-or 改回来（issue #149）。
+@visibleForTesting
+bool seamlessPreloadEnabledForPlatform(TargetPlatform platform) =>
+    platform == TargetPlatform.windows ||
+    platform == TargetPlatform.macOS ||
+    platform == TargetPlatform.linux;
+
+/// 安卓预加载的就绪判据：第二路必须已经解出首帧尺寸与时长才算备好，
+/// 只 open 成功不算，宁可判超时走回原开流链路也不提升一帧未出的播放器。
+@visibleForTesting
+bool preloadFirstFrameReady({
+  required int width,
+  required int height,
+  required Duration duration,
+}) =>
+    width > 0 && height > 0 && duration > Duration.zero;
 
 /// 下一集预解析目标；最后一集或不合法输入返回 0。
 @visibleForTesting

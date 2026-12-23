@@ -98,6 +98,78 @@ void main() {
     expect(eligible(1, 2), isFalse);
   });
 
+  test('片头暖存资格：加密渐进 MP4 可暖，HLS/DASH/bytevc2 不可', () {
+    StreamInfo stream({
+      String url = 'https://cdn.example.com/ep.mp4',
+      String codec = 'bytevc1',
+      bool protectedStream = false,
+      String encryption = '',
+      bool hls = false,
+      bool dash = false,
+    }) => StreamInfo(
+      definition: '720p',
+      url: url,
+      backupUrl: '',
+      codec: codec,
+      protected: protectedStream,
+      encryption: encryption,
+      hls: hls,
+      dash: dash,
+    );
+
+    bool can(StreamInfo s, {String? uri}) =>
+        canWarmEpisodeHead(stream: s, uri: uri == null ? null : Uri.parse(uri));
+
+    final Uri good = Uri.parse('https://cdn.example.com/ep.mp4');
+    expect(canWarmEpisodeHead(stream: stream(), uri: good), isTrue);
+    // issue #149：加密 MP4 的字节在回环服务里原样转发，mpv 照常按
+    // decryption_key 解密，所以带密钥的流也要能暖，否则每次冷开流黑屏。
+    expect(
+      canWarmEpisodeHead(
+        stream: stream(protectedStream: true, encryption: 'cenc-aes-ctr'),
+        uri: good,
+      ),
+      isTrue,
+    );
+    expect(canWarmEpisodeHead(stream: stream(hls: true), uri: good), isFalse);
+    expect(canWarmEpisodeHead(stream: stream(dash: true), uri: good), isFalse);
+    expect(
+      canWarmEpisodeHead(stream: stream(codec: 'bytevc2'), uri: good),
+      isFalse,
+    );
+    expect(canWarmEpisodeHead(stream: stream(), uri: null), isFalse, reason: '无 uri');
+    expect(can(stream(), uri: 'ftp://cdn.example.com/ep.mp4'), isFalse);
+    expect(can(stream(url: '')), isFalse, reason: '空地址无 uri 时不可暖');
+  });
+
+  test('无缝预加载平台门禁：桌面开启，安卓待真机验证暂不放行，iOS 不开', () {
+    // 安卓纹理路预加载原型在模拟器提升后全黑，真机验证前保持关闭（#149）。
+    expect(seamlessPreloadEnabledForPlatform(TargetPlatform.android), isFalse);
+    expect(seamlessPreloadEnabledForPlatform(TargetPlatform.windows), isTrue);
+    expect(seamlessPreloadEnabledForPlatform(TargetPlatform.macOS), isTrue);
+    expect(seamlessPreloadEnabledForPlatform(TargetPlatform.linux), isTrue);
+    expect(seamlessPreloadEnabledForPlatform(TargetPlatform.iOS), isFalse);
+  });
+
+  test('安卓预加载首帧就绪：尺寸与时长都到位才算备好', () {
+    expect(
+      preloadFirstFrameReady(width: 720, height: 1280, duration: const Duration(seconds: 60)),
+      isTrue,
+    );
+    expect(
+      preloadFirstFrameReady(width: 0, height: 1280, duration: const Duration(seconds: 60)),
+      isFalse,
+    );
+    expect(
+      preloadFirstFrameReady(width: 720, height: 0, duration: const Duration(seconds: 60)),
+      isFalse,
+    );
+    expect(
+      preloadFirstFrameReady(width: 720, height: 1280, duration: Duration.zero),
+      isFalse,
+    );
+  });
+
   testWidgets('安卓竖屏自动下一集复用已出画的播放器并立即开流', (tester) async {
     await pumpPlayer(tester, size: const Size(390, 844));
     final player = created.single;
