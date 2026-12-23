@@ -70,8 +70,8 @@ Future<bool> showTvSystemKeyboard() async {
 /// 当前设备是否在视频输出兼容名单上（issue #150）。
 ///
 /// 名单机型的 HEVC 硬解向 Flutter 默认的 ImageReader Surface 分配
-/// 输出缓冲失败（Amlogic 报 -1010）而回退软解；原生侧精确匹配
-/// `Build.DEVICE` + `Build.MODEL`，名单只放实测确认过的机型。
+/// 输出缓冲失败（Amlogic 报 -1010）而回退软解；原生侧按 `Build.DEVICE` / `Build.MODEL` 匹配，
+/// 名单只放有同类故障实测记录的机型。
 /// 非 Android 或通道不可用返回 false。
 Future<bool> detectSurfaceCompatDevice() async {
   if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {

@@ -62,14 +62,24 @@ class MainActivity : FlutterActivity() {
                 ?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
 
     /**
-     * 视频输出兼容名单（issue #150）：名单机型的 Amlogic HEVC 解码器向
+     * 视频输出兼容名单（issue #150）：名单机型的厂商 OMX 解码器向
      * Flutter 默认的 ImageReader Surface 分配输出缓冲失败（报 -1010），
-     * 播放器回退软解；走 SurfaceTexture 分支后硬解正常。只放实测确认
-     * 过的机型（DEVICE 与 MODEL 双条件，与报告者验证补丁同条件），
-     * 新增机型在此追加。放在原生侧是让 Dart 侧探测保持无平台细节。
+     * 播放器回退软解或起播失败；走 SurfaceTexture 分支后正常。只放有
+     * 同类故障实测记录的机型，新增机型在此追加并注明依据：
+     * - oneday/MIBOX4（Mi Box S 一代，issue #150 本地报告者实测）；
+     * - sabrina（Chromecast with Google TV 4K，Amlogic awesome2，
+     *   flutter/flutter#155355；该机型无公开确切的 MODEL 值，
+     *   DEVICE 代号本身唯一，故只按 DEVICE 匹配）；
+     * - NOH-AN01 / ALN-AL00（华为 Mate 40 Pro / Mate 60 Pro，海思
+     *   解码器对 ImageReader/AHB 表面协商缓冲被拒，
+     *   flutter/flutter#188560、#195782）。
+     * 放在原生侧是让 Dart 侧探测保持无平台细节。
      */
     private fun isSurfaceCompatDevice(): Boolean =
-        Build.DEVICE == "oneday" && Build.MODEL == "MIBOX4"
+        (Build.DEVICE == "oneday" && Build.MODEL == "MIBOX4") ||
+            Build.DEVICE == "sabrina" ||
+            Build.MODEL == "NOH-AN01" ||
+            Build.MODEL == "ALN-AL00"
 
     /**
      * 置位 Flutter 引擎的 SurfaceProducer 全局开关：true 时此后创建的
