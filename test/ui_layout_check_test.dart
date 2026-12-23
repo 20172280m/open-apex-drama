@@ -871,9 +871,14 @@ void main() {
     }
 
     await enter(const Size(208, 156));
-    expect(calls.single.arguments, isTrue);
+    expect(calls.first.method, 'setAspectRatio');
+    expect(calls.first.arguments, 720 / 1280);
+    expect(calls.where((call) => call.method == 'enter').single.arguments, isTrue);
     await tester.dragFrom(const Offset(14, 65), const Offset(40, 10));
-    expect(calls.map((call) => call.method), <String>['enter', 'drag']);
+    expect(
+      calls.map((call) => call.method),
+      <String>['setAspectRatio', 'enter', 'drag'],
+    );
     backend.setPlaying(true);
     await tester.pump();
     await tester.pump(const Duration(seconds: 4));
@@ -923,9 +928,21 @@ void main() {
     expect(calls.last.arguments, isTrue);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
+    expect(
+      calls.where((call) => call.method == 'setAspectRatio')
+          .map((call) => call.arguments),
+      <double>[
+        720 / 1280, 1280 / 720, 1920 / 1080, 720 / 1280, 1280 / 720, 720 / 1280,
+      ],
+    );
     expect(calls.map((call) => call.method), <String>[
-      'enter', 'drag', 'setOrientation', 'setOrientation', 'exit',
-      'enter', 'exit', 'enter', 'exit',
+      'setAspectRatio', 'enter', 'drag',
+      'setAspectRatio', 'setOrientation',
+      'setAspectRatio',
+      'setAspectRatio', 'setOrientation',
+      'exit',
+      'setAspectRatio', 'enter', 'exit',
+      'setAspectRatio', 'enter', 'exit',
     ]);
     // 开播后会在后台预解析下一集（mock 有 400ms 延迟），把计时器走完，
     // 否则页面销毁后测试会报「A Timer is still pending」。
