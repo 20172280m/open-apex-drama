@@ -40,6 +40,13 @@ class MainActivity : FlutterActivity() {
                     "isTv" -> result.success(isTvEnvironment())
                     "showKeyboard" -> result.success(showKeyboard())
                     "supportedAbis" -> result.success(Build.SUPPORTED_ABIS.toList())
+                    "isSurfaceCompatDevice" -> result.success(isSurfaceCompatDevice())
+                    "setForceSurfaceTexture" -> {
+                        setForceSurfaceProducerGlTextures(
+                            call.argument<Boolean>("enabled") == true,
+                        )
+                        result.success(null)
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -53,6 +60,43 @@ class MainActivity : FlutterActivity() {
         packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
             (getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager)
                 ?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+
+    /**
+     * 视频输出兼容名单（issue #150）：名单机型的厂商 OMX 解码器向
+     * Flutter 默认的 ImageReader Surface 分配输出缓冲失败（报 -1010），
+     * 播放器回退软解或起播失败；走 SurfaceTexture 分支后正常。只放有
+     * 同类故障实测记录的机型，新增机型在此追加并注明依据：
+     * - oneday/MIBOX4（Mi Box S 一代，issue #150 本地报告者实测）；
+     * - sabrina（Chromecast with Google TV 4K，Amlogic awesome2，
+     *   flutter/flutter#155355；该机型无公开确切的 MODEL 值，
+     *   DEVICE 代号本身唯一，故只按 DEVICE 匹配）；
+     * - NOH-AN01 / ALN-AL00（华为 Mate 40 Pro / Mate 60 Pro，海思
+     *   解码器对 ImageReader/AHB 表面协商缓冲被拒，
+     *   flutter/flutter#188560、#195782）。
+     * 放在原生侧是让 Dart 侧探测保持无平台细节。
+     */
+    private fun isSurfaceCompatDevice(): Boolean =
+        (Build.DEVICE == "oneday" && Build.MODEL == "MIBOX4") ||
+            Build.DEVICE == "sabrina" ||
+            Build.MODEL == "NOH-AN01" ||
+            Build.MODEL == "ALN-AL00"
+
+    /**
+     * 置位 Flutter 引擎的 SurfaceProducer 全局开关：true 时此后创建的
+     * SurfaceProducer 走 SurfaceTexture 分支（已创建的实例不受影响）。
+     * 用反射设公开静态字段，避免编译期绑定引擎内部类——上游改名时
+     * 只降级为默认路径，不让构建断裂；失败时按默认行为继续。
+     */
+    private fun setForceSurfaceProducerGlTextures(enabled: Boolean) {
+        try {
+            val rendererClass =
+                Class.forName("io.flutter.embedding.engine.renderer.FlutterRenderer")
+            rendererClass.getField("debugForceSurfaceProducerGlTextures")
+                .setBoolean(null, enabled)
+        } catch (_: Exception) {
+            // 字段不存在 / 不可达时保持引擎默认输出，不影响其余功能。
+        }
+    }
 
     /**
      * 强制调起系统软键盘（电视端，issue #135）：电视上输入框只聚焦不弹键盘，
