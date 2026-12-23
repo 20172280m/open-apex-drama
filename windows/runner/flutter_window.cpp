@@ -4,12 +4,32 @@
 #include <flutter/standard_method_codec.h>
 #include <flutter_windows.h>
 #include <windowsx.h>
+#include <dwmapi.h>
 
 #include <algorithm>
 #include <optional>
 
 #include "caption_pin.h"
 #include "flutter/generated_plugin_registrant.h"
+
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+#ifndef DWMWCP_DONOTROUND
+#define DWMWCP_DONOTROUND 1
+#endif
+#ifndef DWMWA_BORDER_COLOR
+#define DWMWA_BORDER_COLOR 34
+#endif
+#ifndef DWMWA_COLOR_NONE
+#define DWMWA_COLOR_NONE 0xFFFFFFFE
+#endif
+
+namespace {
+// Non-client resize band on left/right/bottom, hardcoded 8px.
+// The DWM invisible drag border is 8px.
+constexpr LONG kFrameInset = 8;
+}  // namespace
 
 // Host the existing Flutter view in a second HWND. Windows retains both the
 // main window's snap layout and the normal bounds it will use when unsnapped.
@@ -54,22 +74,48 @@ class MiniPlayerWindow : public Win32Window {
   }
 
  protected:
+  bool OnCreate() override {
+    ApplyFrameStyle();
+    SetWindowPos(GetHandle(), nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                     SWP_FRAMECHANGED);
+    return true;
+  }
+
   LRESULT MessageHandler(HWND hwnd, UINT message, WPARAM wparam,
                          LPARAM lparam) noexcept override {
-    // The mini window has no native caption, and its center/bottom is often
-    // covered by playback controls. Keep a native drag strip on top so the
-    // window can still be moved while paused or when controls stay visible.
+    // window_manager's TitleBarStyle.hidden: keep a fixed native non-client
+    // resize band on left/right/bottom, drop the top caption.
+    if (message == WM_NCCALCSIZE && wparam == TRUE) {
+      auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
+      params->rgrc[0].right -= kFrameInset;
+      params->rgrc[0].bottom -= kFrameInset;
+      params->rgrc[0].left += kFrameInset;
+      return 0;
+    }
+    if (message == WM_NCACTIVATE) {
+      return 1;
+    }
+    // Keep a native drag strip on the top band (d07a89b): while paused or when
+    // controls stay visible, the center/bottom is covered by playback buttons,
+    // so the Flutter gesture channel alone is unreliable. Only apply it to
+    // HTCLIENT hits so the native NC resize bands and corners win; reserve the
+    // 8px top corners for resizing and the top-right restore button.
     if (message == WM_NCHITTEST) {
-      LRESULT hit = Win32Window::MessageHandler(hwnd, message, wparam, lparam);
+      const LRESULT hit =
+          Win32Window::MessageHandler(hwnd, message, wparam, lparam);
       if (hit == HTCLIENT) {
         POINT pt{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-        RECT client{};
-        if (ScreenToClient(hwnd, &pt) && GetClientRect(hwnd, &client)) {
+        RECT window{};
+        if (GetWindowRect(hwnd, &window)) {
           const UINT dpi = FlutterDesktopGetDpiForHWND(hwnd);
           const LONG strip = MulDiv(24, dpi, 96);
+          const LONG corner = kFrameInset;
           const LONG buttons = MulDiv(52, dpi, 96);
-          if (pt.y >= 0 && pt.y < strip && pt.x >= 0 &&
-              pt.x < client.right - buttons) {
+          const LONG x = pt.x - window.left;
+          const LONG y = pt.y - window.top;
+          if (y >= 0 && y < strip && x >= corner &&
+              x < (window.right - window.left) - buttons) {
             return HTCAPTION;
           }
         }
@@ -95,10 +141,30 @@ class MiniPlayerWindow : public Win32Window {
       SetOrientation(*pending_orientation_);
     }
     engine_.ProcessExternalWindowMessage(hwnd, message, wparam, lparam);
-    return Win32Window::MessageHandler(hwnd, message, wparam, lparam);
+    const LRESULT result =
+        Win32Window::MessageHandler(hwnd, message, wparam, lparam);
+    if (message == WM_DWMCOLORIZATIONCOLORCHANGED ||
+        message == WM_SETTINGCHANGE) {
+      ApplyFrameStyle();
+    }
+    return result;
   }
 
  private:
+  void ApplyFrameStyle() {
+    const HWND hwnd = GetHandle();
+    if (!hwnd) return;
+    // Win11 removes the border; Win10 uses dark mode DWM border line.
+    const BOOL dark = TRUE;
+    DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark,
+                          sizeof(dark));
+    const DWORD corner = DWMWCP_DONOTROUND;
+    DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner,
+                          sizeof(corner));
+    const COLORREF border = DWMWA_COLOR_NONE;
+    DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border, sizeof(border));
+  }
+
   bool Place(bool portrait) {
     HWND hwnd = GetHandle();
     HMONITOR monitor = MonitorFromWindow(hwnd ? hwnd : main_window_.GetHandle(),
