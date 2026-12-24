@@ -154,8 +154,9 @@ class MiniPlayerWindowManager: NSObject, NSWindowDelegate {
       completion(false)
       return
     }
+    let frame = miniFrame(portrait: portrait, current: nil)
     let mini = NSWindow(
-      contentRect: miniFrame(portrait: portrait, current: nil),
+      contentRect: frame,
       styleMask: [.borderless, .resizable],
       backing: .buffered,
       defer: false)
@@ -178,6 +179,10 @@ class MiniPlayerWindowManager: NSObject, NSWindowDelegate {
     main.contentViewController = nil
     mini.contentViewController = controller
     miniWindow = mini
+    // 赋值 contentViewController 时 AppKit 会按控制器视图的旧尺寸改写窗口
+    // frame（首次进入时视图仍是主窗口大小），导致首次打开小窗尺寸偏大并
+    // 向右下溢出屏幕；挂载完成后按预计算的目标 frame 复位尺寸与位置。
+    mini.setFrame(frame, display: false)
     main.orderOut(nil)
     mini.makeKeyAndOrderFront(nil)
     completion(true)
