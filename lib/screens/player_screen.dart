@@ -5,6 +5,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:media_kit/media_kit.dart';
@@ -271,6 +272,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   /// 黑帧回退重建进行中（单飞）：期间拒绝切清晰度，避免两条重建链并发。
   bool _textureBlackRebuilding = false;
+
+  /// 主视频层的捕获边界：黑帧判定截呈现层（用户真正看到的画面），而不是
+  /// `player.screenshot()` 的解码帧——后者在呈现黑屏时仍能截到画面，会漏判。
+  final GlobalKey _videoLayerBoundaryKey = GlobalKey();
 
   /// Windows 和 Android 共用片尾窗口，其余桌面平台保留 8 秒窗口。
   Duration get _preloadLead =>
@@ -3961,7 +3966,33 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   /// 截一帧并判它是否近乎全黑；拿不到帧返回 false（不判定）。
+  ///
+  /// 优先截呈现层（RepaintBoundary）：它截的是用户实际看到的合成画面，
+  /// 呈现黑屏时必为黑。`player.screenshot()` 截的是解码帧，API 31 模拟器
+  /// 实测过——呈现全黑但截图有画面，会漏判。边界捕获失败才回退截图法。
   Future<bool> _frameLooksBlack(Player player) async {
+    final BuildContext? boundaryContext = _videoLayerBoundaryKey.currentContext;
+    if (boundaryContext != null) {
+      final RenderRepaintBoundary? boundary =
+          boundaryContext.findRenderObject() as RenderRepaintBoundary?;
+      if (boundary != null && !boundary.debugNeedsPaint) {
+        final ui.Image image = await boundary.toImage(pixelRatio: 0.25);
+        try {
+          final ByteData? data = await image.toByteData(
+            format: ui.ImageByteFormat.rawRgba,
+          );
+          if (data != null) {
+            return frameMostlyBlack(
+              rgba: data.buffer.asUint8List(),
+              width: image.width,
+              height: image.height,
+            );
+          }
+        } finally {
+          image.dispose();
+        }
+      }
+    }
     final Uint8List? bytes = await player.screenshot(format: 'image/jpeg');
     if (bytes == null || bytes.isEmpty) return false;
     final ui.Codec codec = await ui.instantiateImageCodec(bytes);
@@ -4643,13 +4674,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                             variant: PosterVariant.full,
                           )
                         else
-                          IgnorePointer(
-                            child: Center(
-                              child: Video(
-                                key: ValueKey<VideoController>(_controller!),
-                                controller: _controller!,
-                                controls: NoVideoControls,
-                                fit: BoxFit.contain,
+                          RepaintBoundary(
+                            key: _videoLayerBoundaryKey,
+                            child: IgnorePointer(
+                              child: Center(
+                                child: Video(
+                                  key: ValueKey<VideoController>(_controller!),
+                                  controller: _controller!,
+                                  controls: NoVideoControls,
+                                  fit: BoxFit.contain,
+                                ),
                               ),
                             ),
                           ),
