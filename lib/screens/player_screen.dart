@@ -2582,9 +2582,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   /// 把视频宽高比同步给桌面小窗，让原生按画面比例钳制窗口、消除黑边。
-  /// 目前仅 Windows 原生实现 `setAspectRatio`；macOS 接入后放宽判据。
+  /// Windows 与 macOS 原生均实现了 `setAspectRatio`。
   Future<void> _syncMiniPlayerAspectRatio(double aspect) async {
-    if (!_isWindowsPlatform || !(aspect > 0) || !aspect.isFinite) return;
+    if (!_miniPlayerSupported || !(aspect > 0) || !aspect.isFinite) return;
     try {
       await _miniPlayerChannel.invokeMethod<void>('setAspectRatio', aspect);
     } catch (error) {

@@ -1001,8 +1001,11 @@ void main() {
     await tester.pump();
     tester.view.physicalSize = const Size(384, 216);
     await tester.pump();
-    expect(calls.single.method, 'enter');
-    expect(calls.single.arguments, isFalse);
+    expect(
+      calls.where((call) => call.method == 'setAspectRatio').single.arguments,
+      1280 / 720,
+    );
+    expect(calls.where((call) => call.method == 'enter').single.arguments, isFalse);
     expect(find.byTooltip('返回播放窗口'), findsOneWidget);
     expect(tester.takeException(), isNull);
 
@@ -1010,9 +1013,13 @@ void main() {
     await tester.pump();
     expect(calls.last.method, 'drag');
 
-    // 竖屏片源：换向请求原生效到同一通道。
+    // 竖屏片源：比例与换向请求原生效到同一通道。
     backend.setVideoSize(720, 1280);
     await tester.pump();
+    expect(
+      calls.where((call) => call.method == 'setAspectRatio').last.arguments,
+      720 / 1280,
+    );
     expect(
       calls.where((call) => call.method == 'setOrientation').single.arguments,
       isTrue,
