@@ -3949,7 +3949,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _probe?.note('player_hwdec_soft_fallback', <String, Object>{
         'episode': episode,
       });
-      unawaited(_rebuildEmbedAfterTextureBlack(player));
+      unawaited(_rebuildAfterTextureBlack(player));
       return;
     }
     if (!await sampleBlack() || !stillCurrent()) return;
@@ -3962,7 +3962,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _probe?.note('player_texture_black_fallback', <String, Object>{
       'episode': episode,
     });
-    unawaited(_rebuildEmbedAfterTextureBlack(player));
+    unawaited(_rebuildAfterTextureBlack(player));
   }
 
   /// 截一帧并判它是否近乎全黑；拿不到帧返回 false（不判定）。
@@ -4017,9 +4017,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
-  /// 纹理路已被判黑：销毁它、换回 embed 主播放器，从当前进度重开本集。
-  /// 与「硬解失败退软解」的重建路径互为镜像，区别是终点模式。
-  Future<void> _rebuildEmbedAfterTextureBlack(Player blackPlayer) async {
+  /// 提升后的纹理路已被判黑/软解：销毁它并按提升前主播放器的输出模式
+  /// 重建、从当前进度重开本集。与「硬解失败退软解」的重建路径互为镜像。
+  /// 不强制 embed：个别设备硬解本身坏死时主路径早已回退 texture
+  /// （`_outputMode` 此时为 texture），强行 embed 会在坏硬解上打转。
+  Future<void> _rebuildAfterTextureBlack(Player blackPlayer) async {
     if (_textureBlackRebuilding) return;
     final StreamInfo? stream = _currentStream;
     if (stream == null) return;
@@ -4039,7 +4041,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       if (!mounted || !identical(_player, blackPlayer)) return;
       _player = null;
       _controller = null;
-      _outputMode = VideoOutputMode.embed;
       if (mounted) {
         setState(() {});
       }
