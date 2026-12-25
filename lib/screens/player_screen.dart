@@ -4308,6 +4308,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       },
       favorited: ref.watch(isFavoriteProvider(_seriesId)),
       compact: compact,
+      // 常显时栏体长期在屏，图标略缩小减少遮挡（issue #161 后续）。
+      iconSize: _portraitAlwaysVisible ? 23 : 27,
       speedLabel: _speedLabel,
       onSpeed: _showSpeedSheet,
       danmakuOn: _danmakuOn,
@@ -5097,31 +5099,45 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                         Center(
                           child: _SeekIndicator(data: _seekIndicatorData()),
                         ),
-                      // 操作栏：竖屏右侧垂直居中（手机端只放倍速 / 选集 /
+                      // 操作栏：竖屏右侧垂直居中（手机端只放弹幕 / 设置 /
                       // 收藏，不再贴着进度条，避免下方控制行拥挤）；
                       // 横屏（全屏 / 物理旋转）同样右侧垂直居中。
-                      if (showControls && !_miniPlayer && !windowsLocked)
-                        isWide
-                            ? Positioned(
-                                right: 10,
-                                top: 0,
-                                bottom: 0,
-                                child: Center(
-                                  child: _buildActionRail(compact: false),
-                                ),
-                              )
-                            : Positioned(
-                                right: 12,
-                                top: 0,
-                                bottom: 0,
-                                child: Center(
-                                  // 桌面端即使窗口偏窄也保持原操作栏
-                                  // （收藏 / 分享），不换成手机版布局。
-                                  child: _buildActionRail(
-                                    compact: compactControls,
-                                  ),
-                                ),
+                      // 例外：竖屏常显档（issue #161 后续）——控制层不消失，
+                      // 居中会长期挡画面中心，改锚到右下角贴底对齐（抖音式），
+                      // 并缩小图标；其余档位保持居中。
+                      if (showControls && !_miniPlayer && !windowsLocked) ...<
+                        Widget
+                      >[
+                        if (isWide)
+                          Positioned(
+                            right: 10,
+                            top: 0,
+                            bottom: 0,
+                            child: Center(
+                              child: _buildActionRail(compact: false),
+                            ),
+                          )
+                        else if (_portraitAlwaysVisible)
+                          Positioned(
+                            right: 12,
+                            // 避开底部进度行与选集条（安全区内约 100~110 高）。
+                            bottom: 120,
+                            child: _buildActionRail(compact: compactControls),
+                          )
+                        else
+                          Positioned(
+                            right: 12,
+                            top: 0,
+                            bottom: 0,
+                            child: Center(
+                              // 桌面端即使窗口偏窄也保持原操作栏
+                              // （收藏 / 分享），不换成手机版布局。
+                              child: _buildActionRail(
+                                compact: compactControls,
                               ),
+                            ),
+                          ),
+                      ],
                     ],
                   ),
                 ),
@@ -6137,6 +6153,7 @@ class _ActionRail extends StatelessWidget {
     required this.onMore,
     this.favorited = false,
     this.compact = false,
+    this.iconSize = 27,
   });
 
   final VoidCallback onFavorite;
@@ -6152,6 +6169,9 @@ class _ActionRail extends StatelessWidget {
   final bool favorited;
   final bool compact;
 
+  /// 图标尺寸：竖屏常显档传 23，其余 27（见 [_PlayerScreenState._buildActionRail]）。
+  final double iconSize;
+
   @override
   Widget build(BuildContext context) {
     return Column(
@@ -6166,6 +6186,7 @@ class _ActionRail extends StatelessWidget {
                 : Icons.subtitles_off_rounded,
             label: danmakuOn ? '弹幕开' : '弹幕关',
             onTap: onToggleDanmaku,
+            iconSize: iconSize,
           ),
           const SizedBox(height: 10),
           _RailAction(
@@ -6173,6 +6194,7 @@ class _ActionRail extends StatelessWidget {
             label: '设置',
             tooltip: '播放设置',
             onTap: onMore,
+            iconSize: iconSize,
           ),
           const SizedBox(height: 18),
           _RailAction(
@@ -6180,6 +6202,7 @@ class _ActionRail extends StatelessWidget {
             label: favorited ? '已收藏' : '收藏',
             onTap: onFavorite,
             iconColor: favorited ? const Color(0xFFFFC94D) : null,
+            iconSize: iconSize,
           ),
         ] else ...<Widget>[
           _RailAction(
@@ -6222,11 +6245,15 @@ class _RailAction extends StatelessWidget {
     required this.onTap,
     this.iconColor,
     this.tooltip,
+    this.iconSize = 27,
   });
 
   final IconData icon;
   final String label;
   final VoidCallback onTap;
+
+  /// 图标尺寸（竖屏常显档缩小，见 [_ActionRail.iconSize]）。
+  final double iconSize;
 
   /// 覆盖图标颜色（如收藏选中态的金色）；不传用默认白色。
   final Color? iconColor;
@@ -6247,7 +6274,7 @@ class _RailAction extends StatelessWidget {
           children: <Widget>[
             Icon(
               icon,
-              size: 27,
+              size: iconSize,
               color: iconColor ?? Colors.white.withValues(alpha: 0.94),
               shadows: <Shadow>[
                 Shadow(

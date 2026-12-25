@@ -114,6 +114,17 @@ void main() {
     await created.play();
     await tester.pump();
     expect(controlsVisible(tester), isTrue);
+    // 非恒显档：右侧操作栏仍居中（top/bottom 均为 0 的全高定位）。
+    final Positioned centeredRail = tester.widget<Positioned>(
+      find
+          .ancestor(
+            of: find.byTooltip('播放设置'),
+            matching: find.byType(Positioned),
+          )
+          .first,
+    );
+    expect(centeredRail.top, 0);
+    expect(centeredRail.bottom, 0);
 
     await tester.tapAt(const Offset(200, 260));
     await tester.pump(const Duration(milliseconds: 100));
@@ -153,6 +164,22 @@ void main() {
     await pumpPlayer(tester, const Size(400, 800));
     await created.play();
     await tester.pump();
+
+    // 常显档：右侧操作栏贴右下角锚定（不挡画面中心），图标缩小。
+    final Positioned bottomRail = tester.widget<Positioned>(
+      find
+          .ancestor(
+            of: find.byTooltip('播放设置'),
+            matching: find.byType(Positioned),
+          )
+          .first,
+    );
+    expect(bottomRail.top, isNull);
+    expect(bottomRail.bottom, 120);
+    expect(
+      tester.widget<Icon>(find.byIcon(Icons.tune_rounded)).size,
+      23,
+    );
 
     // 常显档单击直接切播放状态，不必双击。
     await tester.tapAt(const Offset(200, 260));
