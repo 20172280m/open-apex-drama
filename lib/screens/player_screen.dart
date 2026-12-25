@@ -624,6 +624,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 只判断状态，不关心计时器是否已经启动。
   bool get _canAutoHideControls =>
       _controlsVisible &&
+      !_portraitAlwaysVisible &&
       _playing &&
       !_scrubbing &&
       _miniSeekPreview == null &&
@@ -828,11 +829,21 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
-  /// Windows 窗口和全屏均可锁定控制层。
-  bool get _lockAvailable =>
-      _isWindowsPlatform || _isMobilePlatform &&
-      (_isFullscreen ||
-          MediaQuery.orientationOf(context) == Orientation.landscape);
+  /// Windows 窗口和移动端（含竖屏，issue #161）均可锁定控制层。
+  bool get _lockAvailable => _isWindowsPlatform || _isMobilePlatform;
+
+  /// 竖屏控制栏常显档（播放设置）：只对手机竖屏生效，横屏/全屏/小窗不掺和。
+  bool get _portraitAlwaysVisible =>
+      _isMobilePlatform &&
+      !_isWideLayout &&
+      !_miniPlayer &&
+      portraitControlsModeNotifier.value ==
+          PortraitControlsMode.alwaysVisible;
+
+  /// 旧手势档：竖屏单击暂停并唤出控制栏（用户可在播放设置改选另两档）。
+  bool get _portraitPauseOnSingleTap =>
+      portraitControlsModeNotifier.value ==
+      PortraitControlsMode.pauseWithControls;
 
   void _onMouseHover(PointerEvent event) {
     if (_controlsLocked) {
@@ -925,7 +936,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   ///   触摸待定单击，避免触摸单击延迟执行反向覆盖鼠标操作结果；
   /// - 触摸/触控笔：延后 [_doubleTapWindow] 判定单击/双击。桌面触屏、
   ///   Android 平板与移动端横屏复用「单击显隐控制栏、双击切播放」；
-  ///   移动端竖屏保留一次点击直接切播放/暂停；
+  ///   移动端竖屏按播放设置三档（见 [_onScreenSingleTap]）；
   /// - Windows 触摸合成的鼠标事件按位置与时间窗去重，优先真实触摸；
   /// - 锁定态的点击由 `onTapUp` 直接唤出解锁角标，不进入本方法。
   void _handleScreenTapUp(TapUpDetails details) {
@@ -943,7 +954,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     _recordDirectInput(details.globalPosition);
-    final bool touchControlsMode = !_isMobilePlatform || _isWideLayout;
+    // 竖屏非旧档时与横屏同语义（单击显隐、双击切播放），故并入同一标志。
+    final bool touchControlsMode =
+        !_isMobilePlatform || _isWideLayout || !_portraitPauseOnSingleTap;
     final bool isDouble =
         _pendingTapTimer != null &&
         _lastTapAt != null &&
@@ -971,10 +984,17 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 触摸/触控笔单击语义：
   /// - 桌面触屏、Android 平板与移动端横屏（长视频惯例）：只管唤出/收起
   ///   控制栏；暂停态通用常显，不响应收起；
-  /// - 移动端竖屏（信息流惯例）：一次点击直接切播放/暂停，
-  ///   控制层跟随播放状态显隐，不再「先出栏、第二下才暂停」。
+  /// - 移动端竖屏（播放设置三档，issue #161）：常显——单击切换播放/暂停，
+  ///   控制层保持常显（不走双击等待变通，控制层在时单击暂停最直接）；
+  ///   单击出现不暂停——显隐切换，不停播（与横屏同走下分支）；
+  ///   单击暂停并出现（旧档）——唤出控制栏并切播放状态。
   void _onScreenSingleTap({required bool touchControlsMode}) {
     if (!mounted || _controlsLocked) {
+      return;
+    }
+    if (_portraitAlwaysVisible) {
+      _showControls(autoHide: false);
+      _togglePlay();
       return;
     }
     if (touchControlsMode) {
@@ -993,8 +1013,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _togglePlay();
   }
 
-  /// 触摸/触控笔双击语义：桌面触屏与移动端横屏切播放/暂停；移动端
-  /// 竖屏双击留给后续「双击收藏」类交互，这里不切状态，避免与单击抵消。
+  /// 触摸/触控笔双击语义：桌面触屏、移动端横屏与竖屏非旧档切播放/暂停；
+  /// 竖屏旧档双击无动作（单击已负责切播放）。
   void _onScreenDoubleTap({required bool touchControlsMode}) {
     if (!mounted || _controlsLocked) {
       return;
@@ -2872,6 +2892,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       downloadLabel: label.isEmpty ? '下载本集' : label,
       downloadDone: done,
       onDownload: done ? null : () => _downloadCurrentEpisode(),
+      // 「竖屏控制栏」只在手机竖屏生效（issue #161），横屏打开弹层不展示。
+      showPortraitControls: _isMobilePlatform && !_isWideLayout,
     );
   }
 
@@ -4145,9 +4167,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                   colors: <Color>[
                     Colors.black38,
                     Colors.transparent,
+                    Colors.transparent,
                     Colors.black87,
                   ],
-                  stops: <double>[0, 0.5, 1],
+                  stops: <double>[0, 0.25, 0.75, 1],
                 ),
               ),
             ),
@@ -4422,10 +4445,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         screenHeight - fullscreenHintVideoRect.bottom >= 40;
     final Widget? miniPlayerControls = _miniPlayer ? _buildMiniPlayerControls() : null;
     // 连播过渡期间控制层必须完全收起（含小窗的加载/错误兜底）。
+    // 竖屏常显档：即使 [_controlsVisible] 被切集等路径收起也保持显示，
+    // 但锁定时仍收起（唯一可点目标只留解锁角标）。
     final bool showControls =
         !windowsLocked &&
         !_autoAdvanceTransition &&
-        (_controlsVisible || (_miniPlayer && (_loading || _error != null)));
+        (_controlsVisible ||
+            (_portraitAlwaysVisible && !_controlsLocked) ||
+            (_miniPlayer && (_loading || _error != null)));
     final bool hideCursor = _desktopFullscreen &&
         _playerRouteCurrent &&
         _playing &&
@@ -4435,12 +4462,17 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         !(windowsLocked && _unlockVisible);
 
     return PopScope(
-      canPop: !_backNeedsPortraitExit,
+      // 锁定时拦截返回（防误触滑退），竖屏放开锁屏后靠左上解锁角标退出锁定。
+      canPop: !_backNeedsPortraitExit && !_controlsLocked,
       onPopInvokedWithResult: (bool didPop, Object? result) async {
         if (didPop) {
           // canPop = true 时 pop 先发生再回调：旋转复位必须在 pop 已
           // 发生的分支做，让下面的页面从退场动画第一帧起就是正的。
           _resetScreenRotationIfAny();
+          return;
+        }
+        if (_controlsLocked) {
+          // 触发返回只提示已锁定，不退出播放页；锁定态点画面可唤出解锁角标。
           return;
         }
         // 移动端全屏态：先转回竖屏再退出，详情页不再经历横屏帧。
@@ -4761,16 +4793,19 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                         child: IgnorePointer(
                           ignoring: !showControls,
                           child: miniPlayerControls ?? DecoratedBox(
+                            // 遮罩只压顶栏/底栏两段，中间画面不压暗
+                            // （issue #139；常量见 docs/prototypes/player-scrim-compare.html）。
                             decoration: const BoxDecoration(
                               gradient: LinearGradient(
                                 begin: Alignment.topCenter,
                                 end: Alignment.bottomCenter,
                                 colors: <Color>[
-                                  Color(0xB3000000),
-                                  Color(0x1F000000),
-                                  Color(0xE6000000),
+                                  Color(0xA6000000),
+                                  Color(0x00000000),
+                                  Color(0x00000000),
+                                  Color(0xD9000000),
                                 ],
-                                stops: <double>[0, 0.38, 1],
+                                stops: <double>[0, 0.16, 0.84, 1],
                               ),
                             ),
                             // 用 top/bottom 对齐而不是 Column+Spacer：
@@ -5065,7 +5100,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                       // 操作栏：竖屏右侧垂直居中（手机端只放倍速 / 选集 /
                       // 收藏，不再贴着进度条，避免下方控制行拥挤）；
                       // 横屏（全屏 / 物理旋转）同样右侧垂直居中。
-                      if (_controlsVisible && !_miniPlayer && !windowsLocked)
+                      if (showControls && !_miniPlayer && !windowsLocked)
                         isWide
                             ? Positioned(
                                 right: 10,
