@@ -90,6 +90,26 @@ class _PlaybackSettingsScreenState extends State<PlaybackSettingsScreen> {
                               );
                             },
                       ),
+                      // 竖屏单击行为只在手机端生效，桌面展示会误导
+                      // （与下一集预加载的 Windows-only 同一约定）。
+                      if (Platform.isAndroid || Platform.isIOS)
+                        ValueListenableBuilder<PortraitControlsMode>(
+                          valueListenable: portraitControlsModeNotifier,
+                          builder:
+                              (
+                                BuildContext context,
+                                PortraitControlsMode mode,
+                                Widget? child,
+                              ) {
+                                return SettingTile(
+                                  icon: Icons.touch_app_rounded,
+                                  title: '竖屏控制栏',
+                                  value: mode.label,
+                                  onTap: () =>
+                                      _pickPortraitControls(context, mode),
+                                );
+                              },
+                        ),
                       ValueListenableBuilder<bool>(
                         valueListenable: autoPlayNotifier,
                         builder:
@@ -303,6 +323,21 @@ class _PlaybackSettingsScreenState extends State<PlaybackSettingsScreen> {
       selected: current,
       labelOf: _rateText,
       onPick: (double rate) => savePlaybackRate(rate),
+    );
+  }
+
+  Future<void> _pickPortraitControls(
+    BuildContext context,
+    PortraitControlsMode current,
+  ) {
+    return _pickOption<PortraitControlsMode>(
+      context,
+      title: '竖屏控制栏',
+      options: kPortraitControlsModeOptions,
+      selected: current,
+      labelOf: (PortraitControlsMode mode) => mode.label,
+      onPick: (PortraitControlsMode mode) =>
+          savePortraitControlsMode(mode),
     );
   }
 
