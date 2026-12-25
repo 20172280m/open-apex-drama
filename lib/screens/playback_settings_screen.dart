@@ -4,11 +4,13 @@ import 'dart:io' show Platform;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import '../app_state/boss_key_prefs.dart';
 import '../app_state/danmaku_prefs.dart';
 import '../app_state/playback_prefs.dart';
 import '../services/device_profile.dart';
 import '../theme/app_colors.dart';
 import '../widgets/ambient_glow.dart';
+import '../widgets/boss_key_capture_dialog.dart';
 import '../widgets/danmaku_settings_common.dart';
 import '../widgets/page_header.dart';
 import '../widgets/page_layout.dart';
@@ -134,6 +136,93 @@ class _PlaybackSettingsScreenState extends State<PlaybackSettingsScreen> {
                           ),
                         ),
                       ],
+                    ),
+                  ],
+                  // 老板键只在桌面窗口体系成立（全局热键 + 隐藏窗口），
+                  // 移动端没有窗口可藏，展示会误导。用 defaultTargetPlatform
+                  // 与播放页判定一致，widget 测试可覆盖为桌面。
+                  if (defaultTargetPlatform == TargetPlatform.windows ||
+                      defaultTargetPlatform == TargetPlatform.macOS ||
+                      defaultTargetPlatform == TargetPlatform.linux) ...<Widget>[
+                    const SizedBox(height: 16),
+                    const SettingsSectionTitle(text: '老板键'),
+                    SettingsGroup(
+                      children: <Widget>[
+                        ValueListenableBuilder<bool>(
+                          valueListenable: bossKeyEnabledNotifier,
+                          builder:
+                              (
+                                BuildContext context,
+                                bool enabled,
+                                Widget? child,
+                              ) {
+                                return SettingTile(
+                                  icon: Icons.visibility_off_rounded,
+                                  title: '老板键',
+                                  trailing: Switch(
+                                    value: enabled,
+                                    onChanged: (bool value) =>
+                                        saveBossKeyEnabled(value),
+                                    materialTapTargetSize:
+                                        MaterialTapTargetSize.shrinkWrap,
+                                  ),
+                                );
+                              },
+                        ),
+                        ValueListenableBuilder<BossKeyCombo>(
+                          valueListenable: bossKeyComboNotifier,
+                          builder:
+                              (
+                                BuildContext context,
+                                BossKeyCombo combo,
+                                Widget? child,
+                              ) {
+                                return SettingTile(
+                                  icon: Icons.keyboard_rounded,
+                                  title: '组合键',
+                                  value: combo.label,
+                                  onTap: () async {
+                                    final BossKeyCombo? picked =
+                                        await showBossKeyCaptureDialog(context);
+                                    if (picked != null) {
+                                      await saveBossKeyCombo(picked);
+                                    }
+                                  },
+                                );
+                              },
+                        ),
+                        ValueListenableBuilder<bool>(
+                          valueListenable: bossAutoStopNotifier,
+                          builder:
+                              (
+                                BuildContext context,
+                                bool enabled,
+                                Widget? child,
+                              ) {
+                                return SettingTile(
+                                  icon: Icons.pause_circle_outline_rounded,
+                                  title: '隐藏时自动暂停',
+                                  showDivider: false,
+                                  trailing: Switch(
+                                    value: enabled,
+                                    onChanged: (bool value) =>
+                                        saveBossAutoStop(value),
+                                    materialTapTargetSize:
+                                        MaterialTapTargetSize.shrinkWrap,
+                                  ),
+                                );
+                              },
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      '播放时按上面设置的组合键立即隐藏窗口，再按一次恢复并继续播放；小窗模式下同样有效。',
+                      style: TextStyle(
+                        fontSize: 11,
+                        height: 1.5,
+                        color: context.colors.textTertiary,
+                      ),
                     ),
                   ],
                   // 视频兼容输出只在 Android 上有意义（issue #150）：

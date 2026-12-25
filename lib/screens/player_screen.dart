@@ -11,6 +11,7 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:window_manager/window_manager.dart';
 
+import '../app_state/boss_key_prefs.dart';
 import '../app_state/cast_prefs.dart';
 import '../app_state/danmaku_prefs.dart';
 import '../app_state/playback_prefs.dart';
@@ -119,7 +120,9 @@ Future<bool> openPlayer(
 /// 桌面键盘快捷键（CallbackShortcuts 挂在本页范围，随路由销毁失效）：
 /// ↑/PgUp 上一集、↓/PgDn 下一集、空格 播放/暂停、← 快退、
 /// → 点按快进 / 长按临时倍速（松手恢复，见 [_handleArrowRight]）、
-/// M 静音切换、F 全屏切换（Windows 为窗口全屏）、Esc 全屏中退出全屏。
+/// M 静音切换、F 全屏切换（Windows 为窗口全屏）、Esc 全屏中退出全屏、
+/// 老板键组合（默认 Ctrl+Alt+B，设置里可改；issue #159：
+/// 隐藏/恢复窗口并按偏好自动暂停/续播）。
 ///
 /// 支持多档清晰度切换（dispose 重建整条链路，避免 Surface 复用黑屏）
 /// 与倍速调节（切集 / 切清晰度后保持）。
@@ -372,6 +375,22 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   bool _isFullscreen = false;
   static const MethodChannel _miniPlayerChannel =
       MethodChannel('apexduanju/mini_player');
+
+  /// 老板键通道（issue #159）：Windows / macOS 原生注册全局热键并隐藏
+  /// 「当前可见窗口」（小窗模式下是小窗 HWND/NSWindow，不是主窗口）；
+  /// Linux 无全局热键实现，走应用内快捷键 + window_manager 兜底。
+  static const MethodChannel _bossKeyChannel =
+      MethodChannel('apexduanju/boss_key');
+  bool _bossHidden = false;
+
+  /// 隐藏时由老板键主动暂停过（本地或投屏）：恢复时只续播这种情况，
+  /// 用户本来就暂停着的不能被老板键顺手播起来。
+  bool _bossPausedByMe = false;
+  bool _bossBusy = false;
+
+  /// 原生全局热键注册成功（Windows/macOS）：隐藏/恢复走原生通道，
+  /// 它知道小窗在哪；失败或未注册完成的平台回退 window_manager。
+  bool _bossNative = false;
   bool _miniPlayer = false;
   double? _miniSeekPreview;
   bool _windowBusy = false;
@@ -1212,6 +1231,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       },
     );
     HardwareKeyboard.instance.addHandler(_handleKeyEvent);
+    _initBossKey();
     _swipeController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 240),
@@ -1414,6 +1434,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _directInputDedupeTimer?.cancel();
     // macOS 置顶必须在退页时复位，否则退出播放页后窗口永久悬浮。
     _resetWindowPin();
+    // 老板键：注销全局热键；若正隐藏着，先把窗口放回来（见 _releaseBossKey）。
+    _releaseBossKey();
     if (_miniPlayer) {
       unawaited(_miniPlayerChannel.invokeMethod<void>('exit').catchError(
         (Object error) => debugPrint('mini player restore error: $error'),
@@ -2582,6 +2604,132 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 上 Linux 也走得通，但全屏/窗口链路未在那边验收过，先不放出入口。
   bool get _screenRotationSupported => _isWindowsPlatform || _isMacOSPlatform;
 
+  /// 老板键只在桌面窗口体系成立（issue #159）：移动端没有窗口可藏，
+  /// 系统 Home 键本身就是「隐藏」，再叠一层只会多一次无意义暂停。
+  bool get _bossKeySupported => _isDesktopPlatform;
+
+  /// 进入播放页时挂全局热键回调并向原生注册 Ctrl+Alt+B。
+  ///
+  /// 仅 Windows / macOS 有原生实现；注册失败（组合键被别的应用占用、
+  /// 通道未注册）只落日志，应用内快捷键仍可用（Linux 即走这条）。
+  void _initBossKey() {
+    if (!_bossKeySupported || !bossKeyEnabledNotifier.value) return;
+    _bossKeyChannel.setMethodCallHandler((MethodCall call) async {
+      if (call.method == 'bossKeyPressed') {
+        await _toggleBossKey();
+      }
+    });
+    unawaited(_registerBossKey());
+  }
+
+  Future<void> _registerBossKey() async {
+    try {
+      _bossNative =
+          await _bossKeyChannel.invokeMethod<bool>(
+            'register',
+            bossKeyComboNotifier.value.channelArguments,
+          ) ??
+          false;
+      if (!_bossNative && (_isWindowsPlatform || _isMacOSPlatform)) {
+        // 注册没成（组合被占用/原生解析失败）：回退路径用最小化而非隐藏，
+        // 任务栏始终留图标，压下去也能点回来，不会藏死。
+        debugPrint('boss key global hotkey unavailable, fallback minimize');
+      }
+    } catch (error) {
+      _bossNative = false;
+      debugPrint('boss key register error: $error');
+    }
+  }
+
+  /// 退页时注销热键；若正处于老板隐藏态必须先把窗口放回来，
+  /// 否则窗口从任务栏/程序坞消失且没人能再按出它（原生热键已注销）。
+  void _releaseBossKey() {
+    if (!_bossKeySupported) return;
+    _bossKeyChannel.setMethodCallHandler(null);
+    if (_bossHidden) {
+      _bossHidden = false;
+      unawaited(_setBossWindowVisible(true));
+    }
+    unawaited(
+      _bossKeyChannel.invokeMethod<void>('unregister').catchError(
+        (Object error) => debugPrint('boss key unregister error: $error'),
+      ),
+    );
+  }
+
+  /// 老板键开关（issue #159）：未隐藏 → 按「隐藏时自动暂停」偏好停播 →
+  /// 藏窗口；已隐藏 → 放回窗口 → 只续播被自己暂停的那次。
+  /// 小窗模式下原生藏的是小窗本身，恢复后仍是小窗，如此循环。
+  Future<void> _toggleBossKey() async {
+    if (_bossBusy || !mounted) return;
+    _bossBusy = true;
+    try {
+      if (_bossHidden) {
+        await _setBossWindowVisible(true);
+        _bossHidden = false;
+        if (_bossPausedByMe) {
+          _bossPausedByMe = false;
+          final CastController? cast = _cast;
+          if (cast != null) {
+            unawaited(
+              cast.resume().catchError(
+                (Object error) => debugPrint('boss key cast resume error: $error'),
+              ),
+            );
+          } else {
+            unawaited(_player?.play() ?? Future<void>.value());
+          }
+        }
+        return;
+      }
+      if (bossAutoStopNotifier.value) {
+        final CastController? cast = _cast;
+        if (cast != null) {
+          _bossPausedByMe = true;
+          unawaited(
+            cast.pause().catchError(
+              (Object error) => debugPrint('boss key cast pause error: $error'),
+            ),
+          );
+        } else if (_playing) {
+          _bossPausedByMe = true;
+          unawaited(_player?.pause() ?? Future<void>.value());
+        }
+      }
+      await _setBossWindowVisible(false);
+      _bossHidden = true;
+    } catch (error) {
+      debugPrint('boss key toggle error: $error');
+    } finally {
+      _bossBusy = false;
+    }
+  }
+
+  /// 隐藏/恢复当前可见窗口：原生热键注册成功时走原生通道（它知道小窗
+  /// 在哪，主窗口通道藏不住小窗）；否则回退 window_manager（主窗口，
+  /// 无小窗的平台够用）。失败只落日志，不阻断暂停/续播。
+  Future<void> _setBossWindowVisible(bool visible) async {
+    try {
+      if (_bossNative) {
+        await _bossKeyChannel.invokeMethod<void>(
+          visible ? 'show' : 'hide',
+        );
+        return;
+      }
+      if (visible) {
+        await windowManager.restore();
+        await windowManager.show();
+        await windowManager.focus();
+      } else {
+        // 回退路径没有全局热键，隐藏后无人能再按回来：用最小化代替，
+        // 任务栏留图标随时点回（Linux 始终走这条）。
+        await windowManager.minimize();
+      }
+    } catch (error) {
+      debugPrint('boss key window ${visible ? 'show' : 'hide'} error: $error');
+    }
+  }
+
   /// 退页兜底：让原生把 macOS 标题栏图钉复位，避免退出播放页后窗口永久悬浮。
   /// dispose 里 fire-and-forget，吞异常只打日志；非 macOS 平台没有该通道实现，
   /// 调用会被 MissingPluginException 接住，直接不发。
@@ -3129,6 +3277,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         }
       },
     };
+    // 老板键（issue #159）：应用获得焦点时的应用内路径。Windows/macOS
+    // 已注册全局热键时操作系统先消费该组合键，不会与这里双触发；
+    // Linux 只有这一条路径。恢复同理：窗口隐藏后应用内路径收不到键，
+    // 靠全局热键（或任务栏点回图标后按一次直接续播——隐藏态被外部恢复
+    // 时 _bossHidden 仍为真，下一次按键先「恢复」并续播，状态自洽）。
+    if (_bossKeySupported && bossKeyEnabledNotifier.value) {
+      bindings[bossKeyComboNotifier.value.activator] = () =>
+          unawaited(_toggleBossKey());
+    }
     // 控制栏可见时方向键归焦点系统（在控制栏内部走位），不再抢来切集/快进。
     // 桌面键盘保留 master 的快捷键：鼠标用户不靠方向键走焦点。
     if (!_controlsVisible || _isDesktopPlatform) {
@@ -4393,6 +4550,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             onPressed: _toggleMiniPlayer,
           )
         : null;
+    // 老板键入口（issue #159）：桌面控制栏一枚，与全局热键同一开关。
+    final Widget? bossKeyButton =
+        _bossKeySupported && bossKeyEnabledNotifier.value && !_miniPlayer
+        ? _GlassSquareButton(
+            icon: Icons.visibility_off_rounded,
+            tooltip: '老板键 (${bossKeyComboNotifier.value.label})',
+            onPressed: () => unawaited(_toggleBossKey()),
+          )
+        : null;
     // 桌面「旋转画面」：状态本身在全局 notifier（旋转包在 App 根部），
     // 这里只做入口，包 ValueListenableBuilder 让提示文案跟着状态变。
     final Widget? rotateButton = _screenRotationSupported && !_miniPlayer
@@ -4883,6 +5049,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                                               onOpenEpisodes: _showEpisodes,
                                               rotateButton: rotateButton,
                                               miniPlayerButton: miniPlayerButton,
+                                              bossKeyButton: bossKeyButton,
                                               isFullscreen:
                                                   _fullscreenIndicator,
                                               onToggleFullscreen:
@@ -5582,6 +5749,7 @@ class _PlaybackProgress extends StatelessWidget {
     required this.onOpenEpisodes,
     this.rotateButton,
     this.miniPlayerButton,
+    this.bossKeyButton,
     required this.isFullscreen,
     required this.onToggleFullscreen,
     this.compact = false,
@@ -5613,6 +5781,9 @@ class _PlaybackProgress extends StatelessWidget {
   /// 桌面「旋转画面」入口；null 不展示（移动端 / 小窗）。
   final Widget? rotateButton;
   final Widget? miniPlayerButton;
+
+  /// 桌面老板键入口（issue #159）；null 不展示（移动端 / 小窗 / 已在设置关闭）。
+  final Widget? bossKeyButton;
   final bool isFullscreen;
   final VoidCallback onToggleFullscreen;
   final bool compact;
@@ -5799,6 +5970,7 @@ class _PlaybackProgress extends StatelessWidget {
                           ),
                           ?rotateButton,
                           ?miniPlayerButton,
+                          ?bossKeyButton,
                           _GlassSquareButton(
                             icon: isFullscreen
                                 ? Icons.fullscreen_exit_rounded
