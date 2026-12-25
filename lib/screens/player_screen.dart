@@ -2744,10 +2744,20 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       if (_useRotatedFullscreen) {
         // 伪横屏：只锁竖屏方向防物理旋转触发窗口 resize，画面靠
         // 整树旋转转正（ScreenRotationScope）；沉浸栏照常收起。
-        SystemChrome.setPreferredOrientations(<DeviceOrientation>[
-          DeviceOrientation.portraitUp,
-        ]);
-        screenRotationTurns.value = 1;
+        // 例外：用户已把手机物理转到横屏时窗口本就是横屏，这时
+        // 只认领全屏态（布局已是宽屏），既不下发竖屏锁（那会触发
+        // 窗口转回竖屏的 resize，把要绕开的冻帧重新引回来），
+        // 也不设整树旋转（Scope 的横屏守卫会跳过它）；再点一次
+        // 走退出分支恢复竖屏，与原物理横屏退出行为一致。
+        final bool physicallyLandscape =
+            screenRotationTurns.value % 4 == 0 &&
+            MediaQuery.orientationOf(context) == Orientation.landscape;
+        if (!physicallyLandscape) {
+          SystemChrome.setPreferredOrientations(<DeviceOrientation>[
+            DeviceOrientation.portraitUp,
+          ]);
+          screenRotationTurns.value = 1;
+        }
       } else {
         SystemChrome.setPreferredOrientations(<DeviceOrientation>[
           DeviceOrientation.landscapeLeft,
@@ -2761,9 +2771,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       // 退出全屏回到竖屏：取消计时并保证控制层可见。
       _showControls(autoHide: false);
       // 伪横屏退出即复位整树旋转（窗口本就没转过，不再等系统回正）。
-      if (_useRotatedFullscreen) {
-        _resetScreenRotationIfAny();
-      }
+      // 无条件复位：伪全屏中展开折叠屏时 _useRotatedFullscreen 会翻为
+      // false（shortestSide 跨过 600），带条件会漏掉复位让整 app 卡旋转；
+      // 本分支只在非窗口平台走，桌面旋转态不会到这里。
+      _resetScreenRotationIfAny();
       SystemChrome.setPreferredOrientations(<DeviceOrientation>[
         DeviceOrientation.portraitUp,
       ]);
