@@ -743,6 +743,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           defaultTargetPlatform == TargetPlatform.iOS) &&
       MediaQuery.sizeOf(context).shortestSide < 600;
 
+  /// 安卓手机全屏走「伪横屏」（issue #160）：锁竖屏方向、整棵应用树
+  /// 旋转 90°，窗口不发生 resize——请求系统横屏时引擎要在表面
+  /// resize 的栅栏上干等数秒（报告机型卡 7–8 秒）。iOS 与安卓大屏
+  /// （平板/电视，本就走宽布局）维持系统横屏原路径。
+  bool get _useRotatedFullscreen =>
+      !kIsWeb &&
+      defaultTargetPlatform == TargetPlatform.android &&
+      _isMobilePlatform;
+
   /// 真正的桌面端。
   ///
   /// 不能用 `!_isMobilePlatform` 当作"桌面"：电视也是 Android，但屏幕最短边
@@ -766,6 +775,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 轮询 MediaQuery 方向（最多 1.2 秒），旋转完成后再留两帧让详情页
   /// 先完成竖屏布局，pop 时它就是以竖屏姿态接住转场，不再有横屏帧。
   Future<void> _restorePortraitBeforePop() async {
+    // 伪横屏（issue #160）先复位整树旋转：不复位的话 MediaQuery 里是
+    // 转置后的虚拟尺寸，轮询永远等不到「竖屏」，白白耗满 1.2 秒，
+    // 且退场转场会带着整树旋转。
+    _resetScreenRotationIfAny();
     if (_isFullscreen) {
       _isFullscreen = false;
       if (mounted) {
@@ -2728,16 +2741,40 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     if (fullscreen) {
-      SystemChrome.setPreferredOrientations(<DeviceOrientation>[
-        DeviceOrientation.landscapeLeft,
-        DeviceOrientation.landscapeRight,
-      ]);
+      if (_useRotatedFullscreen) {
+        // 伪横屏：只锁竖屏方向防物理旋转触发窗口 resize，画面靠
+        // 整树旋转转正（ScreenRotationScope）；沉浸栏照常收起。
+        // 例外：用户已把手机物理转到横屏时窗口本就是横屏，这时
+        // 只认领全屏态（布局已是宽屏），既不下发竖屏锁（那会触发
+        // 窗口转回竖屏的 resize，把要绕开的冻帧重新引回来），
+        // 也不设整树旋转（Scope 的横屏守卫会跳过它）；再点一次
+        // 走退出分支恢复竖屏，与原物理横屏退出行为一致。
+        final bool physicallyLandscape =
+            screenRotationTurns.value % 4 == 0 &&
+            MediaQuery.orientationOf(context) == Orientation.landscape;
+        if (!physicallyLandscape) {
+          SystemChrome.setPreferredOrientations(<DeviceOrientation>[
+            DeviceOrientation.portraitUp,
+          ]);
+          screenRotationTurns.value = 1;
+        }
+      } else {
+        SystemChrome.setPreferredOrientations(<DeviceOrientation>[
+          DeviceOrientation.landscapeLeft,
+          DeviceOrientation.landscapeRight,
+        ]);
+      }
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
       // 进入全屏即开始计时，播放中 2 秒后收起控制层。
       _scheduleControlsHide();
     } else {
       // 退出全屏回到竖屏：取消计时并保证控制层可见。
       _showControls(autoHide: false);
+      // 伪横屏退出即复位整树旋转（窗口本就没转过，不再等系统回正）。
+      // 无条件复位：伪全屏中展开折叠屏时 _useRotatedFullscreen 会翻为
+      // false（shortestSide 跨过 600），带条件会漏掉复位让整 app 卡旋转；
+      // 本分支只在非窗口平台走，桌面旋转态不会到这里。
+      _resetScreenRotationIfAny();
       SystemChrome.setPreferredOrientations(<DeviceOrientation>[
         DeviceOrientation.portraitUp,
       ]);
