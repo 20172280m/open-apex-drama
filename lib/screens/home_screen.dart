@@ -16,6 +16,7 @@ import '../widgets/page_layout.dart';
 import '../widgets/poster_artwork.dart';
 import '../widgets/section_header.dart';
 import 'drama_detail_screen.dart';
+import 'feedback_screen.dart';
 import 'rank_screen.dart';
 import 'recent_updates_screen.dart';
 import 'search_screen.dart';
@@ -165,6 +166,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   child: _FallbackBanner(
                     reason: feedValue.fallbackReason,
                     onRetry: _retry,
+                    onFeedback: () =>
+                        openFeedback(context, fallbackReason: feedValue.fallbackReason),
                   ),
                 ),
               ),
@@ -259,11 +262,19 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 }
 
 /// 降级提示条：真实数据拉取失败时显示原因并允许重试。
+///
+/// 整条点按是重试；右侧「反馈」打开带回退原因的反馈页，一键把诊断
+/// 日志与网络探针发到 GitHub Issue（issue #159 验收时定的规矩）。
 class _FallbackBanner extends StatelessWidget {
-  const _FallbackBanner({required this.reason, required this.onRetry});
+  const _FallbackBanner({
+    required this.reason,
+    required this.onRetry,
+    required this.onFeedback,
+  });
 
   final String reason;
   final VoidCallback onRetry;
+  final VoidCallback onFeedback;
 
   @override
   Widget build(BuildContext context) {
@@ -289,6 +300,23 @@ class _FallbackBanner extends StatelessWidget {
                     fontSize: 11,
                     height: 1.25,
                     color: colors.accentText,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: onFeedback,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  child: Text(
+                    '反馈',
+                    style: TextStyle(
+                      fontSize: 11,
+                      height: 1.25,
+                      fontWeight: FontWeight.w600,
+                      color: colors.accentText,
+                    ),
                   ),
                 ),
               ),
