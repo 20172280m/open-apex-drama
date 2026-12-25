@@ -156,7 +156,25 @@ class BossKeyManager: NSObject {
     channel.setMethodCallHandler { call, result in
       switch call.method {
       case "register":
-        result(manager.registerHotKey())
+        // Dart 下发 {keyId, control, alt, shift, meta}（设置里可自定义的
+        // 组合，见 boss_key_prefs.dart）；无参数回落默认 Ctrl+Alt+B。
+        let args = call.arguments as? [String: Any] ?? [:]
+        let keyId = (args["keyId"] as? NSNumber)?.int64Value ?? 0x62
+        var modifiers: UInt32 = 0
+        if (args["control"] as? NSNumber)?.boolValue == true {
+          modifiers |= UInt32(controlKey)
+        }
+        if (args["alt"] as? NSNumber)?.boolValue == true {
+          modifiers |= UInt32(optionKey)
+        }
+        if (args["shift"] as? NSNumber)?.boolValue == true {
+          modifiers |= UInt32(shiftKey)
+        }
+        if (args["meta"] as? NSNumber)?.boolValue == true {
+          modifiers |= UInt32(cmdKey)
+        }
+        if args.isEmpty { modifiers = UInt32(controlKey | optionKey) }
+        result(manager.registerHotKey(keyId: keyId, modifiers: modifiers))
       case "unregister":
         manager.unregisterHotKey()
         result(nil)
@@ -189,8 +207,66 @@ class BossKeyManager: NSObject {
     }
   }
 
-  private func registerHotKey() -> Bool {
-    if hotKeyRef != nil { return true }
+  /// Flutter 逻辑键 keyId（字母=小写 ASCII、数字=ASCII、F1–F12=
+  /// 0x100000801..80C，见 boss_key_prefs.dart）→ macOS 虚拟键码。
+  private func virtualKeyCode(forKeyId keyId: Int64) -> UInt32? {
+    switch keyId {
+    case 0x61: return 0 // a
+    case 0x73: return 1 // s
+    case 0x64: return 2 // d
+    case 0x66: return 3 // f
+    case 0x68: return 4 // h
+    case 0x67: return 5 // g
+    case 0x7A: return 6 // z
+    case 0x78: return 7 // x
+    case 0x63: return 8 // c
+    case 0x76: return 9 // v
+    case 0x62: return 11 // b
+    case 0x71: return 12 // q
+    case 0x77: return 13 // w
+    case 0x65: return 14 // e
+    case 0x72: return 15 // r
+    case 0x79: return 16 // y
+    case 0x74: return 17 // t
+    case 0x31: return 18 // 1
+    case 0x32: return 19 // 2
+    case 0x33: return 20 // 3
+    case 0x34: return 21 // 4
+    case 0x36: return 22 // 6
+    case 0x35: return 23 // 5
+    case 0x39: return 25 // 9
+    case 0x37: return 26 // 7
+    case 0x38: return 28 // 8
+    case 0x30: return 29 // 0
+    case 0x6F: return 31 // o
+    case 0x75: return 32 // u
+    case 0x69: return 34 // i
+    case 0x70: return 35 // p
+    case 0x6C: return 37 // l
+    case 0x6A: return 38 // j
+    case 0x6B: return 40 // k
+    case 0x6E: return 45 // n
+    case 0x6D: return 46 // m
+    case 0x100000801: return 122 // F1
+    case 0x100000802: return 120 // F2
+    case 0x100000803: return 99 // F3
+    case 0x100000804: return 118 // F4
+    case 0x100000805: return 96 // F5
+    case 0x100000806: return 97 // F6
+    case 0x100000807: return 98 // F7
+    case 0x100000808: return 100 // F8
+    case 0x100000809: return 101 // F9
+    case 0x10000080A: return 109 // F10
+    case 0x10000080B: return 103 // F11
+    case 0x10000080C: return 111 // F12
+    default: return nil
+    }
+  }
+
+  private func registerHotKey(keyId: Int64, modifiers: UInt32) -> Bool {
+    guard let keyCode = virtualKeyCode(forKeyId: keyId) else { return false }
+    // 换组合时先注销旧的（重复注册同组合也无妨，避免 UnknownErr）。
+    unregisterHotKey()
     if !Self.handlerInstalled {
       var eventType = EventTypeSpec(
         eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
@@ -200,11 +276,11 @@ class BossKeyManager: NSObject {
       if status != noErr { return false }
       Self.handlerInstalled = true
     }
-    // 'APEX' 签名 + id 1；键码 kVK_ANSI_B，修饰键 Ctrl+Alt（controlKey|optionKey）。
+    // 'APEX' 签名 + id 1。
     let hotKeyId = EventHotKeyID(signature: OSType(0x4150_4558), id: 1)
     var ref: EventHotKeyRef?
     let status = RegisterEventHotKey(
-      UInt32(kVK_ANSI_B), UInt32(controlKey | optionKey), hotKeyId,
+      keyCode, modifiers, hotKeyId,
       GetApplicationEventTarget(), UInt32(0), &ref)
     guard status == noErr, let ref = ref else { return false }
     hotKeyRef = ref

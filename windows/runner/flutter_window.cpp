@@ -411,11 +411,51 @@ bool FlutterWindow::OnCreate() {
       &flutter::StandardMethodCodec::GetInstance());
   boss_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
     if (call.method_name() == "register") {
-      if (!boss_registered_) {
-        boss_registered_ = RegisterHotKey(
-            GetHandle(), kBossHotKeyId, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-            'B') != FALSE;
+      // Dart sends {keyId, control, alt, shift, meta} (the user-configurable
+      // combo, see boss_key_prefs.dart); map it to a Win32 VK + modifiers.
+      // Argument-less calls fall back to the default Ctrl+Alt+B.
+      int64_t key_id = 0x62;  // LogicalKeyboardKey.keyB
+      UINT modifiers = MOD_CONTROL | MOD_ALT;
+      if (call.arguments() &&
+          std::holds_alternative<flutter::EncodableMap>(*call.arguments())) {
+        const auto& args =
+            std::get<flutter::EncodableMap>(*call.arguments());
+        auto get_int = [&args](const char* name) -> int64_t {
+          auto it = args.find(flutter::EncodableValue(name));
+          if (it == args.end() ||
+              !std::holds_alternative<int64_t>(it->second)) {
+            return 0;
+          }
+          return std::get<int64_t>(it->second);
+        };
+        auto get_bool = [&args](const char* name) -> bool {
+          auto it = args.find(flutter::EncodableValue(name));
+          return it != args.end() &&
+                 std::holds_alternative<bool>(it->second) &&
+                 std::get<bool>(it->second);
+        };
+        key_id = get_int("keyId");
+        modifiers = 0;
+        if (get_bool("control")) modifiers |= MOD_CONTROL;
+        if (get_bool("alt")) modifiers |= MOD_ALT;
+        if (get_bool("shift")) modifiers |= MOD_SHIFT;
+        if (get_bool("meta")) modifiers |= MOD_WIN;
       }
+      UINT vk = 0;
+      if (key_id >= 0x61 && key_id <= 0x7A) {
+        vk = static_cast<UINT>(key_id - 0x20);  // a-z -> 'A'-'Z'
+      } else if (key_id >= 0x30 && key_id <= 0x39) {
+        vk = static_cast<UINT>(key_id);  // 0-9
+      } else if (key_id >= 0x100000801 && key_id <= 0x10000080C) {
+        vk = 0x70 + static_cast<UINT>(key_id - 0x100000801);  // F1-F12
+      }
+      if (boss_registered_) {
+        UnregisterHotKey(GetHandle(), kBossHotKeyId);
+        boss_registered_ = false;
+      }
+      boss_registered_ =
+          vk != 0 && RegisterHotKey(GetHandle(), kBossHotKeyId,
+                                    modifiers | MOD_NOREPEAT, vk) != FALSE;
       result->Success(flutter::EncodableValue(boss_registered_));
     } else if (call.method_name() == "unregister") {
       if (boss_registered_) {

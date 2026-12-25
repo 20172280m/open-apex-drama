@@ -121,7 +121,8 @@ Future<bool> openPlayer(
 /// ↑/PgUp 上一集、↓/PgDn 下一集、空格 播放/暂停、← 快退、
 /// → 点按快进 / 长按临时倍速（松手恢复，见 [_handleArrowRight]）、
 /// M 静音切换、F 全屏切换（Windows 为窗口全屏）、Esc 全屏中退出全屏、
-/// Ctrl+Alt+B 老板键（issue #159：隐藏/恢复窗口并按偏好自动暂停/续播）。
+/// 老板键组合（默认 Ctrl+Alt+B，设置里可改；issue #159：
+/// 隐藏/恢复窗口并按偏好自动暂停/续播）。
 ///
 /// 支持多档清晰度切换（dispose 重建整条链路，避免 Surface 复用黑屏）
 /// 与倍速调节（切集 / 切清晰度后保持）。
@@ -2624,7 +2625,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   Future<void> _registerBossKey() async {
     try {
       _bossNative =
-          await _bossKeyChannel.invokeMethod<bool>('register') ?? false;
+          await _bossKeyChannel.invokeMethod<bool>(
+            'register',
+            bossKeyComboNotifier.value.channelArguments,
+          ) ??
+          false;
     } catch (error) {
       _bossNative = false;
       debugPrint('boss key register error: $error');
@@ -3270,12 +3275,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     // 靠全局热键（或任务栏点回图标后按一次直接续播——隐藏态被外部恢复
     // 时 _bossHidden 仍为真，下一次按键先「恢复」并续播，状态自洽）。
     if (_bossKeySupported && bossKeyEnabledNotifier.value) {
-      bindings[
-          const SingleActivator(
-            LogicalKeyboardKey.keyB,
-            control: true,
-            alt: true,
-          )] = () => unawaited(_toggleBossKey());
+      bindings[bossKeyComboNotifier.value.activator] = () =>
+          unawaited(_toggleBossKey());
     }
     // 控制栏可见时方向键归焦点系统（在控制栏内部走位），不再抢来切集/快进。
     // 桌面键盘保留 master 的快捷键：鼠标用户不靠方向键走焦点。
@@ -4546,7 +4547,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _bossKeySupported && bossKeyEnabledNotifier.value && !_miniPlayer
         ? _GlassSquareButton(
             icon: Icons.visibility_off_rounded,
-            tooltip: '老板键 (Ctrl+Alt+B)',
+            tooltip: '老板键 (${bossKeyComboNotifier.value.label})',
             onPressed: () => unawaited(_toggleBossKey()),
           )
         : null;

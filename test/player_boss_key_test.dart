@@ -27,6 +27,7 @@ void main() {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     bossKeyEnabledNotifier.value = true;
     bossAutoStopNotifier.value = true;
+    bossKeyComboNotifier.value = BossKeyCombo.defaultCombo;
     // 无 mock 的平台通道在 widget 测试里一直挂起（window_manager 老板键
     // 隐藏/恢复、boss_key 注册/注销都会等它）；给两个通道装空实现，
     // register 回 false 表示原生全局热键不可用、走应用内路径。
@@ -58,6 +59,7 @@ void main() {
   tearDown(() {
     bossKeyEnabledNotifier.value = true;
     bossAutoStopNotifier.value = true;
+    bossKeyComboNotifier.value = BossKeyCombo.defaultCombo;
   });
 
   Future<void> runDesktop(
@@ -105,11 +107,14 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  Future<void> pressBossKey(WidgetTester tester) async {
+  Future<void> pressBossKey(
+    WidgetTester tester, [
+    LogicalKeyboardKey key = LogicalKeyboardKey.keyB,
+  ]) async {
     await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
     await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
-    await tester.sendKeyDownEvent(LogicalKeyboardKey.keyB);
-    await tester.sendKeyUpEvent(LogicalKeyboardKey.keyB);
+    await tester.sendKeyDownEvent(key);
+    await tester.sendKeyUpEvent(key);
     await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
     await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
     await tester.pump(const Duration(milliseconds: 100));
@@ -130,6 +135,33 @@ void main() {
       expect(player.state.playing, isFalse);
 
       await pressBossKey(tester);
+      expect(player.calls.sublist(before), contains('play'));
+      expect(player.state.playing, isTrue);
+    });
+  });
+
+  testWidgets('自定义组合生效且默认组合不再触发（组合键不写死）', (
+    WidgetTester tester,
+  ) async {
+    await runDesktop(tester, () async {
+      bossKeyComboNotifier.value = const BossKeyCombo(
+        key: LogicalKeyboardKey.keyK,
+        control: true,
+        alt: true,
+      );
+      await pumpDesktopPlayer(tester);
+      final FakePlatformPlayer player = created.last;
+      final int before = player.calls.length;
+
+      // 默认的 Ctrl+Alt+B 已经不是老板键。
+      await pressBossKey(tester, LogicalKeyboardKey.keyB);
+      expect(player.calls.sublist(before), isNot(contains('pause')));
+
+      await pressBossKey(tester, LogicalKeyboardKey.keyK);
+      expect(player.calls.sublist(before), contains('pause'));
+      expect(player.state.playing, isFalse);
+
+      await pressBossKey(tester, LogicalKeyboardKey.keyK);
       expect(player.calls.sublist(before), contains('play'));
       expect(player.state.playing, isTrue);
     });

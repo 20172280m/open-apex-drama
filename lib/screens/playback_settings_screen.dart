@@ -10,6 +10,7 @@ import '../app_state/playback_prefs.dart';
 import '../services/device_profile.dart';
 import '../theme/app_colors.dart';
 import '../widgets/ambient_glow.dart';
+import '../widgets/boss_key_capture_dialog.dart';
 import '../widgets/danmaku_settings_common.dart';
 import '../widgets/page_header.dart';
 import '../widgets/page_layout.dart';
@@ -168,6 +169,28 @@ class _PlaybackSettingsScreenState extends State<PlaybackSettingsScreen> {
                                 );
                               },
                         ),
+                        ValueListenableBuilder<BossKeyCombo>(
+                          valueListenable: bossKeyComboNotifier,
+                          builder:
+                              (
+                                BuildContext context,
+                                BossKeyCombo combo,
+                                Widget? child,
+                              ) {
+                                return SettingTile(
+                                  icon: Icons.keyboard_rounded,
+                                  title: '组合键',
+                                  value: combo.label,
+                                  onTap: () async {
+                                    final BossKeyCombo? picked =
+                                        await showBossKeyCaptureDialog(context);
+                                    if (picked != null) {
+                                      await saveBossKeyCombo(picked);
+                                    }
+                                  },
+                                );
+                              },
+                        ),
                         ValueListenableBuilder<bool>(
                           valueListenable: bossAutoStopNotifier,
                           builder:
@@ -194,7 +217,7 @@ class _PlaybackSettingsScreenState extends State<PlaybackSettingsScreen> {
                     ),
                     const SizedBox(height: 12),
                     Text(
-                      '播放时按 Ctrl+Alt+B 立即隐藏窗口，再按一次恢复并继续播放；小窗模式下同样有效。',
+                      '播放时按上面设置的组合键立即隐藏窗口，再按一次恢复并继续播放；小窗模式下同样有效。',
                       style: TextStyle(
                         fontSize: 11,
                         height: 1.5,
