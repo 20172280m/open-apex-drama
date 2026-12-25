@@ -2630,6 +2630,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             bossKeyComboNotifier.value.channelArguments,
           ) ??
           false;
+      if (!_bossNative && (_isWindowsPlatform || _isMacOSPlatform)) {
+        // 注册没成（组合被占用/原生解析失败）：回退路径用最小化而非隐藏，
+        // 任务栏始终留图标，压下去也能点回来，不会藏死。
+        debugPrint('boss key global hotkey unavailable, fallback minimize');
+      }
     } catch (error) {
       _bossNative = false;
       debugPrint('boss key register error: $error');
@@ -2712,10 +2717,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         return;
       }
       if (visible) {
+        await windowManager.restore();
         await windowManager.show();
         await windowManager.focus();
       } else {
-        await windowManager.hide();
+        // 回退路径没有全局热键，隐藏后无人能再按回来：用最小化代替，
+        // 任务栏留图标随时点回（Linux 始终走这条）。
+        await windowManager.minimize();
       }
     } catch (error) {
       debugPrint('boss key window ${visible ? 'show' : 'hide'} error: $error');

@@ -420,16 +420,26 @@ bool FlutterWindow::OnCreate() {
           std::holds_alternative<flutter::EncodableMap>(*call.arguments())) {
         const auto& args =
             std::get<flutter::EncodableMap>(*call.arguments());
+        // NB: EncodableValue(std::string(...)) must be spelled out -- from a
+        // bare const char* the variant picks bool instead of string, the
+        // find() below then never matches and registration silently fails.
         auto get_int = [&args](const char* name) -> int64_t {
-          auto it = args.find(flutter::EncodableValue(name));
-          if (it == args.end() ||
-              !std::holds_alternative<int64_t>(it->second)) {
-            return 0;
+          auto it = args.find(flutter::EncodableValue(std::string(name)));
+          if (it == args.end()) return 0;
+          // StandardMessageCodec sends small ints as int32 -- accept both.
+          if (std::holds_alternative<int64_t>(it->second)) {
+            return std::get<int64_t>(it->second);
           }
-          return std::get<int64_t>(it->second);
+          if (std::holds_alternative<int32_t>(it->second)) {
+            return std::get<int32_t>(it->second);
+          }
+          if (std::holds_alternative<double>(it->second)) {
+            return static_cast<int64_t>(std::get<double>(it->second));
+          }
+          return 0;
         };
         auto get_bool = [&args](const char* name) -> bool {
-          auto it = args.find(flutter::EncodableValue(name));
+          auto it = args.find(flutter::EncodableValue(std::string(name)));
           return it != args.end() &&
                  std::holds_alternative<bool>(it->second) &&
                  std::get<bool>(it->second);
