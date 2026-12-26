@@ -2,12 +2,17 @@
 // 外屏 466x678（横 678x466）、内屏 669x951（横 951x669）、iPhone 18 Pro 402x874、
 // Pro Max 440x956，叠加 Duo 非对称安全区（外屏/内屏横向右 84 下 34，内屏竖向
 // 上 82 下 34）。折叠/展开 = 同一用例内改窗口尺寸，跨 720 断点时七页状态不得丢。
+import 'dart:async';
+import 'dart:ui' show DisplayFeature, Rect;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:foldable/foldable.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:apexduanju/app.dart';
 import 'package:apexduanju/app_state/search_history.dart';
 import 'package:apexduanju/data/mock_data.dart';
 import 'package:apexduanju/data/repository/mock_repositories.dart';
@@ -37,11 +42,35 @@ Future<void> _pump(WidgetTester tester, Widget home) async {
 
 void _useIos(WidgetTester tester, Size logical, FakeViewPadding insets) {
   debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+  // 断言失败也要复位，否则覆写会泄漏到后续用例。
+  addTearDown(() => debugDefaultTargetPlatformOverride = null);
   tester.view.devicePixelRatio = 3;
   tester.view.physicalSize = logical * 3;
   tester.view.padding = insets;
   tester.view.viewPadding = insets;
 }
+
+/// 半折快照：内屏正中一条 40pt 宽、贯穿全高的折痕 division 区域。
+FoldableData _halfFoldData() => const FoldableData(
+  capabilities: FoldableCapabilities(
+    supportLevel: FoldableSupportLevel.available,
+    isFoldable: true,
+    hingeApiPresent: true,
+    regionApiPresent: true,
+    angleUnitVerified: false,
+    strategy: 'test',
+  ),
+  status: HingeStatus.partiallyOpen,
+  angleDegrees: 95,
+  regions: <ReservedRegion>[
+    ReservedRegion(
+      kind: ReservedRegionKind.division,
+      bounds: Rect.fromLTWH(314.5, 0, 40, 951),
+      isActive: true,
+    ),
+  ],
+  displayFeatures: <DisplayFeature>[],
+);
 
 typedef _Geometry = (String name, Size size, FakeViewPadding insets);
 
@@ -178,6 +207,56 @@ void main() {
     expect(restored.position.pixels, closeTo(pixelsInner, 1));
     expect(pixelsInner, greaterThan(0));
     expect(pixelsBefore, greaterThan(0));
+    expect(tester.takeException(), isNull);
+    debugDefaultTargetPlatformOverride = null;
+  });
+
+  // 桥接必须经 ApexApp 同款的 builder 内 FoldableScope 发布：放到
+  // MaterialApp 外面时框架的 MediaQueryData.fromView 只读
+  // view.displayFeatures，发布值会被整层覆盖，弹层不再避痕。
+  testWidgets('半折时折痕发布为 displayFeatures 且对话框被限制在半屏', (
+    WidgetTester tester,
+  ) async {
+    _useIos(
+      tester,
+      const Size(669, 951),
+      FakeViewPadding(top: 82 * 3, bottom: 34 * 3),
+    );
+    addTearDown(tester.view.reset);
+    final StreamController<FoldableData> feed =
+        StreamController<FoldableData>.broadcast();
+    addTearDown(feed.close);
+    late List<DisplayFeature> observed;
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (BuildContext context, Widget? child) =>
+            FoldableScope(debugData: feed.stream, child: child!),
+        home: Scaffold(
+          body: Builder(
+            builder: (BuildContext context) {
+              observed = MediaQuery.of(context).displayFeatures;
+              return ElevatedButton(
+                onPressed: () => showDialog<void>(
+                  context: context,
+                  builder: (_) => const AlertDialog(content: Text('x')),
+                ),
+                child: const Text('open'),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+    feed.add(_halfFoldData());
+    await tester.pump();
+    await tester.pump();
+    expect(observed, hasLength(1));
+
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
+    final double dialogWidth = tester.getSize(find.byType(AlertDialog)).width;
+    // 669 宽内屏被折痕竖劈，对话框只能落在半屏内（约 314pt 以内）。
+    expect(dialogWidth, lessThan(330));
     expect(tester.takeException(), isNull);
     debugDefaultTargetPlatformOverride = null;
   });
