@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../app_state/tv_prefs.dart';
 import '../data/mock_data.dart';
 import '../models/drama.dart';
 import '../providers/data_providers.dart';
@@ -20,6 +21,12 @@ import 'feedback_screen.dart';
 import 'rank_screen.dart';
 import 'recent_updates_screen.dart';
 import 'search_screen.dart';
+
+/// 首页轮播是否展示：桌面宽窗隐藏（比例失衡、且没有运营位内容），
+/// 电视遥控模式同样隐藏（横幅 PageView 会占掉大半屏并与遥控左右键的
+/// 焦点移动打架）；移动端非遥控保留。抽成纯函数便于在桌面宿主上单测。
+bool homeCarouselVisible({required bool isDesktop, required bool tvMode}) =>
+    !isDesktop && !tvMode;
 
 class HomeScreen extends ConsumerStatefulWidget {
   const HomeScreen({super.key, this.onOpenRankTab, this.onOpenUpdatesTab});
@@ -171,9 +178,14 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   ),
                 ),
               ),
-            // 首页轮播：移动端保留；桌面版暂时隐藏（宽窗下横幅比例失衡，
-            // 且当前没有运营位内容）。_HeroCarousel 代码保留，恢复时去掉条件即可。
-            if (!_isDesktop)
+            // 首页轮播：移动端保留；桌面版与电视遥控模式暂时隐藏（宽窗下
+            // 横幅比例失衡，且当前没有运营位内容；电视上还与遥控左右键打架）。
+            // _HeroCarousel 代码保留，恢复时去掉条件即可。读法与搜索页一致，
+            // 切页签回来时会随页面重建重新取值。
+            if (homeCarouselVisible(
+              isDesktop: _isDesktop,
+              tvMode: tvControlModeNotifier.value,
+            ))
               SliverPadding(
                 padding: EdgeInsets.fromLTRB(horizontal, 8, horizontal, 0),
                 sliver: SliverToBoxAdapter(
