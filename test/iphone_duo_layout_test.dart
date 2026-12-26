@@ -260,4 +260,48 @@ void main() {
     expect(tester.takeException(), isNull);
     debugDefaultTargetPlatformOverride = null;
   });
+
+  // 锁 ApexApp 本身的接线：上一条用例自建了 builder 布局，
+  // 若有人把 FoldableScope 挪回 MaterialApp 外层它仍会绿；
+  // 这里直接泵 ApexApp（iOS 覆写下）做结构断言，挪错位置即红。
+  testWidgets('ApexApp 内 FoldableProvider 位于 MaterialApp 与 AppShell 之间', (
+    WidgetTester tester,
+  ) async {
+    _useIos(
+      tester,
+      const Size(669, 951),
+      FakeViewPadding(top: 82 * 3, bottom: 34 * 3),
+    );
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          catalogRepositoryProvider.overrideWithValue(MockCatalogRepository()),
+          playbackRepositoryProvider.overrideWithValue(
+            MockPlaybackRepository(),
+          ),
+          rankRepositoryProvider.overrideWithValue(MockRankRepository()),
+        ],
+        child: const ApexApp(),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(
+        of: find.byType(MaterialApp),
+        matching: find.byType(FoldableProvider),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: find.byType(FoldableProvider),
+        matching: find.byType(AppShell),
+      ),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull);
+    debugDefaultTargetPlatformOverride = null;
+  });
 }

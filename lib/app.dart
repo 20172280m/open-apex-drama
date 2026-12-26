@@ -74,7 +74,7 @@ class FoldableScope extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (!kIsWeb && defaultTargetPlatform != TargetPlatform.iOS) {
+    if (defaultTargetPlatform != TargetPlatform.iOS) {
       return child;
     }
     // full：半折时把折痕发布为 displayFeature，框架自动让对话框/底部弹层
