@@ -30,6 +30,7 @@ import '../player/playback_recovery.dart';
 import '../player/player_environment.dart';
 import '../player/screen_rotation.dart';
 import '../player/sleep_timer.dart';
+import '../player/super_resolution.dart';
 import '../player/video_output.dart';
 import '../download/download_paths.dart';
 
@@ -51,6 +52,7 @@ import '../widgets/player_actions_sheet.dart';
 import '../widgets/player_sheet_header.dart';
 import '../widgets/player_sleep_timer.dart';
 import '../widgets/poster_artwork.dart';
+import '../widgets/super_resolution_sheet.dart';
 
 part 'player_cast_part.dart';
 
@@ -127,6 +129,18 @@ Future<bool> openPlayer(
 ///
 /// 支持多档清晰度切换（dispose 重建整条链路，避免 Surface 复用黑屏）
 /// 与倍速调节（切集 / 切清晰度后保持）。
+typedef SuperResolutionRuntimeFactory =
+    SuperResolutionRuntime Function({
+      void Function(String message)? onFallback,
+      void Function(String? shaderLabel)? onBackgroundCompileStateChanged,
+      void Function(
+        String message,
+        SuperResolutionMode mode,
+        SuperResolutionTier tier,
+      )?
+      onBackgroundCompileFailed,
+    });
+
 class PlayerScreen extends ConsumerStatefulWidget {
   const PlayerScreen({
     super.key,
@@ -134,6 +148,7 @@ class PlayerScreen extends ConsumerStatefulWidget {
     this.episodeNumber = 1,
     this.environment = PlayerEnvironment.live,
     this.localEpisodeId,
+    this.superResolutionRuntimeFactory,
   });
 
   final Drama drama;
@@ -146,6 +161,10 @@ class PlayerScreen extends ConsumerStatefulWidget {
   /// 播放器依赖：时钟与播放器工厂。widget 测试没有 media_kit 的原生库，
   /// 用它注入假播放器和假时钟。
   final PlayerEnvironment environment;
+
+  /// 测试注入超分 runtime（真实环境使用默认 Windows mpv 桥与后台编译后端）。
+  @visibleForTesting
+  final SuperResolutionRuntimeFactory? superResolutionRuntimeFactory;
 
   @override
   ConsumerState<PlayerScreen> createState() => _PlayerScreenState();
@@ -211,6 +230,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   Player? _player;
   VideoController? _controller;
 
+  /// Windows 实时超分：偏好持久化，默认关闭；仅 Windows 显示入口与下发。
+  SuperResolutionMode _srMode = SuperResolutionMode.off;
+  SuperResolutionTier _srTier = SuperResolutionTier.performance;
+  late final SuperResolutionRuntime _srRuntime;
+  String? _srCompilingShader;
+  bool _disposing = false;
+
   /// 当前主播放器的诊断探针（未启用诊断时为 null）。
   PlayerProbe? _probe;
 
@@ -220,6 +246,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   StreamSubscription<bool>? _completedSub;
   StreamSubscription<Duration>? _positionSub;
   StreamSubscription<bool>? _playingSub;
+  StreamSubscription<PlayerLog>? _logSub;
 
   /// 复用预取地址开流时的一次性错误监听：地址过期时丢弃缓存重试一次。
   StreamSubscription<String>? _cachedOpenErrorSub;
@@ -1269,6 +1296,42 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     )..addListener(_onSwipeTick);
     _episode = widget.episodeNumber;
     _episodeCount = _activeDrama.episodes;
+    final SuperResolutionMode storedMode = SuperResolutionMode.fromStorage(
+      superResolutionModeNotifier.value,
+    );
+    _srMode =
+        _superResolutionSupported &&
+            (storedMode == SuperResolutionMode.off ||
+                superResolutionModeSupportedForPlatform(
+                  defaultTargetPlatform,
+                  storedMode,
+                ))
+        ? storedMode
+        : SuperResolutionMode.off;
+    _srTier = _superResolutionSupported
+        ? SuperResolutionTier.fromStorage(superResolutionTierNotifier.value)
+        : SuperResolutionTier.performance;
+    final SuperResolutionRuntimeFactory runtimeFactory =
+        widget.superResolutionRuntimeFactory ??
+        ({
+          void Function(String message)? onFallback,
+          void Function(String? shaderLabel)? onBackgroundCompileStateChanged,
+          void Function(
+            String message,
+            SuperResolutionMode mode,
+            SuperResolutionTier tier,
+          )?
+          onBackgroundCompileFailed,
+        }) => SuperResolutionRuntime(
+          onFallback: onFallback,
+          onBackgroundCompileStateChanged: onBackgroundCompileStateChanged,
+          onBackgroundCompileFailed: onBackgroundCompileFailed,
+        );
+    _srRuntime = runtimeFactory(
+      onFallback: _onSuperResolutionFallback,
+      onBackgroundCompileStateChanged: _onSrBackgroundCompileStateChanged,
+      onBackgroundCompileFailed: _onSrBackgroundCompileFailed,
+    );
     try {
       _buildPlayer();
       _boot();
@@ -1279,12 +1342,43 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
+  void _onSrBackgroundCompileStateChanged(String? shaderLabel) {
+    if (!mounted || _disposing || _srCompilingShader == shaderLabel) {
+      return;
+    }
+    setState(() => _srCompilingShader = shaderLabel);
+  }
+
+  void _onSrBackgroundCompileFailed(
+    String message,
+    SuperResolutionMode mode,
+    SuperResolutionTier tier,
+  ) {
+    if (!mounted || _disposing) {
+      return;
+    }
+    _setSuperResolutionSelection(mode, tier);
+    _showPlayerSnackBar(message);
+  }
+
+  void _setSuperResolutionSelection(
+    SuperResolutionMode mode,
+    SuperResolutionTier tier,
+  ) {
+    setState(() {
+      _srMode = mode;
+      _srTier = tier;
+    });
+    unawaited(saveSuperResolutionMode(mode.storageValue));
+    unawaited(saveSuperResolutionTier(tier.storageValue));
+  }
+
   /// 创建 Player / VideoController 并挂好事件监听。
   ///
   /// 首次进入与「切清晰度销毁重建」共用：mediacodec_embed 下在旧
   /// Player 上直接 open 新流，Surface 复用可能导致 MediaCodec 初始化
   /// 失败黑屏，因此切档走 dispose → 重建 → 重新 open 的完整链路。
-  void _buildPlayer() {
+  void _buildPlayer({bool expectPlaying = true}) {
     // 重建前先把上一路释放掉：之前直接覆盖 _player / _controller / _probe，
     // 旧的 mpv 实例没人回收，切集几轮之后就是明显的卡顿和内存上涨。
     final Player? previous = _player;
@@ -1304,6 +1398,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _listenCompleted(player);
     _observeProgress(player);
     _listenPlayerLog(player);
+    _attachSuperResolution(
+      player,
+      bundle.controller,
+      expectPlaying: expectPlaying,
+      allowAutoPause: !_autoAdvanceTransition,
+    );
     if (previous != null && !identical(previous, player)) {
       unawaited(previous.stop().catchError((Object _) {}).whenComplete(() {
         unawaited(previous.dispose().catchError((Object _) {}));
@@ -1355,7 +1455,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   /// 音轨/解码诊断：mpv 的报错只在日志里，静默失败时表现为「有画面没声音」。
   void _listenPlayerLog(Player player) {
-    player.stream.log.listen((PlayerLog event) {
+    unawaited(_logSub?.cancel());
+    _logSub = player.stream.log.listen((PlayerLog event) {
       if (event.level.contains('error')) {
         debugPrint('[player-audio][${event.level}] ${event.text}');
         _maybeFallbackDecode(event.text);
@@ -1401,6 +1502,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       await _completedSub?.cancel();
       _completedSub = null;
       _releaseProbe();
+      if (_superResolutionSupported) {
+        _srRuntime.cancelBackgroundCompile();
+      }
       try {
         await player.dispose();
       } catch (_) {
@@ -1412,7 +1516,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       if (mounted) {
         setState(() {});
       }
-      _buildPlayer();
+      _buildPlayer(expectPlaying: wasPlaying);
       _decodeFallbackInFlight = false;
       await _boot(
         stream: stream,
@@ -1453,6 +1557,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   @override
   void dispose() {
+    _disposing = true;
+    _srCompilingShader = null;
+    _srRuntime.dispose();
     _stallTimer?.cancel();
     // 旋转态兜底复位：正常退页已在 PopScope 里还原，这里兜系统返回 /
     // 其他 pop 路径（dispose 必然晚于页面退场）。
@@ -1521,6 +1628,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _completedSub?.cancel();
     _positionSub?.cancel();
     _playingSub?.cancel();
+    _logSub?.cancel();
+    _logSub = null;
     _cachedOpenErrorSub?.cancel();
     _videoParamsSub?.cancel();
     _danmakuPlaying.dispose();
@@ -1732,6 +1841,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (player == null) {
       return;
     }
+    final bool reusingPlayer = _openedEpisode != null;
+    if (_superResolutionSupported && reusingPlayer) {
+      // 开新流前先作废旧流的后台编译，避免旧结果在 open/seek 窗口内落到新流。
+      _srRuntime.cancelBackgroundCompile();
+    }
     if (_cast != null) {
       unawaited(_stopCast(resumeLocal: false));
     }
@@ -1885,6 +1999,18 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       }
       // 本地文件不走 CDN 也没有备用地址，先算出结果供下面的监听判断。
       final bool isLocalFile = bundle.streams.first.url.startsWith('file:');
+      // 后台着色器预编译需要与主播放器相同的媒体地址、UA 与解密参数，
+      // 否则隔离 isolate 拉不到流或缓存键不一致。
+      if (_superResolutionSupported) {
+        _srRuntime.setMediaContext(
+          media: isLocalFile ? playUrl : cachedUri?.toString() ?? playUrl,
+          extraOptions: <String, String>{
+            if (!isLocalFile) 'user-agent': kCdnUserAgent,
+            if (bundle.hasKey)
+              'demuxer-lavf-o': 'decryption_key=${bundle.contentKeyHex}',
+          },
+        );
+      }
 
       // 在线流统一挂开流失败监听：缓存地址用旧头、备用地址、重解析依次尝试。
       // 本地文件没有这些退路，失败直接抛给上层。
@@ -1986,11 +2112,25 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       }
       // seek / 倍速设置等待期间可能已经切集，旧请求不能再改变新流的播停态。
       if (superseded()) return;
+      if (!playWhenReady) {
+        await player.pause();
+        if (superseded()) return;
+      }
+      if (_superResolutionSupported && reusingPlayer) {
+        await _srRuntime.onStreamChanged(
+          player,
+          expectPlaying: playWhenReady,
+          allowAutoPause: !_autoAdvanceTransition,
+        );
+        if (superseded()) return;
+      }
       // 位置就位之后才决定播还是停，避免"先播一瞬再跳"。
       if (playWhenReady) {
-        await player.play();
-      } else {
-        await player.pause();
+        if (_superResolutionSupported) {
+          await _srRuntime.playUnlessBackgroundCompilePaused(player);
+        } else {
+          await player.play();
+        }
       }
       if (superseded()) return;
       _currentStream = chosen;
@@ -2169,6 +2309,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       await _completedSub?.cancel();
       _completedSub = null;
       _releaseProbe();
+      if (_superResolutionSupported) {
+        _srRuntime.cancelBackgroundCompile();
+      }
       try {
         await player.dispose();
       } catch (_) {
@@ -2180,7 +2323,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         setState(() {});
       }
       try {
-        _buildPlayer();
+        _buildPlayer(expectPlaying: wasPlaying);
       } catch (_) {
         widget.environment.diagnosticSink?.record(
           'player_open_failure',
@@ -2301,10 +2444,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   /// 流自然播完：定时选了「播完本集」就退出，否则按自动播放决定是否切下一集。
   void _onStreamCompleted() {
-    switch (episodeEndAction(
+    final EpisodeEndAction action = episodeEndAction(
       autoPlay: _autoPlay,
       sleepTimerStopsAtEpisodeEnd: _sleepTimer.stopsAtEpisodeEnd,
-    )) {
+    );
+    if (action == EpisodeEndAction.advance && _superResolutionSupported) {
+      // 用户手动继续播放后后台编译可能仍未结束：片尾切集前立即作废旧编译，
+      // 避免旧结果在连播过渡/换季查询/滑动动画期间落到旧流或触发过期失败回调。
+      _srRuntime.cancelBackgroundCompile();
+    }
+    switch (action) {
       case EpisodeEndAction.closeForSleepTimer:
         _closeForSleepTimer();
       case EpisodeEndAction.advance:
@@ -2603,6 +2752,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 模拟 Windows；真实 Windows 桌面上二者一致。
   bool get _isWindowsPlatform => defaultTargetPlatform == TargetPlatform.windows;
 
+  /// 超分辨率当前只放开 Windows；与 [_isWindowsPlatform] 分开，避免影响
+  /// Windows 专属的其它播放行为。
+  bool get _superResolutionSupported => superResolutionSupported;
+
   Future<void> _configureWindowsAudio(Player player) async {
     final PlatformPlayer? platform = player.platform;
     if (_isWindowsPlatform && platform is NativePlayer) {
@@ -2708,13 +2861,40 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               ),
             );
           } else {
-            unawaited(_player?.play() ?? Future<void>.value());
+            final Player? player = _player;
+            if (player != null) {
+              if (_superResolutionSupported) {
+                unawaited(
+                  _srRuntime.continuePlaybackDuringBackgroundCompile(player),
+                );
+              } else {
+                unawaited(player.play());
+              }
+            }
+          }
+        } else if (_superResolutionSupported) {
+          final CastController? cast = _cast;
+          final Player? player = _player;
+          if (cast == null && player != null) {
+            unawaited(_srRuntime.resumeAfterBackgroundCompileCancel(player));
           }
         }
         return;
       }
+      final CastController? cast = _cast;
+      final Player? player = _player;
+      final bool pausedForCompile =
+          _superResolutionSupported &&
+          player != null &&
+          _srRuntime.isPausedForBackgroundCompile(player);
+      final bool wasPlaying =
+          (player?.state.playing ?? false) || pausedForCompile;
+      // 老板键优先级高于后台编译：先同步取消编译并释放自动暂停所有权，
+      // 不等待旧 isolate，避免隐藏/投屏期间编译完成自动起播。
+      if (_superResolutionSupported) {
+        _srRuntime.cancelBackgroundCompile();
+      }
       if (bossAutoStopNotifier.value) {
-        final CastController? cast = _cast;
         if (cast != null) {
           _bossPausedByMe = true;
           unawaited(
@@ -2722,9 +2902,25 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               (Object error) => debugPrint('boss key cast pause error: $error'),
             ),
           );
-        } else if (_playing) {
-          _bossPausedByMe = true;
-          unawaited(_player?.pause() ?? Future<void>.value());
+        } else {
+          _bossPausedByMe = wasPlaying;
+          if (wasPlaying && player != null && player.state.playing) {
+            unawaited(player.pause());
+          }
+        }
+      } else {
+        _bossPausedByMe = false;
+        // 老板键只隐藏不暂停：若刚才只是被后台编译自动暂停，取消编译后
+        // 恢复播放，保持“隐藏不改变播放状态”的语义。
+        if (_superResolutionSupported && player != null) {
+          await _srRuntime.resumeAfterBackgroundCompileCancel(
+            player,
+            reapply: false,
+            keepCanceled: true,
+          );
+        }
+        if (pausedForCompile) {
+          unawaited(player.play());
         }
       }
       await _setBossWindowVisible(false);
@@ -3273,6 +3469,83 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 倍速在右侧按钮上的短标签：1.0 显示「倍速」，其余显示如「1.5x」。
   String get _speedLabel => _rate == 1.0 ? '倍速' : '${_compactRate(_rate)}x';
 
+  /// 在当前主播放器上挂载超分运行时（`_buildPlayer` 重建与预加载提升时调用）。
+  void _attachSuperResolution(
+    Player player,
+    VideoController? controller, {
+    bool? expectPlaying,
+    bool allowAutoPause = true,
+  }) {
+    if (!_superResolutionSupported) {
+      return;
+    }
+    _srRuntime.attachPlayer(
+      player,
+      controller,
+      mode: _srMode,
+      tier: _srTier,
+      expectPlaying: expectPlaying,
+      allowAutoPause: allowAutoPause,
+    );
+  }
+
+  void _onSuperResolutionFallback(String message) {
+    if (!mounted || _disposing) {
+      return;
+    }
+    setState(() => _srMode = SuperResolutionMode.off);
+    unawaited(saveSuperResolutionMode(SuperResolutionMode.off.storageValue));
+    _showPlayerSnackBar(message);
+  }
+
+  void _applySuperResolutionSelection(
+    SuperResolutionMode mode,
+    SuperResolutionTier tier,
+  ) {
+    if (!mounted || _disposing) {
+      return;
+    }
+    if (!_superResolutionSupported ||
+        (mode != SuperResolutionMode.off &&
+            !superResolutionModeSupportedForPlatform(
+              defaultTargetPlatform,
+              mode,
+            ))) {
+      return;
+    }
+    _setSuperResolutionSelection(mode, tier);
+    final Player? player = _player;
+    // 播放器未就绪时仅记录偏好，待后续 attachPlayer 补发。
+    if (player == null) {
+      return;
+    }
+    unawaited(
+      _srRuntime.apply(
+        player: player,
+        videoController: _controller,
+        mode: mode,
+        tier: tier,
+        expectPlaying: player.state.playing,
+        allowAutoPause: !_autoAdvanceTransition,
+      ),
+    );
+  }
+
+  Future<void> _showSuperResolutionSheet() async {
+    if (!_superResolutionSupported) {
+      return;
+    }
+    await _showPlayerSheet<void>(
+      builder: (BuildContext context) => SuperResolutionSheet(
+        initialMode: _srMode,
+        initialTier: _srTier,
+        onChanged: _applySuperResolutionSelection,
+        modeListenable: superResolutionModeNotifier,
+        tierListenable: superResolutionTierNotifier,
+      ),
+    );
+  }
+
   static String _compactRate(double rate) {
     if (rate == rate.roundToDouble()) {
       return rate.toStringAsFixed(0);
@@ -3286,7 +3559,22 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       unawaited(_openCast());
       return;
     }
-    _player?.playOrPause();
+    final Player? player = _player;
+    if (player == null) {
+      return;
+    }
+    if (_superResolutionSupported) {
+      // 后台编译自动暂停期间点播放：立即按当前模式继续播放，放弃自动恢复。
+      if (_srRuntime.isPausedForBackgroundCompile(player)) {
+        unawaited(_srRuntime.continuePlaybackDuringBackgroundCompile(player));
+        return;
+      }
+      if (player.state.playing) {
+        // 用户手动暂停：放弃编译完成后的自动起播。
+        _srRuntime.relinquishBackgroundCompilePause(player);
+      }
+    }
+    player.playOrPause();
   }
 
   /// 桌面键盘快捷键表（↔ 移动端手势的键鼠映射，见类文档）。
@@ -4085,11 +4373,37 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _observeProgress(nextPlayer);
     unawaited(_persistProgress(force: true));
     _listenPlayerLog(nextPlayer);
+    if (_superResolutionSupported) {
+      // 先取消旧播放器可能挂着的后台编译，避免 setMediaContext 用新流地址
+      // 启动一次旧播放器的无用编译；随后 attachPlayer 会按新播放器重新应用。
+      _srRuntime.cancelBackgroundCompile();
+      final String promotedMedia = stream?.url ?? '';
+      final bool promotedLocal = promotedMedia.startsWith('file:');
+      _srRuntime.setMediaContext(
+        media: promotedMedia,
+        extraOptions: <String, String>{
+          if (!promotedLocal && promotedMedia.isNotEmpty)
+            'user-agent': kCdnUserAgent,
+          if (bundle?.hasKey == true)
+            'demuxer-lavf-o': 'decryption_key=${bundle!.contentKeyHex}',
+        },
+      );
+    }
+    _attachSuperResolution(
+      nextPlayer,
+      nextController,
+      expectPlaying: true,
+      allowAutoPause: false,
+    );
     nextPlayer.setVolume(_muted ? 0 : _volume * 100);
     nextPlayer.setRate(_rate);
     // Windows 在第零帧暂停开流，交接时 seek 会打断已经准备好的解码管线。
     if (!_isWindowsPlatform) unawaited(nextPlayer.seek(Duration.zero));
-    nextPlayer.play();
+    if (_superResolutionSupported) {
+      unawaited(_srRuntime.playUnlessBackgroundCompilePaused(nextPlayer));
+    } else {
+      nextPlayer.play();
+    }
     // 安卓兜底：提升后截一帧验真出帧，全黑就回退 embed 重开（#149）。
     // 真机验证为零黑帧时这条只多截一次图；纹理路在某些机型/驱动上出不来
     // 画面时靠它收场，而不是让用户整集看黑屏。
@@ -4254,6 +4568,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       await _completedSub?.cancel();
       _completedSub = null;
       _releaseProbe();
+      if (_superResolutionSupported) {
+        _srRuntime.cancelBackgroundCompile();
+      }
       try {
         await blackPlayer.dispose();
       } catch (_) {
@@ -4266,7 +4583,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       if (mounted) {
         setState(() {});
       }
-      _buildPlayer();
+      _buildPlayer(expectPlaying: wasPlaying);
       await _boot(stream: stream, resumeFrom: resume, playWhenReady: wasPlaying);
     } catch (_) {
       // 与软件重建相同的错误态兜底：重建失败时明确报错，不留无提示黑屏。
@@ -5015,6 +5332,37 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                         const _CenteredStatus(loading: true),
                       if (_error != null)
                         _CenteredStatus(message: _error!, onRetry: _boot),
+                      // 后台编译提示：非阻塞、不拦截点击，避开顶栏控制区。
+                      if (_srCompilingShader != null &&
+                          !_loading &&
+                          !_autoAdvanceTransition &&
+                          _error == null)
+                        Positioned(
+                          top: 0,
+                          left: 0,
+                          right: 0,
+                          child: SafeArea(
+                            bottom: false,
+                            child: IgnorePointer(
+                              child: Padding(
+                                padding: const EdgeInsets.fromLTRB(
+                                  16,
+                                  56,
+                                  16,
+                                  0,
+                                ),
+                                child: Center(
+                                  child: _BackgroundCompileHint(
+                                    key: const Key(
+                                      'sr-background-compile-hint',
+                                    ),
+                                    shaderLabel: _srCompilingShader!,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
                       AnimatedOpacity(
                         key: const Key('player-controls'),
                         opacity: showControls ? 1 : 0,
@@ -5146,6 +5494,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                                                   : null,
                                               speedLabel: _speedLabel,
                                               onSpeed: _showSpeedSheet,
+                                              onSuperResolution:
+                                                  _superResolutionSupported
+                                                  ? _showSuperResolutionSheet
+                                                  : null,
+                                              superResolutionSelected:
+                                                  _srMode !=
+                                                  SuperResolutionMode.off,
                                               onShowQuality: _showQualitySheet,
                                               onOpenEpisodes: _showEpisodes,
                                               rotateButton: rotateButton,
@@ -5182,6 +5537,21 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                                                 if (!compactControls) ...<
                                                   Widget
                                                 >[
+                                                  if (_superResolutionSupported)
+                                                    _GlassSquareButton(
+                                                      icon: Icons
+                                                          .auto_awesome_rounded,
+                                                      tooltip: '超分辨率',
+                                                      iconColor:
+                                                          _srMode !=
+                                                              SuperResolutionMode
+                                                                  .off
+                                                          ? AppTokens
+                                                                .immersiveAccent
+                                                          : null,
+                                                      onPressed:
+                                                          _showSuperResolutionSheet,
+                                                    ),
                                                   _RailTextAction(
                                                     label: _speedLabel,
                                                     onTap: _showSpeedSheet,
@@ -5618,6 +5988,7 @@ class _GlassSquareButton extends StatelessWidget {
     required this.icon,
     required this.tooltip,
     required this.onPressed,
+    this.iconColor,
   });
 
   final IconData icon;
@@ -5625,15 +5996,66 @@ class _GlassSquareButton extends StatelessWidget {
 
   /// 为 null 时按钮置灰不可点（如「已下载」状态下的下载按钮）。
   final VoidCallback? onPressed;
+  final Color? iconColor;
 
   @override
   Widget build(BuildContext context) {
     return IconButton(
       tooltip: tooltip,
       onPressed: onPressed,
-      icon: Icon(icon, size: 20, color: Colors.white.withValues(alpha: 0.86)),
+      icon: Icon(
+        icon,
+        size: 20,
+        color: iconColor ?? Colors.white.withValues(alpha: 0.86),
+      ),
       padding: EdgeInsets.zero,
       constraints: const BoxConstraints.tightFor(width: 36, height: 36),
+    );
+  }
+}
+
+/// 后台着色器编译的非阻塞提示：只读展示，不拦截播放控制与超分切换。
+class _BackgroundCompileHint extends StatelessWidget {
+  const _BackgroundCompileHint({super.key, required this.shaderLabel});
+
+  final String shaderLabel;
+
+  @override
+  Widget build(BuildContext context) {
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 560),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: const Color(0xCC000000),
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: const Color(0x1FFFFFFF)),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              const SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(
+                  '正在后台编译 $shaderLabel 着色器，可继续播放或切换其他选项，完成后自动应用',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 12,
+                    height: 1.35,
+                    color: Colors.white.withValues(alpha: 0.92),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }
@@ -5877,6 +6299,8 @@ class _PlaybackProgress extends StatelessWidget {
     this.onArrowRightHold,
     required this.speedLabel,
     required this.onSpeed,
+    this.onSuperResolution,
+    this.superResolutionSelected = false,
     required this.onShowQuality,
     required this.onOpenEpisodes,
     this.rotateButton,
@@ -5907,6 +6331,10 @@ class _PlaybackProgress extends StatelessWidget {
   final bool Function(KeyEvent event)? onArrowRightHold;
   final String speedLabel;
   final VoidCallback onSpeed;
+
+  /// Windows 超分入口；null（非 Windows）不展示。
+  final VoidCallback? onSuperResolution;
+  final bool superResolutionSelected;
   final VoidCallback onShowQuality;
   final VoidCallback onOpenEpisodes;
 
@@ -6086,6 +6514,15 @@ class _PlaybackProgress extends StatelessWidget {
                               ),
                             ),
                           ),
+                          if (onSuperResolution != null)
+                            _GlassSquareButton(
+                              icon: Icons.auto_awesome_rounded,
+                              tooltip: '超分辨率',
+                              iconColor: superResolutionSelected
+                                  ? AppTokens.immersiveAccent
+                                  : null,
+                              onPressed: onSuperResolution,
+                            ),
                           _RailTextAction(
                             label: speedLabel,
                             onTap: onSpeed,
