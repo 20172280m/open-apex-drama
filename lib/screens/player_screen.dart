@@ -918,7 +918,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _pendingControlsReveal?.cancel();
     _pendingControlsReveal = Timer(const Duration(milliseconds: 350), () {
       _pendingControlsReveal = null;
-      if (!mounted || _playing || _autoAdvanceTransition) {
+      if (!mounted || _playing || _autoAdvanceTransition || _controlsLocked) {
         return;
       }
       _showControls(autoHide: false);
@@ -1235,7 +1235,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       } else {
         _pendingControlsReveal?.cancel();
         _pendingControlsReveal = null;
-        _showControls(autoHide: false);
+        if (!_controlsLocked) {
+          _showControls(autoHide: false);
+        }
       }
     }
     // 播放/暂停切换必须重建：中央暂停浮标的透明度读的是 [_playing]，
@@ -1273,6 +1275,19 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     super.initState();
     _history = ref.read(historyProvider.notifier);
     _lifecycle = AppLifecycleListener(
+      onShow: () {
+        if (_controlsLocked) {
+          _cancelControlsHide();
+          _pendingControlsReveal?.cancel();
+          _pendingControlsReveal = null;
+          _hideControlsNow();
+        } else if (_controlsVisible && _playing) {
+          _scheduleControlsHide();
+        }
+        if (_isFullscreen && !_isWindowFullscreenPlatform && !_miniPlayer) {
+          SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+        }
+      },
       // 息屏 / 最小化：落盘失败只记日志，不能反过来打断应用生命周期回调。
       onHide: () {
         _cancelNextHead();
@@ -2714,7 +2729,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     // 该集会自然移出「继续观看」但保留在历史里）。
     _persistProgress(force: true);
     setState(() {
-      _switchKeepsControlsHidden = !_controlsVisible;
+      _switchKeepsControlsHidden = !_controlsVisible || _controlsLocked;
       _episode = next;
     });
     // 手动切下一集时片头已暖好就同样走快路径：复用已出画的 Surface、
@@ -2741,7 +2756,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _disposePreload();
     _persistProgress(force: true);
     setState(() {
-      _switchKeepsControlsHidden = !_controlsVisible;
+      _switchKeepsControlsHidden = !_controlsVisible || _controlsLocked;
       _episode = previous;
     });
     _boot();
@@ -4994,7 +5009,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     // 竖屏常显档：即使 [_controlsVisible] 被切集等路径收起也保持显示，
     // 但锁定时仍收起（唯一可点目标只留解锁角标）。
     final bool showControls =
-        !windowsLocked &&
+        !locked &&
         !_autoAdvanceTransition &&
         (_controlsVisible ||
             (_portraitAlwaysVisible && !_controlsLocked) ||
