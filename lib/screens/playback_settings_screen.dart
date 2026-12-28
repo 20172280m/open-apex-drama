@@ -111,6 +111,26 @@ class _PlaybackSettingsScreenState extends State<PlaybackSettingsScreen> {
                                 );
                               },
                         ),
+                      // 横屏上下滑动只在手机端生效（issue #175）；竖屏
+                      // 控制栏与本项同为移动端专属，桌面不展示。
+                      if (Platform.isAndroid || Platform.isIOS)
+                        ValueListenableBuilder<LandscapeVerticalGesture>(
+                          valueListenable: landscapeVerticalGestureNotifier,
+                          builder:
+                              (
+                                BuildContext context,
+                                LandscapeVerticalGesture mode,
+                                Widget? child,
+                              ) {
+                                return SettingTile(
+                                  icon: Icons.swap_vert_rounded,
+                                  title: '横屏上下滑动',
+                                  value: mode.label,
+                                  onTap: () =>
+                                      _pickLandscapeGesture(context, mode),
+                                );
+                              },
+                        ),
                       ValueListenableBuilder<bool>(
                         valueListenable: autoPlayNotifier,
                         builder:
@@ -358,6 +378,21 @@ class _PlaybackSettingsScreenState extends State<PlaybackSettingsScreen> {
       labelOf: (PortraitControlsMode mode) => mode.label,
       onPick: (PortraitControlsMode mode) =>
           savePortraitControlsMode(mode),
+    );
+  }
+
+  Future<void> _pickLandscapeGesture(
+    BuildContext context,
+    LandscapeVerticalGesture current,
+  ) {
+    return _pickOption<LandscapeVerticalGesture>(
+      context,
+      title: '横屏上下滑动',
+      options: kLandscapeVerticalGestureOptions,
+      selected: current,
+      labelOf: (LandscapeVerticalGesture mode) => mode.label,
+      onPick: (LandscapeVerticalGesture mode) =>
+          saveLandscapeVerticalGesture(mode),
     );
   }
 
