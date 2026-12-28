@@ -20,6 +20,8 @@ import io.flutter.plugin.common.MethodChannel
  * 实际安装仍交给系统安装器（open_filex 拉起）。
  * 另有设备环境通道：区分安卓手机 / 平板与电视 / 盒子（电视遥控模式默认值）。
  * 另有亮度通道（issue #175）：播放页横屏左半屏竖滑调本窗口亮度。
+ * 另有图片通道（apexduanju/image）：后台线程把 HEIC 封面解码成 JPEG 缩略图，
+ * 避免 Flutter 的 AndroidImageGenerator 在 UI 线程等 HEVC 头解码。
  */
 class MainActivity : FlutterActivity() {
     private companion object {
@@ -27,7 +29,11 @@ class MainActivity : FlutterActivity() {
         const val CHANNEL = "apexduanju/install"
         const val DEVICE_CHANNEL = "apexduanju/device"
         const val SCREEN_CHANNEL = "apexduanju/screen"
+        const val IMAGE_CHANNEL = "apexduanju/image"
     }
+
+    private val imageChannel = HeicImageChannel()
+    private var imageMethodChannel: MethodChannel? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -74,6 +80,16 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+        imageMethodChannel =
+            MethodChannel(flutterEngine.dartExecutor.binaryMessenger, IMAGE_CHANNEL)
+                .also { it.setMethodCallHandler(imageChannel::handle) }
+    }
+
+    override fun onDestroy() {
+        imageMethodChannel?.setMethodCallHandler(null)
+        imageMethodChannel = null
+        imageChannel.dispose()
+        super.onDestroy()
     }
 
     /**
