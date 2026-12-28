@@ -9,11 +9,13 @@ void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     portraitControlsModeNotifier.value = kDefaultPortraitControlsMode;
+    landscapeVerticalGestureNotifier.value = kDefaultLandscapeVerticalGesture;
   });
 
   Future<void> pumpSheet(
     WidgetTester tester, {
     required bool showPortraitControls,
+    bool showLandscapeGesture = false,
   }) async {
     await tester.pumpWidget(
       MaterialApp(
@@ -31,6 +33,7 @@ void main() {
             downloadLabel: '下载本集',
             downloadDone: false,
             showPortraitControls: showPortraitControls,
+            showLandscapeGesture: showLandscapeGesture,
           ),
         ),
       ),
@@ -63,5 +66,39 @@ void main() {
     await pumpSheet(tester, showPortraitControls: false);
 
     expect(find.text('竖屏控制栏'), findsNothing);
+  });
+
+  testWidgets('横屏播放页设置面板可切换横屏上下滑动', (WidgetTester tester) async {
+    await pumpSheet(
+      tester,
+      showPortraitControls: false,
+      showLandscapeGesture: true,
+    );
+
+    expect(find.text('横屏上下滑动'), findsOneWidget);
+    // 默认亮度/音量档（issue #175）。
+    expect(find.text('亮度/音量'), findsOneWidget);
+
+    await tester.tap(find.text('横屏上下滑动'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('上下切集'));
+    await tester.pumpAndSettle();
+
+    expect(
+      landscapeVerticalGestureNotifier.value,
+      LandscapeVerticalGesture.swipeEpisode,
+    );
+    expect(find.text('上下切集'), findsOneWidget);
+    final SharedPreferences prefs = await SharedPreferences.getInstance();
+    expect(
+      prefs.getString('playback.landscapeVerticalGesture.v1'),
+      'swipeEpisode',
+    );
+  });
+
+  testWidgets('非横屏不展示横屏上下滑动行', (WidgetTester tester) async {
+    await pumpSheet(tester, showPortraitControls: true);
+
+    expect(find.text('横屏上下滑动'), findsNothing);
   });
 }

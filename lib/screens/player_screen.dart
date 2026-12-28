@@ -41,6 +41,7 @@ import '../services/dlna/cast_queue.dart';
 import '../services/dlna/cast_media.dart';
 import '../services/dlna/dlna_device.dart';
 import '../services/drama_share.dart';
+import '../services/screen_brightness_service.dart';
 import '../providers/data_providers.dart';
 import '../providers/watch_providers.dart';
 import '../theme/app_colors.dart';
@@ -565,6 +566,24 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   int _swipeToken = 0;
   late final AnimationController _swipeController;
   Animation<double>? _swipeAnimation;
+
+  /// 横屏亮度/音量调节（issue #175）：竖滑在起点半屏决定调亮度还是
+  /// 播放器音量，整屏高位移 = 全值域 0..1。松手后 HUD 停留一小段再收。
+  bool _adjustDragging = false;
+  bool _adjustBrightness = true;
+  double _adjustStartValue = 0;
+  double _adjustDy = 0;
+
+  /// 起点值是否已就绪：亮度首次拖动要等原生返回，等待期只累积位移。
+  bool _adjustStartReady = false;
+  double? _adjustShownValue;
+  int _adjustToken = 0;
+  Timer? _adjustHideTimer;
+
+  /// 最近一次知道的窗口亮度；首次亮度拖动时懒加载（见
+  /// [_beginAdjustBrightness]），之后复用避免每次拖动前都等通道往返。
+  double? _brightness;
+  bool _brightnessTouched = false;
 
   /// 空格播放/暂停的硬件级兜底：控件点击后焦点会落到按钮上，
   /// CallbackShortcuts 随之失效（空格变成「按下聚焦的按钮」）；
@@ -1637,6 +1656,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _freezeFrame?.dispose();
     _sleepTimer.dispose();
     _swipeController.dispose();
+    _adjustHideTimer?.cancel();
+    // 亮度改过窗口值：退出播放页后恢复跟随系统，别把暗亮度带到其他页面。
+    if (_brightnessTouched) {
+      unawaited(ScreenBrightnessService.reset());
+    }
     _clearPrefetch();
     unawaited(_activeHead?.close());
     _disposePreload();
@@ -3265,6 +3289,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       onDownload: done ? null : () => _downloadCurrentEpisode(),
       // 「竖屏控制栏」只在手机竖屏生效（issue #161），横屏打开弹层不展示。
       showPortraitControls: _isMobilePlatform && !_isWideLayout,
+      // 「横屏上下滑动」与竖屏控制栏互补：只在手机横屏展示（issue #175）。
+      showLandscapeGesture: _isMobilePlatform && _isWideLayout,
     );
   }
 
@@ -3828,6 +3854,17 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     return done.future;
   }
 
+  /// 当前竖滑是否走「左亮度 / 右音量」（issue #175）：只在手机横屏且
+  /// 偏好为亮度/音量时成立；竖屏与「上下切集」偏好都走旧切集手势。
+  /// 投屏中本地播放器只是被暂停，调本地音量没有意义，同样保留切集
+  /// 手势（切集入口本身会先停投屏，与其他本地播放入口同一规则）。
+  bool get _landscapeAdjustActive =>
+      _isMobilePlatform &&
+      _isWideLayout &&
+      _cast == null &&
+      landscapeVerticalGestureNotifier.value ==
+          LandscapeVerticalGesture.brightnessVolume;
+
   void _onVerticalDragStart(DragStartDetails details) {
     if (!_isMobilePlatform) {
       return;
@@ -3835,10 +3872,80 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     // 作废上一次未完成的提交/回弹，避免旧动画在松手后继续改集号。
     _swipeToken++;
     _swipeController.stop();
+    if (!_landscapeAdjustActive) {
+      _adjustDragging = false;
+      return;
+    }
+    _adjustHideTimer?.cancel();
+    _adjustToken++;
+    _adjustDragging = true;
+    _adjustStartReady = false;
+    _adjustDy = 0;
+    final double width = MediaQuery.sizeOf(context).width;
+    _adjustBrightness = adjustZoneIsBrightness(details.localPosition.dx, width);
+    if (_adjustBrightness) {
+      _beginAdjustBrightness();
+    } else {
+      _adjustStartValue = _muted ? 0 : _volume;
+      _adjustStartReady = true;
+      setState(() => _adjustShownValue = _adjustStartValue);
+    }
+  }
+
+  /// 亮度侧起点值：有缓存直接用；首次拖动先问原生要当前有效亮度，
+  /// 位移在等待期间照常累积，值回来后按累积位移一次性应用。
+  void _beginAdjustBrightness() {
+    final double? cached = _brightness;
+    if (cached != null) {
+      _adjustStartValue = cached;
+      _adjustStartReady = true;
+      setState(() => _adjustShownValue = cached);
+      return;
+    }
+    final int token = _adjustToken;
+    unawaited(
+      ScreenBrightnessService.get().then((double? value) {
+        if (!mounted || token != _adjustToken || !_adjustDragging) {
+          return;
+        }
+        _brightness = value ?? 0.5;
+        _adjustStartValue = _brightness!;
+        _adjustStartReady = true;
+        _applyAdjust();
+      }),
+    );
+  }
+
+  /// 把累积位移换算成新值并生效：音量复用 [_setVolume]，与底部滑杆、
+  /// 静音、设置 sheet 同一份状态，不另设系统音量（见 issue #175 讨论）；
+  /// 亮度走窗口级通道。
+  void _applyAdjust() {
+    final double height = MediaQuery.sizeOf(context).height;
+    final double value = adjustValue(
+      start: _adjustStartValue,
+      dy: _adjustDy,
+      extent: height,
+    );
+    if (_adjustBrightness) {
+      _brightness = value;
+      _brightnessTouched = true;
+      unawaited(ScreenBrightnessService.set(value));
+      setState(() => _adjustShownValue = value);
+    } else {
+      _setVolume(value);
+      setState(() => _adjustShownValue = value);
+    }
   }
 
   void _onVerticalDragUpdate(DragUpdateDetails details) {
     if (!_isMobilePlatform) {
+      return;
+    }
+    if (_adjustDragging) {
+      _adjustDy += details.delta.dy;
+      if (_adjustStartReady) {
+        _applyAdjust();
+      }
       return;
     }
     final double height = MediaQuery.sizeOf(context).height;
@@ -3856,8 +3963,32 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     });
   }
 
+  void _onVerticalDragCancel() {
+    _swipeToken++;
+    unawaited(_animateSwipe(0));
+    if (_adjustDragging) {
+      _adjustDragging = false;
+      _scheduleAdjustHide();
+    }
+  }
+
+  /// 松手 / 取消后让 HUD 再停留一小段再收起。
+  void _scheduleAdjustHide() {
+    _adjustHideTimer?.cancel();
+    _adjustHideTimer = Timer(const Duration(milliseconds: 900), () {
+      if (mounted) {
+        setState(() => _adjustShownValue = null);
+      }
+    });
+  }
+
   void _onVerticalDragEnd(DragEndDetails details) {
     if (!_isMobilePlatform) {
+      return;
+    }
+    if (_adjustDragging) {
+      _adjustDragging = false;
+      _scheduleAdjustHide();
       return;
     }
     final double height = MediaQuery.sizeOf(context).height;
@@ -4953,7 +5084,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     // 锁定态：除锁角标外全部手势禁用（识别器直接不注册，最干净）。
     final bool locked = _controlsLocked;
     final bool windowsLocked = _isWindowsPlatform && locked;
-    // 移动端（竖屏 / 横屏）上下滑跟手切集；锁定态与小窗不注册。
+    // 移动端竖滑识别器总开关：竖屏切集 / 横屏切集或亮度音量按偏好分流
+    // （回调内判定）；锁定态与小窗不注册。
     final bool swipeToSwitch = _isMobilePlatform && !locked && !_miniPlayer;
     final bool canEnterMiniPlayer =
         _miniPlayerSupported &&
@@ -5128,17 +5260,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                 onHorizontalDragCancel: locked || _miniPlayer
                     ? null
                     : _endScrub,
-                // 移动端竖屏 / 横屏：上下滑跟手切集（同一阈值与松手判定）。
-    // 桌面不注册竖向识别器，仍走下方 Listener 的位移比对，也避免抢走长按。
+                // 移动端竖滑：竖屏与「上下切集」偏好走跟手切集；手机横屏
+    // 且偏好为亮度/音量时改走左亮度 / 右音量（issue #175，分流在
+    // 回调内按横屏态与偏好判定）。桌面不注册竖向识别器，避免抢走长按。
     onVerticalDragStart: swipeToSwitch ? _onVerticalDragStart : null,
     onVerticalDragUpdate: swipeToSwitch ? _onVerticalDragUpdate : null,
     onVerticalDragEnd: swipeToSwitch ? _onVerticalDragEnd : null,
-    onVerticalDragCancel: !swipeToSwitch
-                    ? null
-                    : () {
-                        _swipeToken++;
-                        unawaited(_animateSwipe(0));
-                      },
+    onVerticalDragCancel: !swipeToSwitch ? null : _onVerticalDragCancel,
                 child: Listener(
                   behavior: HitTestBehavior.translucent,
                   // 桌面滚轮上下切集（与触摸上/下滑同语义：下滚 = 下一集）。
@@ -5715,6 +5843,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                         Center(
                           child: _SeekIndicator(data: _seekIndicatorData()),
                         ),
+                      // 横屏亮度/音量调节 HUD（issue #175）：拖动中与松手后
+                      // 短暂停留，图标 + 百分比 + 横向进度条。
+                      if (_adjustShownValue != null)
+                        Center(
+                          child: _AdjustHud(
+                            brightness: _adjustBrightness,
+                            value: _adjustShownValue!,
+                          ),
+                        ),
                       // 操作栏：竖屏右侧垂直居中（手机端只放弹幕 / 设置 /
                       // 收藏，不再贴着进度条，避免下方控制行拥挤）；
                       // 横屏（全屏 / 物理旋转）同样右侧垂直居中。
@@ -5802,6 +5939,76 @@ class _SeekIndicator extends StatelessWidget {
               fontSize: 12.5,
               height: 1.2,
               color: Colors.white.withValues(alpha: 0.75),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 横屏亮度/音量调节 HUD（issue #175）：与 [_SeekIndicator] 同款中央
+/// 胶囊，多一条横向进度条直观表示 0..1 的位置。
+class _AdjustHud extends StatelessWidget {
+  const _AdjustHud({required this.brightness, required this.value});
+
+  final bool brightness;
+  final double value;
+
+  @override
+  Widget build(BuildContext context) {
+    final double clamped = value.clamp(0.0, 1.0);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: 0.72),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(
+                brightness
+                    ? Icons.brightness_6_rounded
+                    : Icons.volume_up_rounded,
+                size: 20,
+                color: Colors.white,
+              ),
+              const SizedBox(width: 8),
+              Text(
+                brightness ? '亮度' : '音量',
+                style: const TextStyle(
+                  fontSize: 14,
+                  height: 1.2,
+                  fontWeight: FontWeight.w700,
+                  color: Colors.white,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Text(
+                '${(clamped * 100).round()}%',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  height: 1.2,
+                  color: Colors.white.withValues(alpha: 0.75),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          SizedBox(
+            width: 120,
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(2),
+              child: LinearProgressIndicator(
+                value: clamped,
+                minHeight: 4,
+                backgroundColor: Colors.white.withValues(alpha: 0.24),
+                valueColor: const AlwaysStoppedAnimation<Color>(Colors.white),
+              ),
             ),
           ),
         ],
@@ -6282,6 +6489,25 @@ int swipeCommitDirection({
     return -1;
   }
   return 0;
+}
+
+/// 横屏竖滑分区（issue #175）：起点在左半屏调亮度，右半屏调音量。
+@visibleForTesting
+bool adjustZoneIsBrightness(double x, double width) =>
+    width <= 0 || x < width / 2;
+
+/// 竖滑位移换算到 0..1：上滑（dy 为负）增大、下滑减小，整屏高位移
+/// 走满全值域；起点与结果都钳制在 0..1。
+@visibleForTesting
+double adjustValue({
+  required double start,
+  required double dy,
+  required double extent,
+}) {
+  if (extent <= 0) {
+    return start.clamp(0.0, 1.0);
+  }
+  return (start - dy / extent).clamp(0.0, 1.0);
 }
 
 String _formatDuration(Duration value) {
