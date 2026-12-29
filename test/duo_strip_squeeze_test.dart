@@ -187,7 +187,15 @@ void main() {
       final Rect back = tester.getRect(find.byTooltip('返回'));
       expect(back.left, greaterThanOrEqualTo(_outerLandscape.width - _strip));
       expect(back.top, greaterThanOrEqualTo(250));
-      expect(back.height, 48);
+      // 圆面 44pt，居中在 48pt 的栏位里。
+      expect(back.size, const Size(44, 44));
+      final Material face = tester.widget<Material>(
+        find.descendant(
+          of: find.byTooltip('返回'),
+          matching: find.byType(Material),
+        ),
+      );
+      expect(face.shape, isA<CircleBorder>(), reason: '返回键带圆框');
     });
 
     _testIos('键盘把竖栏压到放不下时回到标题栏，仍然只有一个且可点', (tester) async {

@@ -456,7 +456,40 @@ class _DramaDetailScreenState extends ConsumerState<DramaDetailScreen> {
       required IconData icon,
       required double iconSize,
       Color? color,
+      bool framed = false,
     }) {
+      if (framed) {
+        // 返回键带圆面；颜色取详情页自己的调色板（背景随海报取色）。
+        return SizedBox.square(
+          dimension: size,
+          child: Center(
+            child: Tooltip(
+              message: tooltip,
+              child: Material(
+                color: palette.surface,
+                shape: CircleBorder(
+                  side: BorderSide(color: palette.hairline, width: 0.8),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: InkWell(
+                  onTap: onPressed,
+                  customBorder: const CircleBorder(),
+                  child: SizedBox.square(
+                    dimension: 40,
+                    child: Center(
+                      child: Icon(
+                        icon,
+                        size: iconSize,
+                        color: color ?? palette.icon,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      }
       return IconButton(
         tooltip: tooltip,
         onPressed: onPressed,
@@ -470,7 +503,8 @@ class _DramaDetailScreenState extends ConsumerState<DramaDetailScreen> {
         tooltip: '返回',
         onPressed: () => Navigator.of(context).maybePop(),
         icon: Icons.arrow_back_ios_new_rounded,
-        iconSize: 19,
+        iconSize: 18,
+        framed: true,
       ),
       // 图标随收藏状态切换（实心高亮 / 空心）。
       button(
