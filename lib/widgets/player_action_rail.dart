@@ -33,14 +33,48 @@ class PlayerActionRail extends StatelessWidget {
     required this.items,
     this.iconSize = 27,
     this.axis = Axis.vertical,
+    this.fitHeight = false,
   });
 
   final List<PlayerRailItem> items;
   final double iconSize;
   final Axis axis;
 
+  /// 竖排且高度受限时自己收拢：放不下带文字的一列就只留图标（44pt 一格），
+  /// 再放不下把末尾几项收进「更多」——与竖栏里的 [PlayerStripRail] 同一套
+  /// 退让，功能不减。默认关闭，按内容的自然高度排。
+  final bool fitHeight;
+
+  /// 带文字竖排时的自然高度。
+  double _labelledHeight(BuildContext context) {
+    // 图标 + 间隔 4 + 随系统字号变化的一行文字。
+    final double item =
+        iconSize + 4 + MediaQuery.textScalerOf(context).scale(10.5) * 1.2 + 1;
+    double height = items.length * item;
+    for (final PlayerRailItem item in items.skip(1)) {
+      height += item.gapBefore;
+    }
+    return height;
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (!fitHeight || axis != Axis.vertical) {
+      return _labelled();
+    }
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints box) {
+        if (!box.hasBoundedHeight ||
+            box.maxHeight >= _labelledHeight(context)) {
+          return _labelled();
+        }
+        final List<Widget> icons = _iconItems(items, box.maxHeight);
+        return Column(mainAxisSize: MainAxisSize.min, children: icons);
+      },
+    );
+  }
+
+  Widget _labelled() {
     return Flex(
       direction: axis,
       mainAxisSize: MainAxisSize.min,
@@ -66,7 +100,7 @@ class PlayerStripRail extends StatelessWidget {
 
   final List<PlayerRailItem> items;
 
-  static const double _target = 44;
+  static const double _target = _iconTarget;
 
   /// 外屏横向最紧：竖栏下沿停在主屏幕指示条（34pt）之上，四项紧挨着贴底排，
   /// 顶端在 256pt，状态区长到最高（250pt）也盖不到第一项。44pt 的点按区里
@@ -100,48 +134,11 @@ class PlayerStripRail extends StatelessWidget {
               ),
           ]);
         }
-        final int capacity = ((height + _iconGap) / (_target + _iconGap))
-            .floor();
-        if (capacity <= 0) {
+        final List<Widget> icons = _iconItems(items, height);
+        if (icons.isEmpty) {
           return const SizedBox.shrink();
         }
-        final int shown = items.length <= capacity
-            ? items.length
-            : capacity - 1;
-        return _column(_iconGap, <Widget>[
-          for (final PlayerRailItem item in items.take(shown))
-            IconButton(
-              tooltip: item.tooltip ?? item.label,
-              onPressed: item.onTap,
-              icon: Icon(item.icon, size: 24, color: _colorOf(item)),
-              padding: EdgeInsets.zero,
-              style: IconButton.styleFrom(
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              ),
-              constraints: const BoxConstraints.tightFor(
-                width: _target,
-                height: _target,
-              ),
-            ),
-          if (shown < items.length)
-            SizedBox.square(
-              dimension: _target,
-              child: PopupMenuButton<PlayerRailItem>(
-                tooltip: '更多',
-                padding: EdgeInsets.zero,
-                icon: const Icon(Icons.more_horiz_rounded, color: Colors.white),
-                onSelected: (PlayerRailItem item) => item.onTap(),
-                itemBuilder: (BuildContext context) =>
-                    <PopupMenuEntry<PlayerRailItem>>[
-                      for (final PlayerRailItem item in items.skip(shown))
-                        PopupMenuItem<PlayerRailItem>(
-                          value: item,
-                          child: Text(item.tooltip ?? item.label),
-                        ),
-                    ],
-              ),
-            ),
-        ]);
+        return _column(_iconGap, icons);
       },
     );
   }
@@ -156,6 +153,53 @@ class PlayerStripRail extends StatelessWidget {
     ),
   );
 }
+
+/// 只留图标的一列，每项 [_iconTarget] 见方、紧挨着排；[height] 里放不下
+/// 全部时末尾几项收进「更多」，一项都放不下返回空。
+List<Widget> _iconItems(List<PlayerRailItem> items, double height) {
+  final int capacity = (height / _iconTarget).floor();
+  if (capacity <= 0) {
+    return const <Widget>[];
+  }
+  final int shown = items.length <= capacity ? items.length : capacity - 1;
+  return <Widget>[
+    for (final PlayerRailItem item in items.take(shown))
+      IconButton(
+        tooltip: item.tooltip ?? item.label,
+        onPressed: item.onTap,
+        icon: Icon(item.icon, size: 24, color: _colorOf(item)),
+        padding: EdgeInsets.zero,
+        style: IconButton.styleFrom(
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        ),
+        constraints: const BoxConstraints.tightFor(
+          width: _iconTarget,
+          height: _iconTarget,
+        ),
+      ),
+    if (shown < items.length)
+      SizedBox.square(
+        dimension: _iconTarget,
+        child: PopupMenuButton<PlayerRailItem>(
+          tooltip: '更多',
+          padding: EdgeInsets.zero,
+          icon: const Icon(Icons.more_horiz_rounded, color: Colors.white),
+          onSelected: (PlayerRailItem item) => item.onTap(),
+          itemBuilder: (BuildContext context) =>
+              <PopupMenuEntry<PlayerRailItem>>[
+                for (final PlayerRailItem item in items.skip(shown))
+                  PopupMenuItem<PlayerRailItem>(
+                    value: item,
+                    child: Text(item.tooltip ?? item.label),
+                  ),
+              ],
+        ),
+      ),
+  ];
+}
+
+/// 只留图标时每项的点按区（HIG：不小于 44pt）。
+const double _iconTarget = 44;
 
 Color _colorOf(PlayerRailItem item) =>
     item.iconColor ?? Colors.white.withValues(alpha: 0.94);

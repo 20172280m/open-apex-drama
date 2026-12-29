@@ -27,11 +27,25 @@ import 'support/fake_platform_player.dart';
 
 /// 一种设备姿态：窗口尺寸 + 铰链状态。
 class _Pose {
-  const _Pose(this.name, this.size, this.hinge);
+  const _Pose(
+    this.name,
+    this.size,
+    this.hinge, {
+    this.collapsed = false,
+    this.fullscreen = false,
+    this.bare = false,
+  });
 
   final String name;
   final Size size;
   final HingeStatus hinge;
+
+  /// 打开后先收起信息面板 / 先进全屏（内屏横向才有区别）。
+  final bool collapsed;
+  final bool fullscreen;
+
+  /// 进全屏后系统不再报竖栏（真机内屏全屏：状态栏收起，侧向安全区归零）。
+  final bool bare;
 
   bool get landscape => size.width > size.height;
   bool get tabletop => !landscape && hinge == HingeStatus.partiallyOpen;
@@ -86,6 +100,41 @@ const List<_Pose> _poses = <_Pose>[
   _innerBook,
   _innerPortraitFlat,
   _tabletop,
+];
+
+/// 操作栏换地方的几种状态：内屏横向带面板、全屏时它压在画面上，收起
+/// 面板回到竖栏；外屏横向全屏也压在画面上。入口相关的探针把它们都算上。
+const _Pose _innerCollapsed = _Pose(
+  '内屏横向收起面板 951x669',
+  Size(951, 669),
+  HingeStatus.fullyOpen,
+  collapsed: true,
+);
+const _Pose _innerFullscreen = _Pose(
+  '内屏横向全屏 951x669',
+  Size(951, 669),
+  HingeStatus.fullyOpen,
+  fullscreen: true,
+);
+const _Pose _innerFullscreenBare = _Pose(
+  '内屏横向全屏（系统不报竖栏） 951x669',
+  Size(951, 669),
+  HingeStatus.fullyOpen,
+  fullscreen: true,
+  bare: true,
+);
+const _Pose _outerFullscreen = _Pose(
+  '外屏横向全屏 678x466',
+  Size(678, 466),
+  HingeStatus.closed,
+  fullscreen: true,
+);
+const List<_Pose> _entryPoses = <_Pose>[
+  ..._poses,
+  _innerCollapsed,
+  _innerFullscreen,
+  _innerFullscreenBare,
+  _outerFullscreen,
 ];
 
 class _VideoEnvironment extends PlayerEnvironment {
@@ -224,6 +273,22 @@ void main() {
     created.single.emitVideoSize(1080, 1920);
     await tester.pump();
     await tester.pump();
+    if (pose.collapsed) {
+      await tester.tap(find.byTooltip('收起面板'));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byKey(const Key('player-episode-panel')), findsNothing);
+    }
+    if (pose.fullscreen) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.byKey(const Key('player-episode-panel')), findsNothing);
+      if (pose.bare) {
+        const FakeViewPadding bare = FakeViewPadding(bottom: 34 * 3);
+        tester.view.padding = bare;
+        tester.view.viewPadding = bare;
+        await tester.pump(const Duration(milliseconds: 300));
+      }
+    }
   }
 
   Future<void> close(WidgetTester tester) async {
@@ -275,9 +340,15 @@ void main() {
     return gesture;
   }
 
-  /// 操作栏的条目（竖栏里放不下的在「更多」里，同样算数）。
+  /// 操作栏的条目（竖栏里放不下的在「更多」里，同样算数）。任何姿态下
+  /// 操作栏有且只有一个。
   List<PlayerRailItem> railItems(WidgetTester tester) {
     final Finder strip = find.byType(PlayerStripRail);
+    expect(
+      strip.evaluate().length + find.byType(PlayerActionRail).evaluate().length,
+      1,
+      reason: '操作栏不止一个，或者一个都没有',
+    );
     return strip.evaluate().isNotEmpty
         ? tester.widget<PlayerStripRail>(strip).items
         : tester.widget<PlayerActionRail>(find.byType(PlayerActionRail)).items;
@@ -504,12 +575,13 @@ void main() {
   Future<Map<_Pose, String>> run(
     WidgetTester tester,
     String name,
-    Future<String> Function(WidgetTester, _Pose) probe,
-  ) async {
+    Future<String> Function(WidgetTester, _Pose) probe, {
+    List<_Pose> poses = _poses,
+  }) async {
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
     addTearDown(tester.view.reset);
     final Map<_Pose, String> results = <_Pose, String>{};
-    for (final _Pose pose in _poses) {
+    for (final _Pose pose in poses) {
       portraitControlsModeNotifier.value = kDefaultPortraitControlsMode;
       landscapeVerticalGestureNotifier.value = kDefaultLandscapeVerticalGesture;
       iosCastEnabledNotifier.value = true;
@@ -520,14 +592,15 @@ void main() {
     }
     debugDefaultTargetPlatformOverride = null;
     // 对照表：改动前后各跑一遍即可比出差异。
-    debugPrint('PARITY | $name | ${_poses.map((p) => results[p]).join(' | ')}');
+    debugPrint('PARITY | $name | ${poses.map((p) => results[p]).join(' | ')}');
     return results;
   }
 
-  /// 六种姿态完全一致。
+  /// 跑过的姿态完全一致。
   void expectSame(Map<_Pose, String> results, String expected) {
-    for (final _Pose pose in _poses) {
-      expect(results[pose], expected, reason: '$pose');
+    expect(results.length, greaterThanOrEqualTo(_poses.length));
+    for (final MapEntry<_Pose, String> entry in results.entries) {
+      expect(entry.value, expected, reason: '${entry.key}');
     }
   }
 
@@ -608,15 +681,24 @@ void main() {
   });
 
   testWidgets('操作栏条目与顺序一致', (WidgetTester tester) async {
-    expectSame(await run(tester, '操作栏', rail), '弹幕 / 播放设置 / 收藏 / 分享');
+    expectSame(
+      await run(tester, '操作栏', rail, poses: _entryPoses),
+      '弹幕 / 播放设置 / 收藏 / 分享',
+    );
   });
 
   testWidgets('播放设置：每个姿态都有入口，行也一样', (WidgetTester tester) async {
-    expectSame(await run(tester, '播放设置', settings), _settingRows.join(' / '));
+    expectSame(
+      await run(tester, '播放设置', settings, poses: _entryPoses),
+      _settingRows.join(' / '),
+    );
   });
 
   testWidgets('全部功能在每个姿态都够得着', (WidgetTester tester) async {
-    expectSame(await run(tester, '够不着的功能', reachable), '（全部可达）');
+    expectSame(
+      await run(tester, '够不着的功能', reachable, poses: _entryPoses),
+      '（全部可达）',
+    );
   });
 
   testWidgets('偏好「单击暂停并出现」：只管竖向，与哪块屏无关', (WidgetTester tester) async {

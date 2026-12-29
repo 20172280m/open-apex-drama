@@ -29,7 +29,6 @@ class FeedStageLayout {
       duo: duo,
       partiallyFolded: partiallyFolded,
       fullscreen: false,
-      portraitVideo: true,
       panelOpen: true,
     ),
     pose: pose,

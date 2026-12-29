@@ -80,6 +80,13 @@ class _TwoSeasonCatalog extends MockCatalogRepository {
 /// 播放页在 iPhone Duo 上的分栏、立放与播放连续性。
 ///
 /// 折叠状态经 ApexApp 同款的 [FoldableScope] 注入，弹层避痕一并生效。
+/// 全屏请求的横屏方向：两个都放开，由系统按机身朝向挑，用户把手机转过去
+/// 就跟着翻。真机上从竖握进全屏落在机身顶部朝左的那个（音量键朝上）。
+const List<Object?> _bothLandscapes = <Object?>[
+  'DeviceOrientation.landscapeLeft',
+  'DeviceOrientation.landscapeRight',
+];
+
 void main() {
   late List<FakePlatformPlayer> created;
   late StreamController<FoldableData> fold;
@@ -215,6 +222,12 @@ void main() {
   Finder episode(int number) =>
       find.descendant(of: panel, matching: find.text('$number'));
 
+  /// 面板里整列可滚动的内容（剧集信息 + 选集）。
+  final Finder panelColumn = find.descendant(
+    of: panel,
+    matching: find.byType(CustomScrollView),
+  );
+
   /// 页面上全部可点控件（整页手势层与焦点容器除外）的矩形。
   Map<String, Rect> targets(WidgetTester tester) => <String, Rect>{
     for (final Element e
@@ -228,9 +241,9 @@ void main() {
   };
 
   group('分栏', () {
-    testWidgets('竖屏剧：画面在左、选集在右，互不越过折痕与竖栏', (WidgetTester tester) async {
+    testWidgets('半折：画面在左、面板在右，互不越过折痕与竖栏', (WidgetTester tester) async {
       await pumpPlayer(tester, _innerLandscape);
-      expect(panel, findsNothing, reason: '片源尺寸未知时单画面');
+      expect(panel, findsOneWidget, reason: '分栏不等片源尺寸');
       await videoSize(tester, 1080, 1920);
       expect(panel, findsOneWidget);
 
@@ -245,29 +258,34 @@ void main() {
           reason: '${entry.key} 压在折痕上：$r',
         );
       }
-      expect(tester.getRect(find.byType(GridView)).right, 951 - _strip);
+      expect(tester.getRect(panelColumn).right, 951, reason: '面板一直到窗口外沿');
+      final Rect share = tester.getRect(find.text('分享'));
       expect(
-        tester.getRect(find.text('分享')).left,
-        greaterThanOrEqualTo(951 - _strip),
-        reason: '分栏时操作栏仍在竖栏',
+        share.left,
+        greaterThanOrEqualTo(951 / 2 - 20 - _strip),
+        reason: '分栏时操作栏压在画面右端',
       );
+      expect(share.right, lessThanOrEqualTo(951 / 2 - 20), reason: '不进折痕');
       await close(tester);
     });
 
-    testWidgets('折起与展平之间没有元素移动', (WidgetTester tester) async {
+    testWidgets('折起与展平之间只改两栏宽度，控件一个不多一个不少', (WidgetTester tester) async {
       await pumpPlayer(tester, _innerLandscape);
       await videoSize(tester, 1080, 1920);
       await setFold(tester, HingeStatus.fullyOpen);
       final List<Rect> flat = targets(tester).values.toList();
+      final Set<String> tips = _tooltips(tester);
       await setFold(tester, HingeStatus.partiallyOpen);
-      expect(targets(tester).values.toList(), flat);
+      // 半折时画面窄，底部控制行收起音量条（Slider），按键一个不少。
+      expect(targets(tester), hasLength(flat.length - 1));
+      expect(_tooltips(tester), tips);
       await close(tester);
     });
 
-    testWidgets('横屏片源与全屏时不分栏', (WidgetTester tester) async {
+    testWidgets('全屏时不分栏；分栏不看片源横竖', (WidgetTester tester) async {
       await pumpPlayer(tester, _innerLandscape);
       await videoSize(tester, 1920, 1080);
-      expect(panel, findsNothing);
+      expect(panel, findsOneWidget);
       await videoSize(tester, 1080, 1920);
       expect(panel, findsOneWidget);
       await tester.tap(find.byTooltip('全屏'));
@@ -309,7 +327,7 @@ void main() {
       await settle(tester);
       expect(opens(), 2);
       expect(created, hasLength(1));
-      expect(find.text('第二季'), findsOneWidget, reason: '顶栏标题换成新季');
+      expect(find.text('第二季'), findsNWidgets(2), reason: '顶栏与面板的标题都换成新季');
       expect(episode(2), findsOneWidget);
       await close(tester);
     });
@@ -317,7 +335,7 @@ void main() {
     testWidgets('面板里竖滑只滚列表，不切集', (WidgetTester tester) async {
       await pumpPlayer(tester, _innerLandscape);
       await videoSize(tester, 1080, 1920);
-      await tester.drag(find.byType(GridView), const Offset(0, -300));
+      await tester.drag(panelColumn, const Offset(0, -300));
       await settle(tester);
       expect(opens(), 1);
       await close(tester);
@@ -333,7 +351,7 @@ void main() {
       await tester.tap(find.byTooltip('选集'));
       await tester.pump(const Duration(milliseconds: 300));
       expect(panel, findsOneWidget);
-      await tester.tap(find.byTooltip('收起选集'));
+      await tester.tap(find.byTooltip('收起面板'));
       await tester.pump(const Duration(milliseconds: 300));
       expect(panel, findsNothing);
       await tester.tap(find.byTooltip('选集'));
@@ -473,7 +491,23 @@ void main() {
     expect(orientationCalls, isEmpty);
     resize(tester, _outerLandscape);
     await tester.pump(const Duration(milliseconds: 500));
-    expect(orientationCalls.last, hasLength(2));
+    expect(orientationCalls.last, _bothLandscapes);
+    await close(tester);
+  });
+
+  testWidgets('普通 iPhone（没有竖栏和铰链）全屏仍放开两个横屏方向', (WidgetTester tester) async {
+    await pumpPlayer(tester, const Size(402, 874), strip: false);
+    // 全屏会锁横屏，窗口跟着转。
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
+    resize(tester, const Size(874, 402), strip: false);
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(orientationCalls.last, const <Object?>[
+      'DeviceOrientation.landscapeLeft',
+      'DeviceOrientation.landscapeRight',
+    ]);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
+    resize(tester, const Size(402, 874), strip: false);
+    await tester.pump(const Duration(milliseconds: 500));
     await close(tester);
   });
 
@@ -484,7 +518,10 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
     resize(tester, _outerLandscape);
     await tester.pump(const Duration(milliseconds: 500));
-    expect(orientationCalls.last, hasLength(2));
+    // 两个横屏方向都放开。曾经只放开机身顶部朝右的那个，为的是让竖栏里的
+    // 操作栏落在右边；真机上那个方向音量键朝下、不好按。现在全屏时操作栏
+    // 叠在画面上、恒在右侧，与竖栏在哪边无关，不必再限定方向。
+    expect(orientationCalls.last, _bothLandscapes);
     await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
     resize(tester, _outerPortrait);
     await tester.pump(const Duration(milliseconds: 500));
@@ -566,13 +603,21 @@ void main() {
   });
 
   group('竖栏操作栏', () {
-    for (final (String name, Size size) in <(String, Size)>[
-      ('外屏竖向', _outerPortrait),
-      ('外屏横向', _outerLandscape),
-      ('内屏横向', _innerLandscape),
-    ]) {
+    // 内屏横向未全屏时信息面板盖住了竖栏，操作栏压在画面上（见
+    // duo_player_info_panel_test）；收起面板、竖栏露出来，它才在竖栏里。
+    for (final (String name, Size size, bool collapse)
+        in <(String, Size, bool)>[
+          ('外屏竖向', _outerPortrait, false),
+          ('外屏横向', _outerLandscape, false),
+          ('内屏横向收起面板', _innerLandscape, true),
+        ]) {
       testWidgets('$name：全部条目在竖栏内、状态区下方', (WidgetTester tester) async {
         await pumpPlayer(tester, size);
+        if (collapse) {
+          await tester.tap(find.byTooltip('收起面板'));
+          await tester.pump(const Duration(milliseconds: 300));
+        }
+        expect(find.byType(PlayerActionRail), findsNothing);
         final Finder items = find.descendant(
           of: find.byType(PlayerStripRail),
           matching: find.byWidgetPredicate((Widget w) => w is InkResponse),
@@ -581,6 +626,7 @@ void main() {
         for (int i = 0; i < items.evaluate().length; i++) {
           final Rect r = tester.getRect(items.at(i));
           expect(r.left, greaterThanOrEqualTo(size.width - _strip));
+          expect(r.right, lessThanOrEqualTo(size.width));
           expect(r.top, greaterThanOrEqualTo(170));
           expect(r.bottom, lessThanOrEqualTo(size.height));
         }
@@ -639,18 +685,15 @@ void main() {
       Size window = _innerLandscape,
       bool duo = true,
       bool folded = false,
-      bool? portrait = true,
     }) => PlayerStageLayout.resolve(
       window: window,
       duo: duo,
       partiallyFolded: folded,
       fullscreen: false,
-      portraitVideo: portrait,
       panelOpen: true,
     );
     expect(resolve().split, isTrue);
     expect(resolve(duo: false).split, isFalse);
-    expect(resolve(portrait: null).split, isFalse);
     expect(resolve(window: _outerLandscape).split, isFalse);
     expect(resolve(window: _innerPortrait, folded: true).tabletop, isTrue);
     expect(resolve(window: _innerPortrait).tabletop, isFalse);
@@ -664,7 +707,6 @@ void main() {
           duo: true,
           partiallyFolded: true,
           fullscreen: false,
-          portraitVideo: true,
           panelOpen: true,
           stripOnLeft: left,
         );
@@ -683,7 +725,6 @@ void main() {
           duo: true,
           partiallyFolded: true,
           fullscreen: false,
-          portraitVideo: true,
           panelOpen: true,
           foldRegions: <Rect>[fold],
         );

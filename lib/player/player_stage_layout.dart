@@ -5,7 +5,7 @@ enum PlayerStageMode {
   /// 画面与控制层铺满窗口（所有平台的常态）。
   single,
 
-  /// Duo 内屏横向看竖屏剧：左画面、右选集。
+  /// Duo 内屏横向、未全屏：一侧画面、一侧信息面板（剧集信息 + 选集）。
   split,
 
   /// Duo 内屏竖向半折立在桌上：上半画面、下半控件。
@@ -13,6 +13,17 @@ enum PlayerStageMode {
 }
 
 /// 播放页分区的几何计算，不碰 widget，便于单测。
+///
+/// 内屏横向分栏有两种宽度，树形相同、只差约束：
+/// - 半折：两栏各让到折痕一边，折痕让位带里不放任何东西；
+/// - 展平：默认同样按折痕对半分（看剧流）。播放页给了 [panelFraction]，
+///   面板改占窗口宽的这个比例——HIG 里备忘录的做法：展平时次栏窄，
+///   半折时两栏等宽。
+/// 面板在竖栏那一侧，一直到窗口外沿（盖住竖栏那一条，状态区那个角由面板
+/// 自己让开）。另一侧整个是画面窗格：画面用满它，操作栏压在画面上（与
+/// 全屏时同一种），窗格里不另留一列。
+/// 分不分栏只看窗口与全屏态，不看片源横竖——片源尺寸晚到、切集时归零，
+/// 排版都不跟着跳。
 ///
 /// 折痕固定穿过内屏正中，默认按 40pt 宽让位：系统的折痕区域比姿态晚到，
 /// 等它会在半折瞬间先按错误位置排一帧。区域到了且确实穿过正中时，只把
@@ -24,19 +35,21 @@ class PlayerStageLayout {
     this.mode = PlayerStageMode.single,
     this.canSplit = false,
     this.stripOnLeft = false,
+    this.panelFraction,
     this.creaseStart,
     this.creaseEnd,
   });
 
-  /// [portraitVideo] 为 null 表示片源尺寸未知，按单画面处理。
+  /// [flatPanelFraction]：展平时面板占窗口宽度的比例，不给则展平时也按
+  /// 折痕对半分。
   factory PlayerStageLayout.resolve({
     required Size window,
     required bool duo,
     required bool partiallyFolded,
     required bool fullscreen,
-    required bool? portraitVideo,
     required bool panelOpen,
     bool stripOnLeft = false,
+    double? flatPanelFraction,
     Iterable<Rect> foldRegions = const <Rect>[],
   }) {
     if (!duo || window.shortestSide < 600) {
@@ -68,7 +81,7 @@ class PlayerStageLayout {
         creaseEnd: end,
       );
     }
-    final bool canSplit = !fullscreen && (portraitVideo ?? false);
+    final bool canSplit = !fullscreen;
     return PlayerStageLayout(
       window: window,
       canSplit: canSplit,
@@ -76,6 +89,7 @@ class PlayerStageLayout {
           ? PlayerStageMode.split
           : PlayerStageMode.single,
       stripOnLeft: stripOnLeft,
+      panelFraction: partiallyFolded ? null : flatPanelFraction,
       creaseStart: start,
       creaseEnd: end,
     );
@@ -84,15 +98,21 @@ class PlayerStageLayout {
   /// 折痕两侧各让开的距离（division 区域默认按 40pt 宽）。
   static const double creaseMargin = 20;
 
+  /// 播放页展平时信息面板占窗口宽度的比例（画面窗格占其余 63%）。
+  static const double infoPanelFraction = 0.37;
+
   final Size window;
   final PlayerStageMode mode;
 
-  /// 当前窗口与片源是否适合左右分栏（用户收起面板时仍为 true）。
+  /// 当前窗口是否适合左右分栏（用户收起面板时仍为 true）。
   final bool canSplit;
 
-  /// 竖栏在左侧（设备倒过来横放）。分栏随之左右互换：选集始终挨着竖栏，
-  /// 画面始终在另一半，相对硬件的位置不变。
+  /// 竖栏在左侧（设备倒过来横放）。分栏随之左右互换：面板始终挨着竖栏，
+  /// 画面始终在另一侧，相对硬件的位置不变。
   final bool stripOnLeft;
+
+  /// 分栏时面板占窗口宽度的比例；为空表示按折痕对半分。
+  final double? panelFraction;
 
   /// 折痕让位带的起止，沿折叠方向量（横向窗口是 x，竖向是 y）；为空时
   /// 取正中 ±[creaseMargin]。
@@ -109,15 +129,40 @@ class PlayerStageLayout {
   /// 折痕让位带的宽度。
   double get creaseWidth => _end - _start;
 
-  /// 画面窗格左侧让出的宽度：竖栏在左时画面换到折痕右侧。
-  double get stageLeft => split && stripOnLeft ? _end : 0;
+  /// 面板按比例占位时的宽度，取整到整点，窗格的分界落在像素上。
+  double? get _panelSide {
+    final double? fraction = panelFraction;
+    return fraction == null ? null : (window.width * fraction).roundToDouble();
+  }
 
-  /// 画面窗格右侧让出的宽度。展平时同样按折痕对半分，这样折起与展平之间
-  /// 没有任何元素移动（HIG：避免随折叠大幅改版）。
-  double get stageRight => split && !stripOnLeft ? window.width - _start : 0;
+  /// 画面窗格左侧让出的宽度：竖栏在左时画面换到折痕（或面板）右侧。
+  double get stageLeft => split && stripOnLeft ? _panelSide ?? _end : 0;
+
+  /// 画面窗格右侧让出的宽度：让到折痕左沿，或让出面板。
+  double get stageRight =>
+      split && !stripOnLeft ? _panelSide ?? window.width - _start : 0;
 
   /// 画面窗格（含控制层与手势）的尺寸。
   Size get stage => Size(window.width - stageLeft - stageRight, window.height);
+
+  /// 画面窗格在窗口里的位置。
+  Rect get stageRect => Offset(stageLeft, 0) & stage;
+
+  /// 面板与画面窗格之间空出的宽度：按折痕分时是折痕让位带，按比例占位
+  /// 时两者紧挨着。
+  double get panelGap => split && panelFraction == null ? creaseWidth : 0;
+
+  /// 面板在窗口里的位置：从画面窗格（半折时是折痕让位带）一直到竖栏那
+  /// 一侧的窗口外沿；不分栏时为空。
+  Rect get panelRect {
+    if (!split) {
+      return Rect.zero;
+    }
+    final Rect pane = stageRect;
+    return stripOnLeft
+        ? Rect.fromLTRB(0, 0, pane.left - panelGap, window.height)
+        : Rect.fromLTRB(pane.right + panelGap, 0, window.width, window.height);
+  }
 
   /// 画面底部让出的高度：立放时画面只占折痕以上。
   double get videoBottom => tabletop ? window.height - _start : 0;

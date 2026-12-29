@@ -22,7 +22,6 @@ Offset? playerSheetAnchor(BuildContext context) {
     duo: folded,
     partiallyFolded: folded,
     fullscreen: false,
-    portraitVideo: null,
     panelOpen: false,
   ).tabletop;
   return tabletop ? const Offset(0, double.maxFinite) : null;

@@ -102,6 +102,30 @@ class DuoPose {
   );
 }
 
+/// 铺到竖栏底下的内容（播放页的信息面板）要让开的那个角：竖栏顶部归
+/// 系统的高度 [top]（状态栏 / 灵动岛，数据没到时按最大高度），以及底部
+/// 要垫出的高度 [bottom]（主屏幕指示条；反向横屏时状态区在竖栏底部，垫到
+/// 它之上）。判定沿用 [duoStripInsets]，只是不含它给竖栏控件留的边距。
+({double top, double bottom}) duoStripCorner(
+  Size window,
+  DuoPose pose,
+  List<ReservedRegion> regions, {
+  double bottomInset = 0,
+}) {
+  final ({double top, double bottom}) insets = duoStripInsets(
+    window,
+    pose,
+    regions,
+    bottomInset: bottomInset,
+  );
+  return (
+    top: insets.top > _kStripEdgeMargin ? insets.top : 0,
+    bottom: insets.bottom > math.max(_kStripEdgeMargin, bottomInset)
+        ? insets.bottom
+        : bottomInset,
+  );
+}
+
 /// 竖栏容器：放进铺满窗口的 [Stack]，自动贴到正确的一侧并避开状态区。
 class DuoStrip extends StatelessWidget {
   const DuoStrip({
