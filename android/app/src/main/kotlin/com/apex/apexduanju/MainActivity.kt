@@ -1,6 +1,7 @@
 package com.apex.apexduanju
 
 import android.app.UiModeManager
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -90,6 +91,17 @@ class MainActivity : FlutterActivity() {
         imageMethodChannel = null
         imageChannel.dispose()
         super.onDestroy()
+    }
+
+    /**
+     * 忽略切后台的 TRIM_MEMORY_UI_HIDDEN（20），避免 Flutter 清空 ImageCache
+     * 导致返回时整页封面重新解码卡顿（issue #179）；真正的低内存档仍转发。
+     */
+    override fun onTrimMemory(level: Int) {
+        if (level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            return
+        }
+        super.onTrimMemory(level)
     }
 
     /**
