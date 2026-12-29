@@ -440,6 +440,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   static const MethodChannel _windowPinChannel =
       MethodChannel('apexduanju/window_pin');
   double _volume = 1.0;
+  bool _listeningWindowsAudio = false;
   Offset? _pointerStart;
   String? _error;
 
@@ -1279,6 +1280,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   @override
   void initState() {
     super.initState();
+    if (_isWindowsPlatform) {
+      final WindowsAudioState audio = windowsAudioNotifier.value;
+      _volume = audio.volume;
+      _muted = audio.muted;
+      _listeningWindowsAudio = true;
+      windowsAudioNotifier.addListener(_syncWindowsAudioFromGlobal);
+    }
     _history = ref.read(historyProvider.notifier);
     _lifecycle = AppLifecycleListener(
       onShow: () {
@@ -1579,6 +1587,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   @override
   void dispose() {
     _disposing = true;
+    if (_listeningWindowsAudio) {
+      _listeningWindowsAudio = false;
+      windowsAudioNotifier.removeListener(_syncWindowsAudioFromGlobal);
+    }
     _srCompilingShader = null;
     _srRuntime.dispose();
     _stallTimer?.cancel();
@@ -3189,17 +3201,50 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
-  void _toggleMute() {
-    setState(() => _muted = !_muted);
+  void _syncWindowsAudioFromGlobal() {
+    if (!mounted || _disposing) {
+      return;
+    }
+    final WindowsAudioState next = windowsAudioNotifier.value;
+    if (next.volume == _volume && next.muted == _muted) {
+      return;
+    }
+    setState(() {
+      _volume = next.volume;
+      _muted = next.muted;
+    });
     _player?.setVolume(_muted ? 0 : _volume * 100);
   }
 
-  void _setVolume(double value) {
+  void _toggleMute() {
+    final bool nextMuted = !_muted;
+    double nextVolume = _volume;
+    if (_isWindowsPlatform &&
+        !nextMuted &&
+        nextVolume <= kWindowsVolumeMuteThreshold) {
+      nextVolume = kWindowsUnmuteFallbackVolume;
+    }
     setState(() {
-      _volume = value;
-      _muted = value <= 0.01;
+      _muted = nextMuted;
+      _volume = nextVolume;
     });
-    _player?.setVolume(_volume * 100);
+    _player?.setVolume(_muted ? 0 : _volume * 100);
+    if (_isWindowsPlatform) {
+      unawaited(saveWindowsAudioState(volume: _volume, muted: _muted));
+    }
+  }
+
+  void _setVolume(double value) {
+    final double clamped = value.clamp(0.0, 1.0).toDouble();
+    final bool nextMuted = clamped <= kWindowsVolumeMuteThreshold;
+    setState(() {
+      _volume = clamped;
+      _muted = nextMuted;
+    });
+    _player?.setVolume(_muted ? 0 : _volume * 100);
+    if (_isWindowsPlatform) {
+      unawaited(saveWindowsAudioState(volume: _volume, muted: _muted));
+    }
   }
 
   /// 播放页底部弹层统一容器（选集 / 清晰度 / 倍速共用同款样式）。
@@ -3236,13 +3281,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       onAutoPlayChanged: _setAutoPlay,
       volume: _muted ? 0 : _volume,
       muted: _muted,
-      onVolumeChanged: (double value) {
-        setState(() {
-          _volume = value;
-          _muted = value <= 0.01;
-        });
-        _player?.setVolume(_volume * 100);
-      },
+      onVolumeChanged: _setVolume,
       qualityLabel: _currentStream?.definition ?? '',
       onQuality: _showQualitySheet,
       onDanmakuSettings: () => showDanmakuSettings(context),
@@ -5585,12 +5624,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                                               muted: _muted,
                                               volume: _volume,
                                               onToggleMute: _toggleMute,
-                                              onVolumeChanged: (double value) {
-                                                if (_muted) {
-                                                  _toggleMute();
-                                                }
-                                                _setVolume(value);
-                                              },
+                                              onVolumeChanged: _setVolume,
                                               // 桌面音量条聚焦时 → 仍归长按
                                               // 判定管（issue #88）；电视保留
                                               // Slider 内建调值。

@@ -108,12 +108,56 @@ const String _kRateKey = 'playback.rate.v1';
 const String _kAutoPlayKey = 'playback.autoPlay.v1';
 const String _kDefinitionKey = 'playback.definition.v1';
 const String _windowsPreloadKey = 'playback.windowsPreload.v1';
+const String _kWindowsVolumeKey = 'playback.windowsVolume.v1';
+const String _kWindowsMutedKey = 'playback.windowsMuted.v1';
 const String _kSurfaceCompatKey = 'playback.surfaceTextureCompat.v1';
 const String _kPortraitControlsKey = 'playback.portraitControls.v1';
 const String _kLandscapeGestureKey = 'playback.landscapeVerticalGesture.v1';
 const String _kSrModeKey = 'playback.superResolutionMode.v1';
 const String _kSrTierKey = 'playback.superResolutionTier.v1';
 bool windowsPreloadEnabled = true;
+
+/// Windows 全局播放音量默认值（0.0–1.0，对应播放器 0–100）。
+const double kDefaultWindowsVolume = 1.0;
+
+/// 音量不高于该阈值时按静音处理（与播放页滑杆判定一致）。
+const double kWindowsVolumeMuteThreshold = 0.01;
+
+/// 把滑杆拖到 0 静音后再点「取消静音」时的兜底音量，避免无声或突然 100% 过响。
+const double kWindowsUnmuteFallbackVolume = 0.5;
+
+/// Windows 全局音频状态：音量与静音作为一个原子值对象，避免同时更新时
+/// 触发两次通知产生短暂撕裂态。
+@immutable
+class WindowsAudioState {
+  const WindowsAudioState({
+    this.volume = kDefaultWindowsVolume,
+    this.muted = false,
+  });
+
+  final double volume;
+  final bool muted;
+
+  /// 下发给底层播放器的目标音量（0–100）。
+  double get effectivePlayerVolume => muted ? 0.0 : volume * 100;
+
+  @override
+  bool operator ==(Object other) =>
+      other is WindowsAudioState &&
+      other.volume == volume &&
+      other.muted == muted;
+
+  @override
+  int get hashCode => Object.hash(volume, muted);
+}
+
+/// Windows 全局播放音量与静音态：跨剧、跨页（含看剧信息流）与重启后沿用。
+/// 非 Windows 平台不读写该值，保持原有每页独立音量行为。
+final ValueNotifier<WindowsAudioState> windowsAudioNotifier =
+    ValueNotifier<WindowsAudioState>(const WindowsAudioState());
+
+Future<void>? _windowsAudioSaveInFlight;
+bool _windowsAudioSaveDirty = false;
 
 /// 超分偏好字符串 key（默认关闭、性能档）；枚举解析在 `player/super_resolution.dart`。
 final ValueNotifier<String> superResolutionModeNotifier = ValueNotifier<String>(
@@ -196,6 +240,27 @@ Future<void> loadPlaybackPrefs() async {
     if (rate != null && rate > 0) {
       playbackRateNotifier.value = rate;
     }
+    if (defaultTargetPlatform == TargetPlatform.windows) {
+      final Object? rawVolume = prefs.get(_kWindowsVolumeKey);
+      final double? savedVolume = rawVolume is num
+          ? rawVolume.toDouble()
+          : null;
+      final double normalizedVolume =
+          (savedVolume != null &&
+              savedVolume.isFinite &&
+              savedVolume >= 0.0 &&
+              savedVolume <= 1.0)
+          ? savedVolume
+          : kDefaultWindowsVolume;
+      final Object? rawMuted = prefs.get(_kWindowsMutedKey);
+      final bool savedMuted = rawMuted is bool ? rawMuted : false;
+      windowsAudioNotifier.value = WindowsAudioState(
+        volume: normalizedVolume,
+        muted: savedMuted || normalizedVolume <= kWindowsVolumeMuteThreshold,
+      );
+    } else {
+      windowsAudioNotifier.value = const WindowsAudioState();
+    }
     if (superResolutionSupported) {
       final SuperResolutionMode mode = SuperResolutionMode.fromStorage(
         prefs.getString(_kSrModeKey),
@@ -223,6 +288,55 @@ Future<void> loadPlaybackPrefs() async {
     surfaceTextureCompatNotifier.value = false;
     superResolutionModeNotifier.value = 'off';
     superResolutionTierNotifier.value = 'performance';
+    windowsAudioNotifier.value = const WindowsAudioState();
+  }
+}
+
+/// 更新 Windows 全局音量与静音态并串行落盘（尾合并，避免滑杆拖动并发写盘）。
+///
+/// 非 Windows 平台为空操作，不改动全局状态也不写盘。
+Future<void> saveWindowsAudioState({double? volume, bool? muted}) {
+  if (defaultTargetPlatform != TargetPlatform.windows) {
+    return Future<void>.value();
+  }
+  final WindowsAudioState current = windowsAudioNotifier.value;
+  final double nextVolume = (volume != null && volume.isFinite)
+      ? volume.clamp(0.0, 1.0).toDouble()
+      : current.volume;
+  final bool nextMuted = muted ?? current.muted;
+  windowsAudioNotifier.value = WindowsAudioState(
+    volume: nextVolume,
+    muted: nextMuted,
+  );
+  return _enqueueWindowsAudioPersist();
+}
+
+Future<void> _enqueueWindowsAudioPersist() {
+  _windowsAudioSaveDirty = true;
+  final Future<void>? existing = _windowsAudioSaveInFlight;
+  if (existing != null) {
+    return existing;
+  }
+  final Future<void> task = _flushWindowsAudioPersist();
+  _windowsAudioSaveInFlight = task;
+  return task;
+}
+
+Future<void> _flushWindowsAudioPersist() async {
+  try {
+    while (_windowsAudioSaveDirty) {
+      _windowsAudioSaveDirty = false;
+      final WindowsAudioState snapshot = windowsAudioNotifier.value;
+      try {
+        final SharedPreferences prefs = await SharedPreferences.getInstance();
+        await prefs.setDouble(_kWindowsVolumeKey, snapshot.volume);
+        await prefs.setBool(_kWindowsMutedKey, snapshot.muted);
+      } catch (_) {
+        // 落盘失败不影响本次播放，内存态已更新。
+      }
+    }
+  } finally {
+    _windowsAudioSaveInFlight = null;
   }
 }
 
