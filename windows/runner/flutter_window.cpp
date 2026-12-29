@@ -32,18 +32,43 @@ namespace {
 constexpr LONG kMiniLongEdge = 480;
 constexpr LONG kMiniMinShortEdge = 180;
 constexpr int kMiniMargin = 16;
-// Non-client resize band on left/right/bottom, hardcoded 8px.
-// The DWM invisible drag border is 8px.
-constexpr LONG kFrameInset = 8;
+constexpr DWORD kMiniStyle = WS_POPUP | WS_THICKFRAME;
+constexpr DWORD kMiniExStyle = WS_EX_APPWINDOW | WS_EX_TOPMOST;
 
-// Physical window bounds <-> Flutter client bounds (video display area).
-SIZE WindowSizeForClient(SIZE client) {
-  return {client.cx + 2 * kFrameInset, client.cy + kFrameInset};
+struct FrameInsets {
+  LONG left;
+  LONG right;
+  LONG bottom;
+};
+
+// Query the OS native non-client border for kMiniStyle at |dpi| so outer <->
+// client conversions match DefWindowProc(WM_NCCALCSIZE) at every DPI.
+// WS_POPUP|WS_THICKFRAME lacks WS_BORDER and is 1px thinner than
+// WS_OVERLAPPEDWINDOW (7px vs 8px at 96 DPI); exceeding the native frame by
+// even 1px leaves an unpainted white strip inside DWM's visible bounds.
+FrameInsets MiniFrameInsets(UINT dpi) {
+  using AdjustWindowRectExForDpiFn =
+      BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
+  static const auto adjust_for_dpi =
+      reinterpret_cast<AdjustWindowRectExForDpiFn>(GetProcAddress(
+          GetModuleHandleW(L"user32.dll"), "AdjustWindowRectExForDpi"));
+  RECT rect{};
+  const bool ok =
+      (adjust_for_dpi && dpi != 0)
+          ? adjust_for_dpi(&rect, kMiniStyle, FALSE, kMiniExStyle, dpi) != FALSE
+          : AdjustWindowRectEx(&rect, kMiniStyle, FALSE, kMiniExStyle) != FALSE;
+  if (!ok) return {7, 7, 7};
+  return {-rect.left, rect.right, rect.bottom};
 }
 
-SIZE ClientSizeForWindow(SIZE window) {
-  return {std::max<LONG>(1, window.cx - 2 * kFrameInset),
-          std::max<LONG>(1, window.cy - kFrameInset)};
+// Physical window bounds <-> Flutter client bounds (video display area).
+SIZE WindowSizeForClient(SIZE client, const FrameInsets& frame) {
+  return {client.cx + frame.left + frame.right, client.cy + frame.bottom};
+}
+
+SIZE ClientSizeForWindow(SIZE window, const FrameInsets& frame) {
+  return {std::max<LONG>(1, window.cx - frame.left - frame.right),
+          std::max<LONG>(1, window.cy - frame.bottom)};
 }
 
 double EffectiveAspect(double aspect, bool portrait) {
@@ -129,14 +154,17 @@ class MiniPlayerWindow : public Win32Window {
 
   LRESULT MessageHandler(HWND hwnd, UINT message, WPARAM wparam,
                          LPARAM lparam) noexcept override {
-    // window_manager's TitleBarStyle.hidden: keep a fixed native non-client
-    // resize band on left/right/bottom, drop the top caption.
-    if (message == WM_NCCALCSIZE && wparam == TRUE) {
-      auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
-      params->rgrc[0].right -= kFrameInset;
-      params->rgrc[0].bottom -= kFrameInset;
-      params->rgrc[0].left += kFrameInset;
-      return 0;
+    // Let DefWindowProc compute the DPI- and style-accurate native resize
+    // bands on left/right/bottom, and restore the top edge to drop the top
+    // non-client border without over-insetting into the visible frame.
+    if (message == WM_NCCALCSIZE) {
+      auto* rect = wparam == TRUE
+                       ? &reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam)->rgrc[0]
+                       : reinterpret_cast<RECT*>(lparam);
+      const LONG top = rect->top;
+      const LRESULT result = DefWindowProc(hwnd, message, wparam, lparam);
+      rect->top = top;
+      return result;
     }
     if (message == WM_NCACTIVATE) {
       return 1;
@@ -145,7 +173,7 @@ class MiniPlayerWindow : public Win32Window {
     // controls stay visible, the center/bottom is covered by playback buttons,
     // so the Flutter gesture channel alone is unreliable. Only apply it to
     // HTCLIENT hits so the native NC resize bands and corners win; reserve the
-    // 8px top corners for resizing and the top-right restore button.
+    // top corners for resizing and the top-right restore button.
     if (message == WM_NCHITTEST) {
       const LRESULT hit =
           Win32Window::MessageHandler(hwnd, message, wparam, lparam);
@@ -154,13 +182,14 @@ class MiniPlayerWindow : public Win32Window {
         RECT window{};
         if (GetWindowRect(hwnd, &window)) {
           const UINT dpi = FlutterDesktopGetDpiForHWND(hwnd);
+          const FrameInsets frame = MiniFrameInsets(dpi);
           const LONG strip = MulDiv(24, dpi, 96);
-          const LONG corner = kFrameInset;
           const LONG buttons = MulDiv(52, dpi, 96);
           const LONG x = pt.x - window.left;
           const LONG y = pt.y - window.top;
-          if (y >= 0 && y < strip && x >= corner &&
-              x < (window.right - window.left) - buttons) {
+          if (y >= 0 && y < strip && x >= frame.left &&
+              x < (window.right - window.left) -
+                      std::max(frame.right, buttons)) {
             return HTCAPTION;
           }
         }
@@ -183,7 +212,8 @@ class MiniPlayerWindow : public Win32Window {
       if (GetWindowRect(hwnd, &rect)) {
         const UINT dpi = FlutterDesktopGetDpiForHWND(hwnd);
         const SIZE client = ClientSizeForWindow(
-            {rect.right - rect.left, rect.bottom - rect.top});
+            {rect.right - rect.left, rect.bottom - rect.top},
+            MiniFrameInsets(dpi));
         sizes_[portrait_] = {MulDiv(client.cx, 96, dpi),
                              MulDiv(client.cy, 96, dpi)};
       }
@@ -230,6 +260,7 @@ class MiniPlayerWindow : public Win32Window {
       return false;
     }
     const UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
+    const FrameInsets frame = MiniFrameInsets(dpi);
     const LONG margin = MulDiv(kMiniMargin, dpi, 96);
     const RECT& work = info.rcWork;
     const double aspect = EffectiveAspect(aspect_ratio_, portrait);
@@ -239,10 +270,11 @@ class MiniPlayerWindow : public Win32Window {
     const LONG long_edge = MulDiv(portrait ? base.cy : base.cx, dpi, 96);
     const SIZE max_client = ClientSizeForWindow(
         {std::max<LONG>(1, work.right - work.left - 2 * margin),
-         std::max<LONG>(1, work.bottom - work.top - 2 * margin)});
+         std::max<LONG>(1, work.bottom - work.top - 2 * margin)},
+        frame);
     const SIZE client =
         FitToBounds(AspectSize(aspect, long_edge), max_client.cx, max_client.cy);
-    const SIZE window = WindowSizeForClient(client);
+    const SIZE window = WindowSizeForClient(client, frame);
     const LONG width = window.cx;
     const LONG height = window.cy;
     const LONG x = hwnd ? std::clamp(current.left, work.left, work.right - width)
@@ -254,8 +286,8 @@ class MiniPlayerWindow : public Win32Window {
                         SWP_NOZORDER | SWP_NOACTIVATE)) {
         return false;
       }
-    } else if (!Create(L"ApexDrama", {x, y, x + width, y + height},
-                       WS_POPUP | WS_THICKFRAME, WS_EX_APPWINDOW | WS_EX_TOPMOST)) {
+    } else if (!Create(L"ApexDrama", {x, y, x + width, y + height}, kMiniStyle,
+                       kMiniExStyle)) {
       return false;
     }
     portrait_ = portrait;
@@ -276,9 +308,10 @@ class MiniPlayerWindow : public Win32Window {
   void ClampSizingRect(UINT edge, RECT* rect) {
     const HWND hwnd = GetHandle();
     const UINT dpi = FlutterDesktopGetDpiForHWND(hwnd);
+    const FrameInsets frame = MiniFrameInsets(dpi);
     const double aspect = EffectiveAspect(aspect_ratio_, portrait_);
     const SIZE min = MinSizeForAspect(aspect, dpi);
-    const SIZE min_window = WindowSizeForClient(min);
+    const SIZE min_window = WindowSizeForClient(min, frame);
 
     MONITORINFO info{};
     info.cbSize = sizeof(info);
@@ -293,11 +326,11 @@ class MiniPlayerWindow : public Win32Window {
                          info.rcWork.right - info.rcWork.left - 2 * margin),
           std::max<LONG>(min_window.cy,
                          info.rcWork.bottom - info.rcWork.top - 2 * margin)};
-      max_client = ClientSizeForWindow(max_window);
+      max_client = ClientSizeForWindow(max_window, frame);
     }
 
     const SIZE dragged = ClientSizeForWindow(
-        {rect->right - rect->left, rect->bottom - rect->top});
+        {rect->right - rect->left, rect->bottom - rect->top}, frame);
     LONG width;
     LONG height;
     if (edge == WMSZ_TOP || edge == WMSZ_BOTTOM) {
@@ -314,7 +347,7 @@ class MiniPlayerWindow : public Win32Window {
           min.cx, static_cast<LONG>(std::lround(height * aspect)));
     }
 
-    const SIZE outer = WindowSizeForClient({width, height});
+    const SIZE outer = WindowSizeForClient({width, height}, frame);
     if (edge == WMSZ_LEFT || edge == WMSZ_TOPLEFT || edge == WMSZ_BOTTOMLEFT)
       rect->left = rect->right - outer.cx;
     else
