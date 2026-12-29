@@ -1,0 +1,215 @@
+import 'package:flutter/material.dart';
+
+/// 播放页操作栏的一项。
+@immutable
+class PlayerRailItem {
+  const PlayerRailItem({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.tooltip,
+    this.iconColor,
+    this.gapBefore = 0,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+
+  /// 可选 tooltip；「播放设置」用它给测试和辅助功能一个稳定入口。
+  final String? tooltip;
+
+  /// 覆盖图标颜色（如收藏选中态的金色）；不传用默认白色。
+  final Color? iconColor;
+
+  /// 竖排时与上一项的间距。
+  final double gapBefore;
+}
+
+/// 画面上的操作栏：竖排为常态，Duo 立放时横排（[axis]）。
+class PlayerActionRail extends StatelessWidget {
+  const PlayerActionRail({
+    super.key,
+    required this.items,
+    this.iconSize = 27,
+    this.axis = Axis.vertical,
+  });
+
+  final List<PlayerRailItem> items;
+  final double iconSize;
+  final Axis axis;
+
+  @override
+  Widget build(BuildContext context) {
+    return Flex(
+      direction: axis,
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        for (final (int index, PlayerRailItem item) in items.indexed) ...[
+          if (index > 0)
+            axis == Axis.vertical
+                ? SizedBox(height: item.gapBefore)
+                : const SizedBox(width: 28),
+          _RailAction(item: item, iconSize: iconSize),
+        ],
+      ],
+    );
+  }
+}
+
+/// Duo 竖栏里的操作栏：按竖栏剩余高度自适应，绝不溢出。
+///
+/// 依次退让：带文字 → 只留图标 → 末尾几项收进「更多」菜单。
+/// [items] 靠前的优先保留（HIG：竖栏空间不足时自下而上溢出）。
+class PlayerStripRail extends StatelessWidget {
+  const PlayerStripRail({super.key, required this.items});
+
+  final List<PlayerRailItem> items;
+
+  static const double _target = 44;
+
+  /// 外屏横向最紧：竖栏下沿停在主屏幕指示条（34pt）之上，四项紧挨着贴底排，
+  /// 顶端在 256pt，状态区长到最高（250pt）也盖不到第一项。44pt 的点按区里
+  /// 图标只有 24pt，不留额外间距看起来也不挤。
+  static const double _iconGap = 0;
+  static const double _labelGap = 16;
+
+  /// 低于此高度（外屏横向）只放图标，留出够大的点按间距。
+  static const double _labelMinHeight = 300;
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints box) {
+        final double height = box.maxHeight;
+        // 图标 27 + 间隔 4 + 随系统字号变化的一行文字。
+        final double labelled =
+            27 + 4 + MediaQuery.textScalerOf(context).scale(10.5) * 1.2 + 1;
+        final double itemHeight = labelled < _target ? _target : labelled;
+        final double needed =
+            items.length * itemHeight + (items.length - 1) * _labelGap;
+        if (height >= _labelMinHeight && height >= needed) {
+          return _column(_labelGap, <Widget>[
+            for (final PlayerRailItem item in items)
+              ConstrainedBox(
+                constraints: const BoxConstraints(
+                  minWidth: _target,
+                  minHeight: _target,
+                ),
+                child: _RailAction(item: item),
+              ),
+          ]);
+        }
+        final int capacity = ((height + _iconGap) / (_target + _iconGap))
+            .floor();
+        if (capacity <= 0) {
+          return const SizedBox.shrink();
+        }
+        final int shown = items.length <= capacity
+            ? items.length
+            : capacity - 1;
+        return _column(_iconGap, <Widget>[
+          for (final PlayerRailItem item in items.take(shown))
+            IconButton(
+              tooltip: item.tooltip ?? item.label,
+              onPressed: item.onTap,
+              icon: Icon(item.icon, size: 24, color: _colorOf(item)),
+              padding: EdgeInsets.zero,
+              style: IconButton.styleFrom(
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              constraints: const BoxConstraints.tightFor(
+                width: _target,
+                height: _target,
+              ),
+            ),
+          if (shown < items.length)
+            SizedBox.square(
+              dimension: _target,
+              child: PopupMenuButton<PlayerRailItem>(
+                tooltip: '更多',
+                padding: EdgeInsets.zero,
+                icon: const Icon(Icons.more_horiz_rounded, color: Colors.white),
+                onSelected: (PlayerRailItem item) => item.onTap(),
+                itemBuilder: (BuildContext context) =>
+                    <PopupMenuEntry<PlayerRailItem>>[
+                      for (final PlayerRailItem item in items.skip(shown))
+                        PopupMenuItem<PlayerRailItem>(
+                          value: item,
+                          child: Text(item.tooltip ?? item.label),
+                        ),
+                    ],
+              ),
+            ),
+        ]);
+      },
+    );
+  }
+
+  /// 贴底排（见播放页 `_buildStripRail`）。
+  Widget _column(double gap, List<Widget> children) => Align(
+    alignment: Alignment.bottomCenter,
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      spacing: gap,
+      children: children,
+    ),
+  );
+}
+
+Color _colorOf(PlayerRailItem item) =>
+    item.iconColor ?? Colors.white.withValues(alpha: 0.94);
+
+class _RailAction extends StatelessWidget {
+  const _RailAction({required this.item, this.iconSize = 27});
+
+  final PlayerRailItem item;
+
+  /// 图标尺寸（竖屏常显档缩小，见播放页 `_buildActionRail`）。
+  final double iconSize;
+
+  @override
+  Widget build(BuildContext context) {
+    final Widget action = Semantics(
+      button: true,
+      label: item.label,
+      child: InkResponse(
+        onTap: item.onTap,
+        radius: 26,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(
+              item.icon,
+              size: iconSize,
+              color: _colorOf(item),
+              shadows: <Shadow>[
+                Shadow(
+                  color: Colors.black.withValues(alpha: 0.35),
+                  blurRadius: 8,
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              item.label,
+              style: TextStyle(
+                fontSize: 10.5,
+                height: 1.2,
+                color: Colors.white.withValues(alpha: 0.86),
+                shadows: <Shadow>[
+                  Shadow(
+                    color: Colors.black.withValues(alpha: 0.45),
+                    blurRadius: 6,
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    final String? tooltip = item.tooltip;
+    return tooltip == null ? action : Tooltip(message: tooltip, child: action);
+  }
+}

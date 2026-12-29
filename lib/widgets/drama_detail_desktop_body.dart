@@ -6,6 +6,7 @@ import '../models/playback.dart';
 import '../models/series_detail.dart';
 import '../theme/detail_palette.dart';
 import 'app_pill_button.dart';
+import 'duo_fold.dart';
 import 'poster_artwork.dart';
 
 /// 桌面端 / 宽屏详情页双栏主体（宽度 >= 840px 时启用）。
@@ -29,6 +30,7 @@ class DramaDetailDesktopBody extends StatefulWidget {
     required this.onSelectSeason,
     required this.onPlay,
     this.isPreparingPlayback = false,
+    this.fold,
   });
 
   final Drama drama;
@@ -50,12 +52,21 @@ class DramaDetailDesktopBody extends StatefulWidget {
   /// 正在等分集加载：播放按钮禁用并改文案。
   final bool isPreparingPlayback;
 
+  /// 设备半折时两栏改按折痕分开；为空时按 [_infoWidthFactor] 分栏。
+  final DuoFoldSplit? fold;
+
   @override
   State<DramaDetailDesktopBody> createState() => _DramaDetailDesktopBodyState();
 }
 
 class _DramaDetailDesktopBodyState extends State<DramaDetailDesktopBody> {
   static const int _pageSize = 30;
+
+  /// 左栏占比与上下限：桌面宽窗停在原设计的 396，窄到 840 上下时跟着收，
+  /// 免得右侧选集网格被挤到不足一半。
+  static const double _infoWidthFactor = 0.42;
+  static const double _infoMinWidth = 300;
+  static const double _infoMaxWidth = 396;
 
   int _rangeIndex = 0;
   bool _synopsisExpanded = false;
@@ -90,44 +101,52 @@ class _DramaDetailDesktopBodyState extends State<DramaDetailDesktopBody> {
 
   @override
   Widget build(BuildContext context) {
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: <Widget>[
-        SizedBox(
-          width: 396,
-          child: _LeftInfoPanel(
-            drama: widget.drama,
-            totalCount: _totalCount,
-            selectedEpisode: widget.selectedEpisode,
-            isFavorite: widget.isFavorite,
-            onToggleFavorite: widget.onToggleFavorite,
-            onPlay: widget.onPlay,
-            isPreparingPlayback: widget.isPreparingPlayback,
-            synopsisExpanded: _synopsisExpanded,
-            onToggleSynopsis: () =>
-                setState(() => _synopsisExpanded = !_synopsisExpanded),
-          ),
-        ),
-        const SizedBox(width: 28),
-        Expanded(
-          child: _RightEpisodePanel(
-            totalCount: _totalCount,
-            isLoading: widget.isLoadingEpisodes,
-            selectedEpisode: widget.selectedEpisode,
-            rangeIndex: _rangeIndex,
-            pageSize: _pageSize,
-            seasons: widget.seasons,
-            selectedSeasonIndex: widget.selectedSeasonIndex,
-            onSelectSeason: widget.onSelectSeason,
-            onSelectRange: (int idx) => setState(() => _rangeIndex = idx),
-            onLocateCurrent: () =>
-                setState(() => _syncRangeToEpisode(widget.selectedEpisode)),
-            onSelectEpisode: widget.onSelectEpisode,
-            onDownloadEpisode: widget.onDownloadEpisode,
-            episodes: widget.episodes,
-          ),
-        ),
-      ],
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints constraints) {
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            SizedBox(
+              key: const Key('detail-info-column'),
+              width: widget.fold?.leading ??
+                  (constraints.maxWidth * _infoWidthFactor)
+                      .clamp(_infoMinWidth, _infoMaxWidth),
+              child: _LeftInfoPanel(
+                drama: widget.drama,
+                totalCount: _totalCount,
+                selectedEpisode: widget.selectedEpisode,
+                isFavorite: widget.isFavorite,
+                onToggleFavorite: widget.onToggleFavorite,
+                onPlay: widget.onPlay,
+                isPreparingPlayback: widget.isPreparingPlayback,
+                synopsisExpanded: _synopsisExpanded,
+                onToggleSynopsis: () =>
+                    setState(() => _synopsisExpanded = !_synopsisExpanded),
+              ),
+            ),
+            SizedBox(width: widget.fold?.gap ?? 28),
+            Expanded(
+              key: const Key('detail-episode-column'),
+              child: _RightEpisodePanel(
+                totalCount: _totalCount,
+                isLoading: widget.isLoadingEpisodes,
+                selectedEpisode: widget.selectedEpisode,
+                rangeIndex: _rangeIndex,
+                pageSize: _pageSize,
+                seasons: widget.seasons,
+                selectedSeasonIndex: widget.selectedSeasonIndex,
+                onSelectSeason: widget.onSelectSeason,
+                onSelectRange: (int idx) => setState(() => _rangeIndex = idx),
+                onLocateCurrent: () =>
+                    setState(() => _syncRangeToEpisode(widget.selectedEpisode)),
+                onSelectEpisode: widget.onSelectEpisode,
+                onDownloadEpisode: widget.onDownloadEpisode,
+                episodes: widget.episodes,
+              ),
+            ),
+          ],
+        );
+      },
     );
   }
 }
@@ -447,18 +466,22 @@ class _RightEpisodePanelState extends State<_RightEpisodePanel> {
                 ),
               ),
               const SizedBox(width: 10),
-              Text(
-                widget.totalCount > 0
-                    ? widget.seasons.isNotEmpty
-                        ? '共 ${widget.totalCount} 集 · 当前第 ${widget.selectedEpisode} 集 · 点击季名可切换不同季'
-                        : '共 ${widget.totalCount} 集 · 当前第 ${widget.selectedEpisode} 集'
-                    : '暂未开播',
-                style: TextStyle(
-                  fontSize: 12.5,
-                  color: palette.textSecondary,
+              // 双栏收窄后这行放不下完整提示，截断而不是溢出。
+              Expanded(
+                child: Text(
+                  widget.totalCount > 0
+                      ? widget.seasons.isNotEmpty
+                          ? '共 ${widget.totalCount} 集 · 当前第 ${widget.selectedEpisode} 集 · 点击季名可切换不同季'
+                          : '共 ${widget.totalCount} 集 · 当前第 ${widget.selectedEpisode} 集'
+                      : '暂未开播',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: palette.textSecondary,
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                 ),
               ),
-              const Spacer(),
               if (rangeCount > 1)
                 TextButton(
                   onPressed: widget.onLocateCurrent,
@@ -557,6 +580,8 @@ class _RightEpisodePanelState extends State<_RightEpisodePanel> {
                     .clamp(5, 8);
                 final int count = endEp - startEp + 1;
                 return GridView.builder(
+                  // 不清零会把底部安全区当成内边距，卡片下方多出一截空白。
+                  padding: EdgeInsets.zero,
                   shrinkWrap: true,
                   physics: const NeverScrollableScrollPhysics(),
                   itemCount: count,
@@ -823,6 +848,8 @@ class _DesktopSeasonBarState extends State<_DesktopSeasonBar> {
               ),
             ),
             child: GridView.builder(
+              // 不清零会把底部安全区当成内边距，卡片下方多出一截空白。
+              padding: EdgeInsets.zero,
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
               itemCount: widget.seasons.length,
