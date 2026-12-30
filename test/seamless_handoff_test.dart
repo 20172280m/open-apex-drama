@@ -1,0 +1,761 @@
+import 'dart:ui' show Rect;
+
+import 'package:apexduanju/player/seamless_handoff.dart';
+import 'package:apexduanju/player/shader_precompile.dart';
+import 'package:apexduanju/player/super_resolution.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:media_kit/media_kit.dart';
+import 'package:media_kit_video/media_kit_video.dart';
+
+import 'support/fake_platform_player.dart';
+
+class _TestBridge implements SuperResolutionMpvBridge {
+  final List<List<String>> commands = <List<String>>[];
+  final Map<String, String> props = <String, String>{
+    'vf': '',
+    'glsl-shaders': '',
+    'dwidth': '1280',
+    'dheight': '720',
+    'video-params/rotate': '0',
+    'gpu-shader-cache': 'no',
+    'gpu-shader-cache-dir': '',
+  };
+
+  @override
+  Future<void> waitReady() async {}
+
+  @override
+  Future<void> command(List<String> args) async {
+    commands.add(List<String>.of(args));
+    if (args.length >= 4 && args[1] == 'vf') {
+      if (args[2] == 'remove') {
+        props['vf'] = '';
+      } else if (args[2] == 'append') {
+        props['vf'] = args[3];
+      }
+    } else if (args.length >= 5 &&
+        args[1] == 'change-list' &&
+        args[2] == 'glsl-shaders') {
+      if (args[3] == 'clr') {
+        props['glsl-shaders'] = '';
+      } else if (args[3] == 'set') {
+        props['glsl-shaders'] = args[4];
+      }
+    }
+  }
+
+  @override
+  Future<String> getProperty(String property) async => props[property] ?? '';
+
+  @override
+  Future<void> setProperty(String property, String value) async {
+    props[property] = value;
+  }
+}
+
+class _UnusedPrecompileBackend implements ShaderPrecompileBackend {
+  int calls = 0;
+
+  @override
+  Future<ShaderPrecompileResult> compile(ShaderPrecompileRequest request) async {
+    calls++;
+    return const ShaderPrecompileResult(
+      success: true,
+      cacheWarmed: true,
+      elapsed: Duration.zero,
+    );
+  }
+}
+
+void main() {
+  group('desktopPreloadReady 与 shouldCaptureLastFrame', () {
+    test('桌面预加载需摆脱 1x1 占位且缓冲满 2 秒（超短片缓冲到片尾）', () {
+      const Rect valid = Rect.fromLTWH(0, 0, 1280, 720);
+      const Rect stub = Rect.fromLTWH(0, 0, 1, 1);
+
+      expect(
+        desktopPreloadReady(
+          texture: null,
+          duration: const Duration(seconds: 60),
+          buffer: const Duration(seconds: 5),
+        ),
+        isFalse,
+      );
+      expect(
+        desktopPreloadReady(
+          texture: stub,
+          duration: const Duration(seconds: 60),
+          buffer: const Duration(seconds: 5),
+        ),
+        isFalse,
+      );
+      expect(
+        desktopPreloadReady(
+          texture: valid,
+          duration: Duration.zero,
+          buffer: const Duration(seconds: 5),
+        ),
+        isFalse,
+      );
+      expect(
+        desktopPreloadReady(
+          texture: valid,
+          duration: const Duration(seconds: 60),
+          buffer: const Duration(milliseconds: 1900),
+        ),
+        isFalse,
+      );
+      expect(
+        desktopPreloadReady(
+          texture: valid,
+          duration: const Duration(seconds: 60),
+          buffer: const Duration(seconds: 2),
+        ),
+        isTrue,
+      );
+      expect(
+        desktopPreloadReady(
+          texture: valid,
+          duration: const Duration(milliseconds: 1200),
+          buffer: const Duration(milliseconds: 1200),
+        ),
+        isTrue,
+        reason: '不足 2 秒的短片缓冲满整集即视为就绪',
+      );
+    });
+
+    test('已有预加载播放器（就绪或加载中）时跳过片尾截图，避免抢锁编码', () {
+      expect(
+        shouldCaptureLastFrame(
+          isDesktop: true,
+          hasLastFrame: false,
+          capturingFrame: false,
+          autoAdvanceExpected: true,
+          hasPreloadOrPreloading: true,
+          position: const Duration(seconds: 59),
+          duration: const Duration(seconds: 60),
+        ),
+        isFalse,
+      );
+      expect(
+        shouldCaptureLastFrame(
+          isDesktop: true,
+          hasLastFrame: false,
+          capturingFrame: false,
+          autoAdvanceExpected: true,
+          hasPreloadOrPreloading: false,
+          position: const Duration(seconds: 59),
+          duration: const Duration(seconds: 60),
+        ),
+        isTrue,
+      );
+      expect(
+        shouldCaptureLastFrame(
+          isDesktop: false,
+          hasLastFrame: false,
+          capturingFrame: false,
+          autoAdvanceExpected: true,
+          hasPreloadOrPreloading: false,
+          position: const Duration(seconds: 59),
+          duration: const Duration(seconds: 60),
+        ),
+        isFalse,
+      );
+    });
+  });
+
+  group('SeamlessPreRollScheduler', () {
+    testWidgets('进入片尾 800ms 墙钟窗口后按 85ms 提前量精准触发且每集只触发一次', (
+      WidgetTester tester,
+    ) async {
+      int fires = 0;
+      final SeamlessPreRollScheduler scheduler = SeamlessPreRollScheduler(
+        now: tester.binding.clock.now,
+      );
+
+      // 剩 900ms：尚未进入 800ms 窗口，不安排定时器。
+      scheduler.update(
+        eligible: true,
+        position: const Duration(seconds: 59, milliseconds: 100),
+        duration: const Duration(seconds: 60),
+        rate: 1.0,
+        onIgnite: () => fires++,
+      );
+      expect(scheduler.isArmed, isFalse);
+
+      // 剩 400ms：应安排 400 - 85 = 315ms 后的单次定时器。
+      scheduler.update(
+        eligible: true,
+        position: const Duration(seconds: 59, milliseconds: 600),
+        duration: const Duration(seconds: 60),
+        rate: 1.0,
+        onIgnite: () => fires++,
+      );
+      expect(scheduler.isArmed, isTrue);
+
+      await tester.pump(const Duration(milliseconds: 314));
+      expect(fires, 0);
+
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(fires, 1);
+      expect(scheduler.hasFired, isTrue);
+
+      // 同一集内后续位置推进不重复触发。
+      scheduler.update(
+        eligible: true,
+        position: const Duration(seconds: 59, milliseconds: 980),
+        duration: const Duration(seconds: 60),
+        rate: 1.0,
+        onIgnite: () => fires++,
+      );
+      expect(fires, 1);
+
+      // reset 后进入下一集允许重新触发。
+      scheduler.reset();
+      expect(scheduler.hasFired, isFalse);
+      scheduler.update(
+        eligible: true,
+        position: const Duration(seconds: 59, milliseconds: 940),
+        duration: const Duration(seconds: 60),
+        rate: 1.0,
+        onIgnite: () => fires++,
+      );
+      expect(fires, 2, reason: '已进入 85ms 内应立即触发');
+      scheduler.dispose();
+    });
+
+    testWidgets('按倍速折算墙钟剩余时间，拖动/暂停取消后不会误触发', (
+      WidgetTester tester,
+    ) async {
+      int fires = 0;
+      final SeamlessPreRollScheduler scheduler = SeamlessPreRollScheduler(
+        now: tester.binding.clock.now,
+      );
+
+      // 2x 倍速下剩 1000ms 媒体时长 = 500ms 墙钟时长 → 415ms 后触发。
+      scheduler.update(
+        eligible: true,
+        position: const Duration(seconds: 59),
+        duration: const Duration(seconds: 60),
+        rate: 2.0,
+        onIgnite: () => fires++,
+      );
+      expect(scheduler.isArmed, isTrue);
+
+      await tester.pump(const Duration(milliseconds: 200));
+      // 中途暂停/拖动取消：后续时间流逝也不得误触发。
+      scheduler.cancel();
+      expect(scheduler.isArmed, isFalse);
+      await tester.pump(const Duration(seconds: 1));
+      expect(fires, 0);
+
+      // 恢复播放后重新安排。
+      scheduler.update(
+        eligible: true,
+        position: const Duration(seconds: 59, milliseconds: 600),
+        duration: const Duration(seconds: 60),
+        rate: 2.0,
+        onIgnite: () => fires++,
+      );
+      // 400ms / 2.0 = 200ms 墙钟 → 200 - 85 = 115ms 后触发。
+      await tester.pump(const Duration(milliseconds: 115));
+      expect(fires, 1);
+      scheduler.dispose();
+    });
+
+    testWidgets('超短片（< 5s）或总开关关闭时不触发微抢跑', (WidgetTester tester) async {
+      int fires = 0;
+      final SeamlessPreRollScheduler normal = SeamlessPreRollScheduler(
+        now: tester.binding.clock.now,
+      );
+      normal.update(
+        eligible: true,
+        position: const Duration(seconds: 3, milliseconds: 980),
+        duration: const Duration(seconds: 4),
+        rate: 1.0,
+        onIgnite: () => fires++,
+      );
+      expect(normal.isArmed, isFalse);
+      expect(fires, 0);
+
+      final SeamlessPreRollScheduler disabled = SeamlessPreRollScheduler(
+        now: tester.binding.clock.now,
+        enabled: false,
+      );
+      disabled.update(
+        eligible: true,
+        position: const Duration(seconds: 59, milliseconds: 980),
+        duration: const Duration(seconds: 60),
+        rate: 1.0,
+        onIgnite: () => fires++,
+      );
+      expect(disabled.isArmed, isFalse);
+      expect(fires, 0);
+    });
+  });
+
+  group('HandoffGate', () {
+    testWidgets('等到首次进度推进时立即 commit，且超时不会重复触发', (
+      WidgetTester tester,
+    ) async {
+      final FakePlatformPlayer fake = FakePlatformPlayer();
+      final Player player = Player(platformPlayer: fake);
+      int commits = 0;
+
+      final HandoffGate gate = HandoffGate(
+        timeout: const Duration(milliseconds: 100),
+      );
+      gate.start(player: player, onCommit: () => commits++);
+      expect(commits, 0);
+      expect(gate.isPending, isTrue);
+
+      // position 仍为 0 时不放行。
+      fake.tickPosition(Duration.zero);
+      await tester.pump();
+      expect(commits, 0);
+
+      // 首次推进到 16ms 立即放行。
+      fake.tickPosition(const Duration(milliseconds: 16));
+      await tester.pump();
+      expect(commits, 1);
+      expect(gate.isCommitted, isTrue);
+
+      // 超时到期也不重复提交。
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(commits, 1);
+      await player.dispose();
+    });
+
+    testWidgets('迟迟没有进度推进时按硬超时兜底放行', (WidgetTester tester) async {
+      final FakePlatformPlayer fake = FakePlatformPlayer();
+      final Player player = Player(platformPlayer: fake);
+      int commits = 0;
+
+      final HandoffGate gate = HandoffGate(
+        timeout: const Duration(milliseconds: 100),
+      );
+      gate.start(player: player, onCommit: () => commits++);
+      await tester.pump(const Duration(milliseconds: 99));
+      expect(commits, 0);
+
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(commits, 1);
+      await player.dispose();
+    });
+
+    testWidgets('cancel 后无论是进度推进还是超时都不再 commit', (
+      WidgetTester tester,
+    ) async {
+      final FakePlatformPlayer fake = FakePlatformPlayer();
+      final Player player = Player(platformPlayer: fake);
+      int commits = 0;
+
+      final HandoffGate gate = HandoffGate(
+        timeout: const Duration(milliseconds: 100),
+      );
+      gate.start(player: player, onCommit: () => commits++);
+      gate.cancel();
+
+      fake.tickPosition(const Duration(milliseconds: 30));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(commits, 0);
+      await player.dispose();
+    });
+    testWidgets('requireDelta=true 时非零首帧 PTS 不会误放行，直到产生真实增量推进', (
+      WidgetTester tester,
+    ) async {
+      final FakePlatformPlayer fake = FakePlatformPlayer();
+      final Player player = Player(platformPlayer: fake);
+      int commits = 0;
+
+      // 模拟预热回零后首帧 PTS 为 12ms 的常见 MP4 情况。
+      fake.tickPosition(const Duration(milliseconds: 12));
+      await tester.pump();
+
+      final HandoffGate gate = HandoffGate(
+        timeout: const Duration(milliseconds: 100),
+      );
+      gate.start(
+        player: player,
+        requireDelta: true,
+        onCommit: () => commits++,
+      );
+      expect(commits, 0, reason: '不得因回零后的非零首帧 PTS 提前放行');
+
+      // 相同位置重复上报仍不放行。
+      fake.tickPosition(const Duration(milliseconds: 12));
+      await tester.pump();
+      expect(commits, 0);
+
+      // 真正推进到第 1 帧（28ms > 12ms）后立即放行。
+      fake.tickPosition(const Duration(milliseconds: 28));
+      await tester.pump();
+      expect(commits, 1);
+      await player.dispose();
+    });
+  });
+
+  group('桌面提前预加载与主动静音预热', () {
+    test('shouldStartDesktopPreload 覆盖提前预加载、片尾拖动与开关回退', () {
+      bool eval({
+        required Duration position,
+        Duration duration = const Duration(seconds: 90),
+        bool hasPrefetched = true,
+        bool eager = true,
+      }) => shouldStartDesktopPreload(
+        enabled: true,
+        alreadyPreloaded: false,
+        preloading: false,
+        miniPlayer: false,
+        switchingQuality: false,
+        loading: false,
+        failedThisEpisode: false,
+        autoAdvanceExpected: true,
+        hasPrefetchedNext: hasPrefetched,
+        position: position,
+        duration: duration,
+        lead: const Duration(seconds: 30),
+        eagerEnabled: eager,
+      );
+
+      // 刚开播 500ms：避开首秒缓冲竞争，暂不提前预加载。
+      expect(eval(position: const Duration(milliseconds: 500)), isFalse);
+      // 播满 1s 且已有预解析结果：立即提前预加载（即使距片尾还有 89s）。
+      expect(eval(position: const Duration(seconds: 1)), isTrue);
+      // 没有预解析结果且不在片尾窗口内：不提前消耗解析额度。
+      expect(
+        eval(position: const Duration(seconds: 10), hasPrefetched: false),
+        isFalse,
+      );
+      // 进入片尾窗口（哪怕距片尾仅 400ms）：仍允许补发预加载。
+      expect(
+        eval(
+          position: const Duration(seconds: 89, milliseconds: 600),
+          hasPrefetched: false,
+        ),
+        isTrue,
+      );
+      // 距片尾不足 250ms：来不及建流，放弃。
+      expect(
+        eval(position: const Duration(seconds: 89, milliseconds: 800)),
+        isFalse,
+      );
+      // 关掉提前预加载开关时退回片尾 30s 窗口。
+      expect(
+        eval(position: const Duration(seconds: 10), eager: false),
+        isFalse,
+      );
+      expect(
+        eval(position: const Duration(seconds: 65), eager: false),
+        isTrue,
+      );
+    });
+
+    testWidgets('warmUpDesktopPreloadPlayer 完成静音短跑、精确回零并维持 audio-stream-silence', (
+      WidgetTester tester,
+    ) async {
+      final FakePlatformPlayer fake = FakePlatformPlayer();
+      final Player player = Player(platformPlayer: fake);
+      await player.open(Media('https://example.com/ep2.mp4'), play: false);
+      final List<(String, String)> props = <(String, String)>[];
+
+      final Future<bool> warmFuture = warmUpDesktopPreloadPlayer(
+        player: player,
+        isCancelled: () => false,
+        setProperty: (Player _, String key, String value) async {
+          props.add((key, value));
+        },
+      );
+
+      await tester.pump();
+      expect(props, contains(('hr-seek', 'yes')));
+      expect(props, contains(('audio-stream-silence', 'yes')));
+      expect(fake.calls, contains('play'));
+
+      // 模拟拉热阶段推进 150ms（超过 120ms 目标）。
+      fake.tickPosition(const Duration(milliseconds: 150));
+      await tester.pump();
+      await tester.pump();
+
+      final bool warmed = await warmFuture;
+      expect(warmed, isTrue);
+      expect(fake.calls, contains('pause'));
+      expect(fake.calls, contains('seek:${Duration.zero}'));
+      expect(
+        props.where(((String, String) p) => p.$1 == 'audio-stream-silence').last,
+        ('audio-stream-silence', 'yes'),
+        reason: '预热完成后维持 audio-stream-silence=yes 保持 WASAPI 热待机',
+      );
+      await player.dispose();
+    });
+
+    testWidgets('warmUpDesktopPreloadPlayer 中途取消立即静音暂停并关闭 audio-stream-silence', (
+      WidgetTester tester,
+    ) async {
+      final FakePlatformPlayer fake = FakePlatformPlayer();
+      final Player player = Player(platformPlayer: fake);
+      await player.open(Media('https://example.com/ep2.mp4'), play: false);
+      final List<(String, String)> props = <(String, String)>[];
+      bool cancelled = false;
+
+      final Future<bool> warmFuture = warmUpDesktopPreloadPlayer(
+        player: player,
+        isCancelled: () => cancelled,
+        setProperty: (Player _, String key, String value) async {
+          props.add((key, value));
+        },
+      );
+
+      await tester.pump();
+      cancelled = true;
+      fake.tickPosition(const Duration(milliseconds: 30));
+      await tester.pump();
+      await tester.pump();
+
+      final bool warmed = await warmFuture;
+      expect(warmed, isFalse);
+      expect(fake.calls, contains('pause'));
+      expect(
+        props.last,
+        ('audio-stream-silence', 'no'),
+        reason: '取消预热后必须关掉 audio-stream-silence 避免残留音频会话',
+      );
+      await player.dispose();
+    });
+  });
+
+  group('fast* 无锁辅助指令', () {
+    test('在 FakePlatformPlayer 上正确透传开流、定位、音量、倍速、播停指令', () async {
+      final FakePlatformPlayer fake = FakePlatformPlayer();
+      final Player player = Player(platformPlayer: fake);
+      await fastOpen(player, Media('https://example.com/a.mp4'), play: false);
+      await fastSetVolume(player, 80);
+      await fastSetRate(player, 1.5);
+      await fastPlay(player);
+      await fastSeek(player, const Duration(milliseconds: 500));
+      await fastPause(player);
+      await fastStop(player);
+      expect(fake.calls, <String>[
+        'open:https://example.com/a.mp4',
+        'volume:80.0',
+        'rate:1.5',
+        'play',
+        'seek:0:00:00.500000',
+        'pause',
+        'stop',
+      ]);
+      await player.dispose();
+    });
+  });
+
+  group('SuperResolutionRuntime 预加载预挂载与热复用', () {
+    Future<void> runWindows(Future<void> Function() body) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+      try {
+        await body();
+      } finally {
+        debugDefaultTargetPlatformOverride = null;
+      }
+    }
+
+    test('快着色器 Anime4K：预加载期已挂载，提升后跳过重复着色器下发与 setSize', () async {
+      await runWindows(() async {
+        final _TestBridge mainBridge = _TestBridge();
+        final _TestBridge preloadBridge = _TestBridge();
+        final FakePlatformPlayer mainFake = FakePlatformPlayer();
+        final FakePlatformPlayer preloadFake = FakePlatformPlayer();
+        final Player mainPlayer = Player(platformPlayer: mainFake);
+        final Player preloadPlayer = Player(platformPlayer: preloadFake);
+        final List<(int?, int?)> sizeCalls = <(int?, int?)>[];
+        final _UnusedPrecompileBackend backend = _UnusedPrecompileBackend();
+
+        final SuperResolutionRuntime runtime = SuperResolutionRuntime(
+          bridgeFactory: (Player p) =>
+              identical(p, mainPlayer) ? mainBridge : preloadBridge,
+          shaderPreparer: (_) async => r'C:\shaders',
+          shaderCacheDirProvider: () async => 'C:/cache',
+          shaderCacheWarmChecker: (
+            String cacheDir,
+            SuperResolutionMode mode,
+            SuperResolutionTier tier,
+            List<String> names,
+            String dir, {
+            int? width,
+            int? height,
+            String? hwdec,
+          }) async => true,
+          textureSizeSetter: (VideoController? _, int? w, int? h) async {
+            sizeCalls.add((w, h));
+          },
+          precompileBackend: backend,
+        );
+
+        runtime.attachPlayer(
+          mainPlayer,
+          null,
+          mode: SuperResolutionMode.anime4k,
+          tier: SuperResolutionTier.performance,
+        );
+        final PreloadSuperResolutionState? preapplied = await runtime
+            .prewarmPreloadPlayer(
+              player: preloadPlayer,
+              videoController: null,
+              mode: SuperResolutionMode.anime4k,
+              tier: SuperResolutionTier.performance,
+            );
+        expect(preapplied, isNotNull);
+        expect(preapplied!.textureSize, (width: 2560, height: 1440));
+        expect(preloadBridge.props['glsl-shaders'], contains('Anime4K'));
+        final int preloadCmdsBeforePromote = preloadBridge.commands.length;
+        final int sizeCallsBeforePromote = sizeCalls.length;
+
+        // 提升时传入 preapplied：直接热接管，不重复发 glsl-shaders 或 setSize。
+        runtime.attachPlayer(
+          preloadPlayer,
+          null,
+          mode: SuperResolutionMode.anime4k,
+          tier: SuperResolutionTier.performance,
+          expectPlaying: true,
+          allowAutoPause: false,
+          preapplied: preapplied,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        expect(preloadBridge.commands.length, preloadCmdsBeforePromote);
+        expect(sizeCalls.length, sizeCallsBeforePromote);
+        expect(backend.calls, 0);
+
+        runtime.dispose();
+        await mainPlayer.dispose();
+        await preloadPlayer.dispose();
+      });
+    });
+
+    test('冷缓存 ArtCNN 不在预加载期阻塞下发，直接返回 null 交由提升后后台编译', () async {
+      await runWindows(() async {
+        final _TestBridge preloadBridge = _TestBridge();
+        final FakePlatformPlayer preloadFake = FakePlatformPlayer();
+        final Player preloadPlayer = Player(platformPlayer: preloadFake);
+        final _UnusedPrecompileBackend backend = _UnusedPrecompileBackend();
+
+        final SuperResolutionRuntime runtime = SuperResolutionRuntime(
+          bridgeFactory: (_) => preloadBridge,
+          shaderPreparer: (_) async => r'C:\shaders',
+          shaderCacheDirProvider: () async => 'C:/cache',
+          shaderCacheWarmChecker: (
+            String cacheDir,
+            SuperResolutionMode mode,
+            SuperResolutionTier tier,
+            List<String> names,
+            String dir, {
+            int? width,
+            int? height,
+            String? hwdec,
+          }) async => false,
+          textureSizeSetter: (_, _, _) async {},
+          precompileBackend: backend,
+        );
+
+        final PreloadSuperResolutionState? preapplied = await runtime
+            .prewarmPreloadPlayer(
+              player: preloadPlayer,
+              videoController: null,
+              mode: SuperResolutionMode.artCnn,
+              tier: SuperResolutionTier.performance,
+            );
+        expect(preapplied, isNull);
+        expect(preloadBridge.commands, isEmpty);
+        expect(backend.calls, 0);
+
+        runtime.dispose();
+        await preloadPlayer.dispose();
+      });
+    });
+
+    test('预加载后用户在提升前关闭超分：attachPlayer 清理预挂载的着色器与纹理尺寸', () async {
+      await runWindows(() async {
+        final _TestBridge preloadBridge = _TestBridge();
+        final FakePlatformPlayer preloadFake = FakePlatformPlayer();
+        final Player preloadPlayer = Player(platformPlayer: preloadFake);
+        final List<(int?, int?)> sizeCalls = <(int?, int?)>[];
+
+        final SuperResolutionRuntime runtime = SuperResolutionRuntime(
+          bridgeFactory: (_) => preloadBridge,
+          shaderPreparer: (_) async => r'C:\shaders',
+          shaderCacheDirProvider: () async => 'C:/cache',
+          textureSizeSetter: (_, int? w, int? h) async {
+            sizeCalls.add((w, h));
+          },
+          precompileBackend: _UnusedPrecompileBackend(),
+        );
+
+        final PreloadSuperResolutionState? preapplied = await runtime
+            .prewarmPreloadPlayer(
+              player: preloadPlayer,
+              videoController: null,
+              mode: SuperResolutionMode.anime4k,
+              tier: SuperResolutionTier.performance,
+            );
+        expect(preapplied, isNotNull);
+        expect(sizeCalls.last, (2560, 1440));
+
+        // 提升时用户已经把超分关掉了：必须清空预挂载的着色器并还原纹理尺寸。
+        runtime.attachPlayer(
+          preloadPlayer,
+          null,
+          mode: SuperResolutionMode.off,
+          tier: SuperResolutionTier.performance,
+          expectPlaying: true,
+          allowAutoPause: false,
+          preapplied: preapplied,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        expect(preloadBridge.props['glsl-shaders'], isEmpty);
+        expect(sizeCalls.last, (null, null));
+
+        runtime.dispose();
+        await preloadPlayer.dispose();
+      });
+    });
+
+    test('clearPreloadPlayer 清理复用槽位残留超分滤镜、着色器与纹理尺寸', () async {
+      await runWindows(() async {
+        final _TestBridge slotBridge = _TestBridge();
+        final FakePlatformPlayer slotFake = FakePlatformPlayer();
+        final Player slotPlayer = Player(platformPlayer: slotFake);
+        final List<(int?, int?)> sizeCalls = <(int?, int?)>[];
+
+        final SuperResolutionRuntime runtime = SuperResolutionRuntime(
+          bridgeFactory: (_) => slotBridge,
+          shaderPreparer: (_) async => r'C:\shaders',
+          shaderCacheDirProvider: () async => 'C:/cache',
+          textureSizeSetter: (_, int? w, int? h) async {
+            sizeCalls.add((w, h));
+          },
+          precompileBackend: _UnusedPrecompileBackend(),
+        );
+
+        await runtime.prewarmPreloadPlayer(
+          player: slotPlayer,
+          videoController: null,
+          mode: SuperResolutionMode.anime4k,
+          tier: SuperResolutionTier.performance,
+        );
+        expect(slotBridge.props['glsl-shaders'], contains('Anime4K'));
+
+        await runtime.clearPreloadPlayer(
+          player: slotPlayer,
+          videoController: null,
+        );
+        expect(slotBridge.props['glsl-shaders'], isEmpty);
+        expect(sizeCalls.last, (null, null));
+
+        runtime.dispose();
+        await slotPlayer.dispose();
+      });
+    });
+  });
+}

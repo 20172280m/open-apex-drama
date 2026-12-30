@@ -936,9 +936,176 @@ class SuperResolutionRuntime {
     );
   }
 
+  /// 在预加载播放器上提前挂载当前超分配置（硬件 VPP、快着色器或热缓存 GLSL）。
+  ///
+  /// 与主播放器状态机完全隔离：不修改 `_generation` / `_appliedMode`，不触发
+  /// 后台编译（冷缓存直接返回 null，留给提升后走非阻塞后台编译），失败时
+  /// 静默清理并返回 null，不打断预加载与主播放。
+  Future<PreloadSuperResolutionState?> prewarmPreloadPlayer({
+    required Player player,
+    required VideoController? videoController,
+    required SuperResolutionMode mode,
+    required SuperResolutionTier tier,
+  }) async {
+    if (_disposed || !_supported || mode == SuperResolutionMode.off) {
+      return null;
+    }
+    if (!superResolutionModeSupportedForPlatform(defaultTargetPlatform, mode)) {
+      return null;
+    }
+    final SuperResolutionMpvBridge? bridge = _bridgeFactory(player);
+    if (bridge == null) return null;
+    try {
+      await bridge.waitReady();
+      if (_disposed) return null;
+      if (mode.isHardware) {
+        await _cleanPreloadMpv(bridge, videoController);
+        if (_disposed) return null;
+        final String? filter = buildD3d11VppFilter(mode, tier);
+        if (filter == null) return null;
+        await bridge.command(<String>[
+          'no-osd',
+          'vf',
+          'append',
+          '@$_filterLabel:$filter',
+        ]);
+        if (_disposed) return null;
+        final String vf = await bridge.getProperty('vf');
+        if (!vf.contains('d3d11vpp')) {
+          await _removeVppFilter(bridge);
+          return null;
+        }
+        return PreloadSuperResolutionState._(
+          null,
+          mode: mode,
+          tier: tier,
+        );
+      }
+
+      final List<String> names = shaderAssetNamesFor(mode, tier);
+      final String directory = await _shaderPreparer(names);
+      if (_disposed || directory.trim().isEmpty || names.isEmpty) {
+        return null;
+      }
+      final String cacheDir = await _resolveShaderCacheDir(mode, tier);
+      if (_disposed) return null;
+      final ({bool known, ({int width, int height})? size}) resolvedSize =
+          await _resolveGlslTextureSize(player, bridge);
+      if (_disposed || !resolvedSize.known) return null;
+      final ({int width, int height})? targetSize = resolvedSize.size;
+
+      if (_shouldBackgroundCompile(mode)) {
+        if (targetSize == null || cacheDir.isEmpty) {
+          return null;
+        }
+        final bool warm = await _shaderCacheWarmChecker(
+          cacheDir,
+          mode,
+          tier,
+          names,
+          directory,
+          width: targetSize.width,
+          height: targetSize.height,
+          hwdec: _hwdecOption,
+        );
+        if (_disposed || !warm) {
+          // 冷缓存不阻塞预加载，提升后再走正常的后台编译流程。
+          return null;
+        }
+      }
+
+      await _removeVppFilter(bridge);
+      if (_disposed) return null;
+      await _ensureShaderCache(bridge, cacheDir);
+      if (_disposed) return null;
+      await bridge.command(<String>[
+        'no-osd',
+        'change-list',
+        'glsl-shaders',
+        'set',
+        buildWindowsShaderList(directory, names),
+      ]);
+      if (_disposed) return null;
+      final String loaded = await bridge.getProperty('glsl-shaders');
+      if (!names.every(loaded.contains)) {
+        await _cleanPreloadMpv(bridge, videoController);
+        return null;
+      }
+      await _textureSizeSetter(
+        videoController,
+        targetSize?.width,
+        targetSize?.height,
+      );
+      if (_disposed) return null;
+      final _GlslMarkerContext? markerContext =
+          cacheDir.isNotEmpty && targetSize != null
+          ? _GlslMarkerContext(
+              cacheDir: cacheDir,
+              mode: mode,
+              tier: tier,
+              names: List<String>.unmodifiable(names),
+              directory: directory,
+              width: targetSize.width,
+              height: targetSize.height,
+              hwdec: _hwdecOption,
+            )
+          : null;
+      return PreloadSuperResolutionState._(
+        markerContext,
+        mode: mode,
+        tier: tier,
+        textureSize: targetSize,
+      );
+    } catch (_) {
+      try {
+        await _cleanPreloadMpv(bridge, videoController);
+      } catch (_) {}
+      return null;
+    }
+  }
+
+  /// 清理复用预加载槽位上残留的旧超分滤镜、着色器与纹理尺寸覆盖，
+  /// 不触碰主播放器状态机（供 Ping-Pong 复用池在关闭超分或切模式前调用）。
+  Future<void> clearPreloadPlayer({
+    required Player player,
+    required VideoController? videoController,
+  }) async {
+    if (_disposed || !_supported) return;
+    final SuperResolutionMpvBridge? bridge = _bridgeFactory(player);
+    if (bridge == null) return;
+    try {
+      await bridge.waitReady();
+      if (_disposed) return;
+      await _cleanPreloadMpv(bridge, videoController);
+    } catch (_) {}
+  }
+
+  Future<void> _cleanPreloadMpv(
+    SuperResolutionMpvBridge bridge,
+    VideoController? controller,
+  ) async {
+    await _removeVppFilter(bridge);
+    try {
+      await bridge.command(const <String>[
+        'no-osd',
+        'change-list',
+        'glsl-shaders',
+        'clr',
+        '',
+      ]);
+    } catch (_) {}
+    try {
+      await _textureSizeSetter(controller, null, null);
+    } catch (_) {}
+  }
+
   /// 绑定当前主播放器。首次挂载发生在 `player.open` 之前，GLSL 需等首个有效
   /// `videoParams` 到达后再下发，否则算不出 2× FBO 尺寸，放大 pass 的 `WHEN`
   /// 条件不会触发；已有尺寸或硬件 VPP 模式立即下发。
+  ///
+  /// 若该播放器已在预加载阶段通过 [prewarmPreloadPlayer] 提前应用了相同的
+  /// [mode] 与 [tier]，传入 [preapplied] 即可直接接管运行时监听并跳过重复
+  /// 下发着色器与 `setSize`，消除换集瞬间的 D3D11 纹理重建。
   void attachPlayer(
     Player player,
     VideoController? videoController, {
@@ -946,6 +1113,7 @@ class SuperResolutionRuntime {
     required SuperResolutionTier tier,
     bool? expectPlaying,
     bool allowAutoPause = true,
+    PreloadSuperResolutionState? preapplied,
   }) {
     if (_disposed || !_supported) return;
     _generation++;
@@ -960,14 +1128,14 @@ class SuperResolutionRuntime {
     _logSub = null;
     _videoParamsSub = null;
     _pendingApplySub = null;
-    _lastTextureSize = null;
+    _lastTextureSize = preapplied?.textureSize;
     _player = player;
     _videoController = videoController;
     _requestedMode = mode;
     _requestedTier = tier;
     _appliedMode = SuperResolutionMode.off;
     _appliedTier = tier;
-    _textureOverridden = false;
+    _textureOverridden = preapplied?.textureSize != null;
     _appliedGlslMarkerContext = null;
     final bool expect = expectPlaying ?? player.state.playing;
     if (_bridgeFactory(player) == null) return;
@@ -983,7 +1151,30 @@ class SuperResolutionRuntime {
       _syncTextureSize(p.dw, p.dh, p.rotate ?? 0);
     });
 
-    if (mode == SuperResolutionMode.off) return;
+    if (preapplied != null &&
+        mode != SuperResolutionMode.off &&
+        preapplied.matches(mode, tier)) {
+      _appliedMode = mode;
+      _appliedTier = tier;
+      _appliedGlslMarkerContext = preapplied._markerContext;
+      return;
+    }
+
+    if (mode == SuperResolutionMode.off) {
+      if (preapplied != null) {
+        unawaited(
+          apply(
+            player: player,
+            videoController: videoController,
+            mode: SuperResolutionMode.off,
+            tier: tier,
+            expectPlaying: expect,
+            allowAutoPause: false,
+          ),
+        );
+      }
+      return;
+    }
     final bool hasSizeNow =
         (player.state.videoParams.dw ?? 0) > 0 &&
         (player.state.videoParams.dh ?? 0) > 0;
@@ -2001,6 +2192,25 @@ class _PendingBackgroundCompile {
   final bool expectPlaying;
   final bool allowAutoPause;
   final Set<String> previousCacheFiles;
+}
+
+/// 预加载播放器提前应用完成的超分快照：供提升为主播放器时直接复用，
+/// 跳过重复下发着色器与 `setSize`（避免换集瞬间重建 D3D11 纹理）。
+class PreloadSuperResolutionState {
+  const PreloadSuperResolutionState._(
+    this._markerContext, {
+    required this.mode,
+    required this.tier,
+    this.textureSize,
+  });
+
+  final SuperResolutionMode mode;
+  final SuperResolutionTier tier;
+  final ({int width, int height})? textureSize;
+  final _GlslMarkerContext? _markerContext;
+
+  bool matches(SuperResolutionMode targetMode, SuperResolutionTier targetTier) =>
+      mode == targetMode && tier == targetTier;
 }
 
 class _GlslMarkerContext {
