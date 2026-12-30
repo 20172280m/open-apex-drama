@@ -380,10 +380,10 @@ void main() {
 
   /// 操作栏压在画面上（与内屏全屏同一种）：画面用满 [picture]，操作栏
   /// 贴着它的右端（全屏时让开右侧 [safeRight] 宽的竖栏）、上下居中，
-  /// 竖栏里什么都不画；四项都在，不压顶栏和底部控制行。
+  /// 竖栏里什么都不画；五项都在，不压顶栏和底部控制行。
   ///
-  /// [centered] 为 false：高度不够居中摆时（外屏横向 + 大字号），只要求
-  /// 夹在顶栏与底部控制行之间。
+  /// [centered] 为 false：高度不够居中摆时（外屏横向），只要求夹在顶栏与
+  /// 底部控制行之间。
   void expectRailOnPicture(
     WidgetTester tester, {
     required Rect picture,
@@ -412,7 +412,7 @@ void main() {
       );
     }
     final List<Rect> items = railRects(tester);
-    expect(items, hasLength(4), reason: reason);
+    expect(items, hasLength(5), reason: reason);
     for (final Rect r in items) {
       expect(box.expandToInclude(r), box, reason: '$reason：条目 $r 越出操作栏');
     }
@@ -437,12 +437,16 @@ void main() {
     }
   }
 
-  /// 操作栏在竖栏里（没全屏、也没有面板的竖栏姿态）：贴底排，四项都在
+  /// 操作栏在竖栏里（没全屏、也没有面板的竖栏姿态）：贴底排，五项都在
   /// 竖栏那一条里，画面不进竖栏。
+  ///
+  /// [slots]：竖栏里摆出来的格数。外屏横向只放得下四格，末尾一格是
+  /// 「更多」，收着后两项。
   void expectRailInStrip(
     WidgetTester tester,
     Size window, {
     required String reason,
+    int slots = 5,
   }) {
     expect(stripRail, findsOneWidget, reason: reason);
     expect(overlayRail, findsNothing, reason: '$reason：画面上不再有操作栏');
@@ -459,7 +463,12 @@ void main() {
       reason: '$reason：画面不进竖栏',
     );
     final List<Rect> items = railRects(tester);
-    expect(items, hasLength(4), reason: reason);
+    expect(items, hasLength(slots), reason: reason);
+    expect(
+      find.byTooltip('更多'),
+      slots < 5 ? findsOneWidget : findsNothing,
+      reason: reason,
+    );
     for (final Rect r in items) {
       expect(box.expandToInclude(r), box, reason: reason);
     }
@@ -519,7 +528,13 @@ void main() {
         );
         // 操作栏与内屏全屏时同一种：压在画面上、右端、上下居中。
         expectRailOnPicture(tester, picture: stage, reason: name);
-        expect(labels(tester), <String>['弹幕开|', '设置|播放设置', '收藏|', '分享|']);
+        expect(labels(tester), <String>[
+          '弹幕开|',
+          '设置|播放设置',
+          '收藏|',
+          '评论|查看评论',
+          '分享|',
+        ]);
         expect(find.descendant(of: panel, matching: overlayRail), findsNothing);
         // 顶栏、底部控制行用满窗格的宽度。
         expect(
@@ -1192,7 +1207,7 @@ void main() {
   });
 
   group('操作栏压在画面上', () {
-    testWidgets('四项在分栏、收起、全屏里点了都生效，状态是同一份', (WidgetTester tester) async {
+    testWidgets('各项在分栏、收起、全屏里点了都生效，状态是同一份', (WidgetTester tester) async {
       await pumpPlayer(tester, _innerLandscape);
       await setFold(tester, HingeStatus.fullyOpen, _innerLandscape);
       await videoSize(tester, 1920, 1080);
@@ -1215,7 +1230,13 @@ void main() {
       expect(inRail('分享'), findsOneWidget);
       await toggleFullscreen(tester);
       await showControls(tester, const Offset(150, 330));
-      expect(labels(tester), <String>['弹幕关|', '设置|播放设置', '已收藏|', '分享|']);
+      expect(labels(tester), <String>[
+        '弹幕关|',
+        '设置|播放设置',
+        '已收藏|',
+        '评论|查看评论',
+        '分享|',
+      ]);
       await toggleFullscreen(tester);
       await showControls(tester, const Offset(150, 330));
       await tester.tap(find.byTooltip('选集').hitTestable());
@@ -1363,7 +1384,12 @@ void main() {
           await videoSize(tester, w, h);
           final State<Video> state = tester.state(video);
           await showControls(tester, const Offset(200, 200));
-          expectRailInStrip(tester, _outerLandscape, reason: '未全屏 $w x $h');
+          expectRailInStrip(
+            tester,
+            _outerLandscape,
+            slots: 4,
+            reason: '未全屏 $w x $h',
+          );
           await toggleFullscreen(tester);
           await showControls(tester, const Offset(200, 200));
           expect(tester.takeException(), isNull, reason: '全屏 $w x $h');
@@ -1372,7 +1398,9 @@ void main() {
             tester,
             picture: const Rect.fromLTWH(0, 0, 678, 466),
             safeRight: _strip,
-            centered: scale == 1.0,
+            // 五项带文字的一列比「居中」能给的高度高，收进顶栏与底部
+            // 控制行之间的空当；字号放大后只留图标。
+            centered: false,
             reason: '外屏全屏 x$scale $w x $h',
           );
           // 顶栏、底部控制行还在安全区里：外屏的摄像头就在竖栏那一条。
@@ -1391,7 +1419,7 @@ void main() {
             ),
             reason: '不压进度条',
           );
-          expect(labels(tester), hasLength(4));
+          expect(labels(tester), hasLength(5));
           await toggleFullscreen(tester);
           expect(tester.state(video), same(state));
           expect(tester.getRect(video).right, 678 - _strip);
@@ -1458,7 +1486,7 @@ void main() {
         tester.getRect(overlayRail).right,
         lessThanOrEqualTo(466 - _strip),
       );
-      expect(labels(tester), hasLength(4));
+      expect(labels(tester), hasLength(5));
       await close(tester);
     });
   });

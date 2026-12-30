@@ -59,6 +59,7 @@ import '../widgets/duo_layout.dart';
 import '../widgets/app_icon_button.dart';
 import '../widgets/edge_swipe_back.dart';
 import '../widgets/player_action_rail.dart';
+import '../widgets/episode_comments_sheet.dart';
 import '../widgets/player_actions_sheet.dart';
 import '../widgets/player_info_panel.dart';
 import '../widgets/player_rail_band.dart';
@@ -358,6 +359,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 这段异步窗口里页面没有任何反馈，用户会连点；没有这把锁，每次点击都会在
   /// 请求返回后各开一层弹窗，最后叠成一摞。
   bool _episodesSheetOpen = false;
+  bool _commentsSheetOpen = false;
 
   /// 当前播放的那一季对应的剧；切季时整体替换（进度/收藏都按 seriesId 记账）。
   late Drama _activeDrama = widget.drama;
@@ -3768,7 +3770,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         },
         onPointerUp: release,
         onPointerCancel: release,
-        child: PlayerStripRail(items: _railItems(compact: compact)),
+        child: PlayerStripRail(
+          items: _railItems(compact: compact),
+          reserve: DuoStrip.growthOf(context, pose),
+        ),
       ),
     );
   }
@@ -3939,6 +3944,30 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     _applyRate(picked);
+  }
+
+  /// 评论面板：展示当前分集评论并支持一键切到整剧剧评，幂等防连点叠层。
+  Future<void> _showCommentsSheet() async {
+    if (_commentsSheetOpen) {
+      return;
+    }
+    _commentsSheetOpen = true;
+    _cancelControlsHide();
+    try {
+      await _showPlayerSheet<void>(
+        builder: (BuildContext _) => EpisodeCommentsSheet(
+          seriesId: _seriesId,
+          episodeId: _currentEpisodeId,
+          episodeNumber: _episode,
+          dramaTitle: _activeDrama.title,
+        ),
+      );
+    } finally {
+      _commentsSheetOpen = false;
+      if (mounted) {
+        _scheduleControlsHide();
+      }
+    }
   }
 
   /// 倍速即时生效并记住：状态记在 [_rate]，切集 / 切清晰度后由 _boot 保持，
@@ -5491,10 +5520,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// iPhone Duo 上各姿态同一组、同一顺序（HIG：功能不随姿态增减，控件
   /// 相对位置不变）：设置一律开「播放设置」（弹幕设置在它里面），分享
   /// 一律保留，放不下时由竖栏收进「更多」。
+  ///
+  /// 评论：手机竖屏紧跟弹幕开关，其余平台排在设置之后。Duo 上排在收藏
+  /// 之后——外屏横向的竖栏只放得下四格，末尾两项进「更多」；收藏是带状态
+  /// 的开关，留在外面，评论与分享都是点开一层面板，收进菜单不丢信息。
   List<PlayerRailItem> _railItems({required bool compact}) {
     final bool favorited = ref.watch(isFavoriteProvider(_seriesId));
     final bool duo = _isDuo;
-    return <PlayerRailItem>[
+    final List<PlayerRailItem> items = <PlayerRailItem>[
       PlayerRailItem(
         icon: _danmakuOn
             ? Icons.subtitles_rounded
@@ -5524,7 +5557,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         label: favorited ? '已收藏' : '收藏',
         onTap: _toggleFavorite,
         iconColor: favorited ? const Color(0xFFFFC94D) : null,
-        gapBefore: 18,
+        gapBefore: compact || duo ? 18 : 16,
       ),
       if (!compact || duo)
         PlayerRailItem(
@@ -5541,6 +5574,25 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           gapBefore: 20,
         ),
     ];
+    items.insert(
+      duo
+          ? 3
+          : compact
+          ? 1
+          : 2,
+      PlayerRailItem(
+        icon: Icons.chat_bubble_outline_rounded,
+        label: '评论',
+        tooltip: '查看评论',
+        onTap: _showCommentsSheet,
+        gapBefore: duo
+            ? 18
+            : compact
+            ? 10
+            : 16,
+      ),
+    );
+    return items;
   }
 
   /// 收藏切换：带上当前集与播放进度，收藏列表可显示「看到第 N 集」。

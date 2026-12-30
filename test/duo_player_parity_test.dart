@@ -544,6 +544,7 @@ void main() {
       '弹幕开关': <String>['弹幕'],
       '弹幕设置': <String>['弹幕设置'],
       '收藏': <String>['收藏'],
+      '评论': <String>['查看评论'],
       '分享': <String>['分享'],
       '播放设置': <String>['播放设置'],
       '自动播放': <String>['自动播放'],
@@ -683,7 +684,7 @@ void main() {
   testWidgets('操作栏条目与顺序一致', (WidgetTester tester) async {
     expectSame(
       await run(tester, '操作栏', rail, poses: _entryPoses),
-      '弹幕 / 播放设置 / 收藏 / 分享',
+      '弹幕 / 播放设置 / 收藏 / 查看评论 / 分享',
     );
   });
 

@@ -16,6 +16,7 @@ import 'package:apexduanju/services/dlna/dlna_device.dart';
 import 'package:apexduanju/theme/app_theme.dart';
 import 'package:apexduanju/widgets/cast_control_sheet.dart';
 import 'package:apexduanju/widgets/cast_device_sheet.dart';
+import 'package:apexduanju/widgets/episode_comments_sheet.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -155,6 +156,7 @@ void main() {
             MockPlaybackRepository(),
           ),
           rankRepositoryProvider.overrideWithValue(MockRankRepository()),
+          commentRepositoryProvider.overrideWithValue(MockCommentRepository()),
         ],
         child: app(
           PlayerScreen(drama: mockHero, environment: const _VideoEnvironment()),
@@ -386,6 +388,30 @@ void main() {
       await setFold(tester, HingeStatus.partiallyOpen);
       await open(tester, find.byTooltip('定时关闭'));
       expectBelowCrease(sheet(tester));
+      await close(tester);
+    });
+
+    testWidgets('评论：面板限在下半屏，页签与列表都在里面', (WidgetTester tester) async {
+      await pumpPlayer(tester, _innerPortrait);
+      await setFold(tester, HingeStatus.partiallyOpen);
+      await open(tester, find.byTooltip('查看评论'));
+      expect(find.byType(EpisodeCommentsSheet), findsOneWidget);
+      expectBelowCrease(sheet(tester), minHeight: 320);
+      for (final String tab in <String>['本集评论', '整剧剧评']) {
+        final Rect r = tester.getRect(find.text(tab).hitTestable());
+        expect(r.top, greaterThan(sheet(tester).top), reason: tab);
+      }
+      // 列表吃掉页签以下的高度，自己滚动，不把面板顶过折痕。
+      final Rect list = tester.getRect(
+        find
+            .descendant(
+              of: find.byType(EpisodeCommentsSheet),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
+      expect(list.top, greaterThan(_creaseBottom));
+      expect(list.bottom, lessThanOrEqualTo(951 - 34));
       await close(tester);
     });
   });

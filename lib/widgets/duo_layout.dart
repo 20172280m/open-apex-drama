@@ -15,6 +15,9 @@ import 'app_icon_button.dart';
 /// 尚未收到状态区位置时的保守让位高度，覆盖两块屏里较高的那个。
 const double _kStatusClusterFallback = 170;
 
+/// 状态区最高能长到的高度：别的应用开着实时活动时灵动岛会被撑到这里。
+const double kDuoStatusClusterMax = 250;
+
 /// 竖栏控件与窗口边缘的距离。
 const double _kStripEdgeMargin = 24;
 
@@ -166,6 +169,16 @@ class DuoStrip extends StatelessWidget {
         MediaQuery.sizeOf(context).height -
             MediaQuery.viewInsetsOf(context).bottom;
     return total - insets.top - insets.bottom;
+  }
+
+  /// 状态区还可能往下多占的高度。它在竖栏顶部时会从现在的高度长到
+  /// [kDuoStatusClusterMax]，这个变化不一定传得到这边；贴底排的控件按扣掉
+  /// 它之后的高度决定放几项，状态区长高了也盖不到。状态区不在顶部时为 0。
+  static double growthOf(BuildContext context, DuoPose pose) {
+    final double top = insetsOf(context, pose).top;
+    return top > _kStripEdgeMargin && top < kDuoStatusClusterMax
+        ? kDuoStatusClusterMax - top
+        : 0;
   }
 
   @override

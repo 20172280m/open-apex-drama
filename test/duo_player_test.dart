@@ -622,7 +622,10 @@ void main() {
           of: find.byType(PlayerStripRail),
           matching: find.byWidgetPredicate((Widget w) => w is InkResponse),
         );
-        expect(items, findsNWidgets(4), reason: '各姿态同一组条目');
+        // 各姿态同一组条目；外屏横向只放得下四格，后两项在「更多」里。
+        final bool tight = size == _outerLandscape;
+        expect(items, findsNWidgets(tight ? 4 : 5));
+        expect(find.byTooltip('更多'), tight ? findsOneWidget : findsNothing);
         for (int i = 0; i < items.evaluate().length; i++) {
           final Rect r = tester.getRect(items.at(i));
           expect(r.left, greaterThanOrEqualTo(size.width - _strip));

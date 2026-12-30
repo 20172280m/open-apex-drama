@@ -291,7 +291,7 @@ void main() {
       expect(
         (danmaku.top + share.bottom) / 2,
         closeTo(669 / 2, 16),
-        reason: '四项整体在画面正中上下',
+        reason: '操作栏整体在画面正中上下',
       );
       await close(tester);
     });
@@ -299,12 +299,16 @@ void main() {
     testWidgets('外屏横向：右侧操作栏在竖栏内、状态区下方', (WidgetTester tester) async {
       _useDuo(tester, _outerLandscape);
       await pumpPlayer(tester);
-      // 高度只剩约 272pt，收成纯图标，文字退为 tooltip。
-      final Rect share = tester.getRect(find.byTooltip('分享'));
-      expect(share.left, greaterThanOrEqualTo(678 - _statusStrip));
-      expect(share.right, lessThanOrEqualTo(678));
-      expect(share.top, greaterThanOrEqualTo(170));
-      expect(share.bottom, lessThanOrEqualTo(466));
+      // 高度只剩约 272pt，收成纯图标，文字退为 tooltip；放得下四格，
+      // 末尾一格是「更多」（评论、分享在里面）。
+      expect(find.byTooltip('分享'), findsNothing);
+      for (final String tip in <String>['弹幕开', '收藏', '更多']) {
+        final Rect r = tester.getRect(find.byTooltip(tip));
+        expect(r.left, greaterThanOrEqualTo(678 - _statusStrip), reason: tip);
+        expect(r.right, lessThanOrEqualTo(678), reason: tip);
+        expect(r.top, greaterThanOrEqualTo(170), reason: tip);
+        expect(r.bottom, lessThanOrEqualTo(466), reason: tip);
+      }
       await close(tester);
     });
 

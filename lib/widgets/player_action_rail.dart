@@ -96,15 +96,20 @@ class PlayerActionRail extends StatelessWidget {
 /// 依次退让：带文字 → 只留图标 → 末尾几项收进「更多」菜单。
 /// [items] 靠前的优先保留（HIG：竖栏空间不足时自下而上溢出）。
 class PlayerStripRail extends StatelessWidget {
-  const PlayerStripRail({super.key, required this.items});
+  const PlayerStripRail({super.key, required this.items, this.reserve = 0});
 
   final List<PlayerRailItem> items;
 
+  /// 栏顶可能再被状态区占去的高度（见 `DuoStrip.growthOf`）：按扣掉它之后
+  /// 的高度决定放几项，状态区长高时不用等数据传到就已经让开了。
+  final double reserve;
+
   static const double _target = _iconTarget;
 
-  /// 外屏横向最紧：竖栏下沿停在主屏幕指示条（34pt）之上，四项紧挨着贴底排，
-  /// 顶端在 256pt，状态区长到最高（250pt）也盖不到第一项。44pt 的点按区里
-  /// 图标只有 24pt，不留额外间距看起来也不挤。
+  /// 外屏横向最紧：竖栏下沿停在主屏幕指示条（34pt）之上，四格紧挨着贴底排
+  /// （条目多于四个时末尾一格是「更多」），顶端在 256pt，状态区长到最高
+  /// （250pt）也盖不到第一项。44pt 的点按区里图标只有 24pt，不留额外间距
+  /// 看起来也不挤。
   static const double _iconGap = 0;
   static const double _labelGap = 16;
 
@@ -115,7 +120,7 @@ class PlayerStripRail extends StatelessWidget {
   Widget build(BuildContext context) {
     return LayoutBuilder(
       builder: (BuildContext context, BoxConstraints box) {
-        final double height = box.maxHeight;
+        final double height = box.maxHeight - reserve;
         // 图标 27 + 间隔 4 + 随系统字号变化的一行文字。
         final double labelled =
             27 + 4 + MediaQuery.textScalerOf(context).scale(10.5) * 1.2 + 1;

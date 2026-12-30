@@ -303,7 +303,7 @@ void main() {
       expect(fullscreen.left, greaterThanOrEqualTo(creaseRight));
       expect(fullscreen.right, lessThanOrEqualTo(951));
       expect(find.byType(PlayerStripRail), findsNothing);
-      expect(railRects(tester), hasLength(4));
+      expect(railRects(tester), hasLength(5));
       for (final Rect r in railRects(tester)) {
         expect(
           r.left,
@@ -467,7 +467,9 @@ void main() {
       await showControls(tester, const Offset(300, 215));
       expect(tester.takeException(), isNull, reason: '$w x $h');
       expect(panel, findsNothing);
-      expect(railRects(tester), hasLength(4));
+      // 竖栏只剩 226pt，还要给状态区可能长高的 80pt 留着：两项 + 「更多」。
+      expect(railRects(tester), hasLength(3));
+      expect(find.byTooltip('更多'), findsOneWidget);
     }
     await toggleFullscreen(tester);
     await toggleFullscreen(tester);
@@ -538,7 +540,13 @@ void main() {
           await showControls(tester, Offset(size.width / 2, size.height / 2));
           expect(find.byType(PlayerStripRail), findsOneWidget);
           final List<Rect> rail = railRects(tester);
-          expect(rail, hasLength(4));
+          // 外屏横向只放得下四格：三项 + 「更多」（收着评论与分享）。
+          final bool tight = size == _outerLandscape;
+          expect(rail, hasLength(tight ? 4 : 5));
+          expect(
+            find.byTooltip('更多'),
+            tight ? findsOneWidget : findsNothing,
+          );
           // 竖栏下沿停在主屏幕指示条（底部安全区 34）之上。
           expect(rail.last.bottom, size.height - 34, reason: '贴竖栏底');
           expect(rail.first.top, greaterThanOrEqualTo(_clusterMax));
@@ -550,7 +558,7 @@ void main() {
       }
     }
 
-    testWidgets('状态区数据到了：外屏横向四项仍然全在；再高就收进「更多」', (WidgetTester tester) async {
+    testWidgets('状态区数据到了：外屏横向仍是四格，不跳动；再高就多收一项', (WidgetTester tester) async {
       await pumpPlayer(tester, _outerLandscape);
       await setFold(
         tester,
@@ -562,17 +570,22 @@ void main() {
       List<Rect> rail = railRects(tester);
       expect(rail, hasLength(4));
       expect(rail.first.top, greaterThanOrEqualTo(_clusterMax));
-      expect(find.byTooltip('更多'), findsNothing);
+      for (final String tip in <String>['弹幕开', '播放设置', '收藏', '更多']) {
+        expect(find.byTooltip(tip), findsOneWidget, reason: tip);
+      }
 
       await setFold(tester, HingeStatus.closed, _outerLandscape, cluster: 300);
       expect(tester.takeException(), isNull);
       rail = railRects(tester);
+      expect(rail, hasLength(3));
       expect(rail.first.top, greaterThanOrEqualTo(300));
       expect(rail.last.bottom, 466 - 34);
       await tester.tap(find.byTooltip('更多'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
-      expect(find.text('分享'), findsOneWidget, reason: '收起的条目仍够得着');
+      for (final String row in <String>['收藏', '查看评论', '分享']) {
+        expect(find.text(row), findsOneWidget, reason: '收起的「$row」仍够得着');
+      }
       await close(tester);
     });
   });
@@ -622,7 +635,7 @@ void main() {
       expect(tester.getRect(video), const Rect.fromLTWH(0, 0, 951, 669));
       await showControls(tester, const Offset(300, 330));
       expect(find.byType(PlayerStripRail), findsNothing);
-      expect(railRects(tester), hasLength(4));
+      expect(railRects(tester), hasLength(5));
       await toggleFullscreen(tester);
       expect(tester.getRect(video).right, 951 - 352);
       expect(tester.state(video), same(state), reason: '只改留边，不重挂');
@@ -641,7 +654,7 @@ void main() {
       expect(tester.getRect(video), const Rect.fromLTWH(0, 0, 678, 466));
       await showControls(tester, const Offset(300, 233));
       expect(find.byType(PlayerStripRail), findsNothing);
-      expect(railRects(tester), hasLength(4));
+      expect(railRects(tester), hasLength(5));
       for (final Rect r in railRects(tester)) {
         expect(r.right, lessThanOrEqualTo(678 - _strip), reason: '不进竖栏');
       }
@@ -697,7 +710,7 @@ void main() {
       const double right = (951 + 64) / 2;
       expect(tester.getRect(video).right, left);
       expect(tester.takeException(), isNull, reason: '窄窗格里控制行不溢出');
-      expect(railRects(tester), hasLength(4));
+      expect(railRects(tester), hasLength(5));
       for (final Rect r in railRects(tester)) {
         expect(r.left, greaterThanOrEqualTo(left - _strip));
         expect(r.right, lessThanOrEqualTo(left), reason: '操作栏不进折痕');
