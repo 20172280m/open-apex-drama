@@ -446,6 +446,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 中心同一个值），播放器自身保持满音量，只有静音仍由播放器负责。
   /// 原生通道应答过才置真；通道不可用时保持为假，退回调播放器音量。
   bool _systemVolume = false;
+
+  /// 上一次读到的、听得见的系统音量，见 [_restoreSilentSystemVolume]。只在
+  /// 对齐系统音量时记：一路拖到 0 会途经一串趋近 0 的值，在 [_setVolume]
+  /// 里记下来的就是几乎没声的音量。
+  double? _lastAudibleSystemVolume;
+  static const double _unmuteFallbackVolume = 0.5;
   Offset? _pointerStart;
   String? _error;
 
@@ -3223,11 +3229,32 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _systemVolume = true;
       _volume = value;
     });
+    if (value > 0.01) {
+      _lastAudibleSystemVolume = value;
+    }
   }
 
   void _toggleMute() {
-    setState(() => _muted = !_muted);
+    final bool nextMuted = !_muted;
+    setState(() => _muted = nextMuted);
     _player?.setVolume(_playerGain);
+    if (!nextMuted && _systemVolume) {
+      unawaited(_restoreSilentSystemVolume());
+    }
+  }
+
+  /// 音量归系统管时，静音只关播放器、不动系统音量；可系统音量本身也可能
+  /// 是 0（滑杆拖到底、实体键按到底），这时只恢复播放器照样没声。取消
+  /// 静音后把它抬回上一次听得见的值，没有就取一半。
+  Future<void> _restoreSilentSystemVolume() async {
+    // 实体键可能刚改过，以当前的系统音量为准。
+    await _syncSystemVolume();
+    if (!mounted || _muted || _volume > 0.01) {
+      return;
+    }
+    final double restored = _lastAudibleSystemVolume ?? _unmuteFallbackVolume;
+    setState(() => _volume = restored);
+    await SystemVolumeService.set(restored);
   }
 
   void _setVolume(double value) {
@@ -5650,12 +5677,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                                               muted: _muted,
                                               volume: _volume,
                                               onToggleMute: _toggleMute,
-                                              onVolumeChanged: (double value) {
-                                                if (_muted) {
-                                                  _toggleMute();
-                                                }
-                                                _setVolume(value);
-                                              },
+                                              // [_setVolume] 自己会按新值解除
+                                              // 或进入静音，不必先切静音开关。
+                                              onVolumeChanged: _setVolume,
                                               // 桌面音量条聚焦时 → 仍归长按
                                               // 判定管（issue #88）；电视保留
                                               // Slider 内建调值。
