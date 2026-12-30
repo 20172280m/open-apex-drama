@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ui' show Rect;
 
 import 'package:apexduanju/player/seamless_handoff.dart';
@@ -204,6 +205,59 @@ void main() {
         isPreloadBundleUsable(expiresAt: nowSec - 10, now: now),
         isFalse,
       );
+    });
+
+    test('shouldArmPreloadAudioSilence 仅在片尾 5 秒正常播放时开启，回拖/暂停/隐藏立即复位', () {
+      bool eval({
+        bool isDesktop = true,
+        bool preloadReady = true,
+        bool autoAdvance = true,
+        bool loading = false,
+        bool switchingQuality = false,
+        bool miniPlayer = false,
+        bool casting = false,
+        bool bossHidden = false,
+        bool appHidden = false,
+        bool mainPlaying = true,
+        bool mainBuffering = false,
+        bool mainCompleted = false,
+        Duration position = const Duration(seconds: 56),
+        Duration duration = const Duration(seconds: 60),
+      }) => shouldArmPreloadAudioSilence(
+        isDesktop: isDesktop,
+        preloadReady: preloadReady,
+        autoAdvanceExpected: autoAdvance,
+        loading: loading,
+        switchingQuality: switchingQuality,
+        miniPlayer: miniPlayer,
+        casting: casting,
+        bossHidden: bossHidden,
+        appHidden: appHidden,
+        mainPlaying: mainPlaying,
+        mainBuffering: mainBuffering,
+        mainCompleted: mainCompleted,
+        position: position,
+        duration: duration,
+      );
+
+      expect(eval(), isTrue);
+      // 恰好距片尾 5 秒边界：允许开启。
+      expect(eval(position: const Duration(seconds: 55)), isTrue);
+      // 回拖离开片尾 5 秒窗口：必须返回 false 触发关闭静音流。
+      expect(eval(position: const Duration(seconds: 54, milliseconds: 900)), isFalse);
+      expect(eval(position: const Duration(seconds: 10)), isFalse);
+      // 暂停、缓冲、播完、老板键隐藏、应用退后台、关闭连播、小窗、投屏均不得维持静音流。
+      expect(eval(mainPlaying: false), isFalse);
+      expect(eval(mainBuffering: true), isFalse);
+      expect(eval(mainCompleted: true), isFalse);
+      expect(eval(bossHidden: true), isFalse);
+      expect(eval(appHidden: true), isFalse);
+      expect(eval(autoAdvance: false), isFalse);
+      expect(eval(miniPlayer: true), isFalse);
+      expect(eval(casting: true), isFalse);
+      expect(eval(preloadReady: false), isFalse);
+      expect(eval(isDesktop: false), isFalse);
+      expect(eval(position: const Duration(seconds: 60)), isFalse);
     });
 
     test('已有预加载播放器（就绪或加载中）时跳过片尾截图，避免抢锁编码', () {
@@ -1204,6 +1258,273 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 30));
 
         expect(backend.calls, 1);
+
+        runtime.dispose();
+        await preloadPlayer.dispose();
+      });
+    });
+
+    test('旧主播放器在途 _scheduleFallback 不会破坏热接管新主播放器的纹理状态与缓存标记', () async {
+      await runWindows(() async {
+        final _TestBridge oldBridge = _TestBridge();
+        final _TestBridge newBridge = _TestBridge();
+        final _LogFakePlatformPlayer oldFake = _LogFakePlatformPlayer();
+        final _LogFakePlatformPlayer newFake = _LogFakePlatformPlayer();
+        final Player oldPlayer = Player(platformPlayer: oldFake);
+        final Player newPlayer = Player(platformPlayer: newFake);
+        final Completer<void> oldMarkerGate = Completer<void>();
+        final List<String> removedFor = <String>[];
+        final List<(int?, int?)> sizeCalls = <(int?, int?)>[];
+        int fallbackCallbacks = 0;
+
+        final SuperResolutionRuntime runtime = SuperResolutionRuntime(
+          bridgeFactory: (Player p) =>
+              identical(p, oldPlayer) ? oldBridge : newBridge,
+          shaderPreparer: (_) async => r'C:\shaders',
+          shaderCacheDirProvider: () async => 'C:/cache',
+          shaderCacheWarmChecker: (
+            String cacheDir,
+            SuperResolutionMode mode,
+            SuperResolutionTier tier,
+            List<String> names,
+            String dir, {
+            int? width,
+            int? height,
+            String? hwdec,
+          }) async => true,
+          shaderCacheWarmMarkerRemover: (
+            String cacheDir,
+            SuperResolutionMode mode,
+            SuperResolutionTier tier,
+            List<String> names,
+            String dir, {
+            int? width,
+            int? height,
+            String? hwdec,
+          }) async {
+            removedFor.add('${width}x$height');
+            if (!oldMarkerGate.isCompleted) {
+              await oldMarkerGate.future;
+            }
+          },
+          textureSizeSetter: (_, int? w, int? h) async {
+            sizeCalls.add((w, h));
+          },
+          precompileBackend: _UnusedPrecompileBackend(),
+          onFallback: (_) => fallbackCallbacks++,
+        );
+
+        // 旧主播放器挂载 1280x720 -> 2560x1440 的 Anime4K。
+        oldFake.emitVideoSize(1280, 720);
+        runtime.attachPlayer(
+          oldPlayer,
+          null,
+          mode: SuperResolutionMode.anime4k,
+          tier: SuperResolutionTier.performance,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        // 预加载槽为新集（1080x1920 -> 2160x3840）完成热预挂载。
+        newBridge.props['dwidth'] = '1080';
+        newBridge.props['dheight'] = '1920';
+        newFake.emitVideoSize(1080, 1920);
+        final PreloadSuperResolutionState? preapplied = await runtime
+            .prewarmPreloadPlayer(
+              player: newPlayer,
+              videoController: null,
+              mode: SuperResolutionMode.anime4k,
+              tier: SuperResolutionTier.performance,
+            );
+        expect(preapplied, isNotNull);
+        expect(preapplied!.textureSize, (width: 2160, height: 3840));
+
+        // 旧主播放器触发运行期着色器报错，排入 _scheduleFallback 并停在删标记处。
+        oldFake.emitLog(
+          prefix: 'vo/gpu',
+          level: 'error',
+          text: 'D3DCompile failed for user_shader',
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+
+        // 在旧 fallback 尚未落完时，新主播放器走热接管快路径。
+        runtime.attachPlayer(
+          newPlayer,
+          null,
+          mode: SuperResolutionMode.anime4k,
+          tier: SuperResolutionTier.performance,
+          expectPlaying: true,
+          allowAutoPause: false,
+          preapplied: preapplied,
+        );
+
+        // 放行旧主播放器的 fallback 清理，不应污染新主播放器状态或误回调 onFallback。
+        oldMarkerGate.complete();
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+
+        expect(fallbackCallbacks, 0);
+        expect(runtime.mayHaveEffectsOn(newPlayer), isTrue);
+        expect(oldBridge.props['glsl-shaders'], isEmpty);
+        expect(newBridge.props['glsl-shaders'], contains('Anime4K'));
+
+        // 新主播放器随后关闭超分时，仍必须还原纹理尺寸（证明 _textureOverridden 未被旧任务清零）。
+        final int sizeCallsBeforeOff = sizeCalls.length;
+        await runtime.apply(
+          player: newPlayer,
+          videoController: null,
+          mode: SuperResolutionMode.off,
+          tier: SuperResolutionTier.performance,
+        );
+        expect(sizeCalls.length, greaterThan(sizeCallsBeforeOff));
+        expect(sizeCalls.last, (null, null));
+
+        runtime.dispose();
+        await oldPlayer.dispose();
+        await newPlayer.dispose();
+      });
+    });
+
+    test('旧主播放器排队的 _syncTextureSize 不会在热接管后把旧分辨率写到新主播放器', () async {
+      await runWindows(() async {
+        final _TestBridge oldBridge = _TestBridge();
+        final _TestBridge newBridge = _TestBridge();
+        final FakePlatformPlayer oldFake = FakePlatformPlayer();
+        final FakePlatformPlayer newFake = FakePlatformPlayer();
+        final Player oldPlayer = Player(platformPlayer: oldFake);
+        final Player newPlayer = Player(platformPlayer: newFake);
+        final Completer<void> firstSizeGate = Completer<void>();
+        final List<(int?, int?)> sizeCalls = <(int?, int?)>[];
+        bool gatedOnce = false;
+
+        final SuperResolutionRuntime runtime = SuperResolutionRuntime(
+          bridgeFactory: (Player p) =>
+              identical(p, oldPlayer) ? oldBridge : newBridge,
+          shaderPreparer: (_) async => r'C:\shaders',
+          shaderCacheDirProvider: () async => 'C:/cache',
+          textureSizeSetter: (_, int? w, int? h) async {
+            sizeCalls.add((w, h));
+            if (!gatedOnce && w == 1280 && h == 720) {
+              gatedOnce = true;
+              await firstSizeGate.future;
+            }
+          },
+          precompileBackend: _UnusedPrecompileBackend(),
+        );
+
+        oldFake.emitVideoSize(1280, 720);
+        runtime.attachPlayer(
+          oldPlayer,
+          null,
+          mode: SuperResolutionMode.anime4k,
+          tier: SuperResolutionTier.performance,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        // 预加载新集 1080x1920 -> 2160x3840。
+        newBridge.props['dwidth'] = '1080';
+        newBridge.props['dheight'] = '1920';
+        newFake.emitVideoSize(1080, 1920);
+        final PreloadSuperResolutionState? preapplied = await runtime
+            .prewarmPreloadPlayer(
+              player: newPlayer,
+              videoController: null,
+              mode: SuperResolutionMode.anime4k,
+              tier: SuperResolutionTier.performance,
+            );
+        expect(preapplied, isNotNull);
+
+        // 旧主播放器连续触发两次 videoParams：第 1 次卡住队列，第 2 次（960x540 -> 1920x1080）排队等待。
+        oldFake.emitVideoSize(640, 360);
+        await Future<void>.delayed(Duration.zero);
+        oldFake.emitVideoSize(960, 540);
+        await Future<void>.delayed(Duration.zero);
+
+        // 热接管到新主播放器后放行队列，旧的 1920x1080 不得下发到新主播放器。
+        runtime.attachPlayer(
+          newPlayer,
+          null,
+          mode: SuperResolutionMode.anime4k,
+          tier: SuperResolutionTier.performance,
+          expectPlaying: true,
+          allowAutoPause: false,
+          preapplied: preapplied,
+        );
+        firstSizeGate.complete();
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+
+        expect(sizeCalls, isNot(contains((1920, 1080))));
+
+        runtime.dispose();
+        await oldPlayer.dispose();
+        await newPlayer.dispose();
+      });
+    });
+
+    test('waitPreloadCleanup 等待预加载失败的异步清理落完后才返回，避免回收槽复用竞态', () async {
+      await runWindows(() async {
+        final _TestBridge preloadBridge = _TestBridge();
+        final _LogFakePlatformPlayer preloadFake = _LogFakePlatformPlayer();
+        final Player preloadPlayer = Player(platformPlayer: preloadFake);
+        final Completer<void> markerRemovalGate = Completer<void>();
+
+        final SuperResolutionRuntime runtime = SuperResolutionRuntime(
+          bridgeFactory: (_) => preloadBridge,
+          shaderPreparer: (_) async => r'C:\shaders',
+          shaderCacheDirProvider: () async => 'C:/cache',
+          shaderCacheWarmChecker: (
+            String cacheDir,
+            SuperResolutionMode mode,
+            SuperResolutionTier tier,
+            List<String> names,
+            String dir, {
+            int? width,
+            int? height,
+            String? hwdec,
+          }) async => true,
+          shaderCacheWarmMarkerRemover: (
+            String cacheDir,
+            SuperResolutionMode mode,
+            SuperResolutionTier tier,
+            List<String> names,
+            String dir, {
+            int? width,
+            int? height,
+            String? hwdec,
+          }) async {
+            await markerRemovalGate.future;
+          },
+          textureSizeSetter: (_, _, _) async {},
+          precompileBackend: _UnusedPrecompileBackend(),
+        );
+
+        final PreloadSuperResolutionState? preapplied = await runtime
+            .prewarmPreloadPlayer(
+              player: preloadPlayer,
+              videoController: null,
+              mode: SuperResolutionMode.artCnn,
+              tier: SuperResolutionTier.performance,
+            );
+        expect(preapplied, isNotNull);
+
+        preloadFake.emitLog(
+          prefix: 'vo/gpu',
+          level: 'error',
+          text: 'D3DCompile failed for user_shader',
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(preapplied!.failed, isTrue);
+
+        runtime.releasePreloadState(preapplied);
+        bool waited = false;
+        final Future<void> waitFuture = runtime
+            .waitPreloadCleanup(preapplied)
+            .then((_) => waited = true);
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        expect(waited, isFalse, reason: '异步清理未完成前 waitPreloadCleanup 不得提前放行');
+
+        markerRemovalGate.complete();
+        await waitFuture;
+        expect(waited, isTrue);
+        expect(preloadBridge.props['glsl-shaders'], isEmpty);
 
         runtime.dispose();
         await preloadPlayer.dispose();

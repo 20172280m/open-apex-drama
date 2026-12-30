@@ -87,6 +87,48 @@ bool isPreloadBundleUsable({
   return expiresAt * 1000 > now.add(margin).millisecondsSinceEpoch;
 }
 
+/// 桌面端隐藏预加载槽当前是否应维持 `audio-stream-silence=yes` 热待机：
+/// 仅在主播放器正常播放、未缓冲、未隐藏、允许自动连播且处于片尾最后
+/// [armWindow] 内时返回 true；回拖离开窗口、暂停、老板键隐藏、应用退后台或
+/// 关闭连播时返回 false，调用方据此立即关闭静音流释放系统音频会话。
+bool shouldArmPreloadAudioSilence({
+  required bool isDesktop,
+  required bool preloadReady,
+  required bool autoAdvanceExpected,
+  required bool loading,
+  required bool switchingQuality,
+  required bool miniPlayer,
+  required bool casting,
+  required bool bossHidden,
+  required bool appHidden,
+  required bool mainPlaying,
+  required bool mainBuffering,
+  required bool mainCompleted,
+  required Duration position,
+  required Duration duration,
+  bool activeWarmupEnabled = kEnableDesktopActiveWarmup,
+  Duration armWindow = kPreloadAudioSilenceArmWindow,
+}) {
+  if (!isDesktop ||
+      !activeWarmupEnabled ||
+      !preloadReady ||
+      !autoAdvanceExpected ||
+      loading ||
+      switchingQuality ||
+      miniPlayer ||
+      casting ||
+      bossHidden ||
+      appHidden ||
+      !mainPlaying ||
+      mainBuffering ||
+      mainCompleted ||
+      duration <= Duration.zero) {
+    return false;
+  }
+  final Duration remaining = duration - position;
+  return remaining > Duration.zero && remaining <= armWindow;
+}
+
 /// 绕开 media_kit 全局静态锁 `NativePlayer.lock` 的快速音量设置。
 ///
 /// 仅在目标播放器已初始化完毕且无并发调用方时使用（如静置在首帧的预加载

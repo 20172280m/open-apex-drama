@@ -494,6 +494,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   static const MethodChannel _bossKeyChannel =
       MethodChannel('apexduanju/boss_key');
   bool _bossHidden = false;
+  bool _appHidden = false;
 
   /// 隐藏时由老板键主动暂停过（本地或投屏）：恢复时只续播这种情况，
   /// 用户本来就暂停着的不能被老板键顺手播起来。
@@ -1461,6 +1462,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _history = ref.read(historyProvider.notifier);
     _lifecycle = AppLifecycleListener(
       onShow: () {
+        _appHidden = false;
         if (_controlsLocked) {
           _cancelControlsHide();
           _pendingControlsReveal?.cancel();
@@ -1475,6 +1477,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       },
       // 息屏 / 最小化：落盘失败只记日志，不能反过来打断应用生命周期回调。
       onHide: () {
+        _appHidden = true;
         _cancelSeamlessHandoff(disposePreloadIfIgnited: true);
         _resetSilenceOnPreload();
         _resetSilenceOnMain(_silenceResetPlayer);
@@ -4256,6 +4259,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     _cancelSeamlessHandoff(disposePreloadIfIgnited: true);
+    _resetSilenceOnPreload();
     player.seek(total * fraction.clamp(0.0, 1.0));
   }
 
@@ -4711,7 +4715,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   /// 临近片尾时预加载下一集：只建第二路播放器、静音暂停在首帧。
   void _maybePreloadNext(Duration position) {
-    if (!_seamlessPreloadEnabled) {
+    if (!_seamlessPreloadEnabled || _preRollIgnited || _handoffCommitting) {
       return;
     }
     // macOS 窗口不在前台时无 VSync 帧回调，media_kit_video 的 VideoController
@@ -4831,31 +4835,48 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
+  bool _shouldKeepPreloadAudioSilence(
+    Player? mainPlayer, {
+    required bool preloadReady,
+    Duration? position,
+  }) {
+    if (mainPlayer == null) {
+      return false;
+    }
+    return shouldArmPreloadAudioSilence(
+      isDesktop: _isDesktopPlatform,
+      preloadReady: preloadReady,
+      autoAdvanceExpected: _autoAdvanceExpected,
+      loading: _loading,
+      switchingQuality: _switchingQuality,
+      miniPlayer: _miniPlayer,
+      casting: _cast != null,
+      bossHidden: _bossHidden,
+      appHidden: _appHidden,
+      mainPlaying: mainPlayer.state.playing,
+      mainBuffering: mainPlayer.state.buffering,
+      mainCompleted: mainPlayer.state.completed,
+      position: position ?? mainPlayer.state.position,
+      duration: mainPlayer.state.duration,
+    );
+  }
+
   /// 仅在主播放器正常播放并进入片尾临近窗口时，才对预加载槽开启
-  /// `audio-stream-silence=yes` 维持热待命。
+  /// `audio-stream-silence=yes` 维持热待命；回拖离开窗口或不再满足条件时
+  /// 立即复位关闭，避免持续占用系统音频会话。
   void _maybeArmPreloadAudioSilence(Player player, Duration position) {
-    if (!_isDesktopPlatform ||
-        !kEnableDesktopActiveWarmup ||
-        _preloadSilenceActive ||
-        !_preloadReady ||
-        !_autoAdvanceExpected ||
-        _loading ||
-        _switchingQuality ||
-        _miniPlayer ||
-        _cast != null ||
-        _bossHidden ||
-        !player.state.playing ||
-        player.state.buffering ||
-        player.state.completed) {
+    final bool shouldArm = _shouldKeepPreloadAudioSilence(
+      player,
+      preloadReady: _preloadReady,
+      position: position,
+    );
+    if (!shouldArm) {
+      if (_preloadSilenceActive) {
+        _resetSilenceOnPreload();
+      }
       return;
     }
-    final Duration total = player.state.duration;
-    if (total <= Duration.zero) {
-      return;
-    }
-    final Duration remaining = total - position;
-    if (remaining <= Duration.zero ||
-        remaining > kPreloadAudioSilenceArmWindow) {
+    if (_preloadSilenceActive) {
       return;
     }
     final Player? preload = _preloadPlayer;
@@ -4934,6 +4955,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     required bool audioSilenceActive,
     Duration stopDelay = Duration.zero,
     EpisodeHeadCache? staleHead,
+    Future<void>? pendingCleanup,
   }) {
     _disposeStandbySlot();
     probe?.setRole(PlayerRole.preload);
@@ -4950,6 +4972,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _standbySlot = slot;
     unawaited(() async {
       try {
+        if (pendingCleanup != null) {
+          try {
+            await pendingCleanup;
+          } catch (_) {}
+        }
         if (stopDelay > Duration.zero) {
           await Future<void>.delayed(stopDelay);
         }
@@ -5230,11 +5257,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             mainPlayer != null && mainPlayer.state.duration > Duration.zero
             ? mainPlayer.state.duration - mainPlayer.state.position
             : Duration.zero;
-        final bool keepSilenceNow =
-            mainRemaining > Duration.zero &&
-            mainRemaining <= kPreloadAudioSilenceArmWindow &&
-            (mainPlayer?.state.playing ?? false) &&
-            !_bossHidden;
+        final bool keepSilenceNow = _shouldKeepPreloadAudioSilence(
+          mainPlayer,
+          preloadReady: true,
+        );
         if (mainRemaining >= kDesktopWarmupMinMainRemaining) {
           warmed = await warmUpDesktopPreloadPlayer(
             player: player,
@@ -5269,6 +5295,18 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         }
         if (!srHealthy) {
           preappliedSr = null;
+        }
+      }
+      // 预热与超分复查为异步等待：入槽前复核当前是否仍允许维持静音流，
+      // 避免期间暂停、老板键、息屏、回拖或关连播导致静音会话残留。
+      if (silenceActive &&
+          !_shouldKeepPreloadAudioSilence(_player, preloadReady: true)) {
+        silenceActive = false;
+        try {
+          await fastSetProperty(player, 'audio-stream-silence', 'no');
+        } catch (_) {}
+        if (superseded()) {
+          return;
         }
       }
       _preloadVideoKey =
@@ -5470,6 +5508,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     final bool hadSr = preloadSr != null;
     final bool silenceActive = _preloadSilenceActive;
     _srRuntime.releasePreloadState(preloadSr);
+    final Future<void>? pendingSrCleanup =
+        preloadSr != null && preloadSr.failed
+        ? _srRuntime.waitPreloadCleanup(preloadSr)
+        : null;
     _preloadPlayer = null;
     _preloadController = null;
     _preloadEpisode = null;
@@ -5501,6 +5543,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         videoKey: key,
         hadSuperResolution: hadSr,
         audioSilenceActive: silenceActive,
+        pendingCleanup: pendingSrCleanup,
       );
       return;
     }
@@ -6031,6 +6074,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       target = total;
     }
     _cancelSeamlessHandoff(disposePreloadIfIgnited: true);
+    _resetSilenceOnPreload();
     player.seek(target);
     if (mounted) {
       setState(() {}); // 刷新中央指示器的时间。
@@ -6044,6 +6088,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     _cancelSeamlessHandoff(disposePreloadIfIgnited: true);
+    _resetSilenceOnPreload();
     _scrubbing = true;
     _cancelControlsHide();
     _scrubTarget = player.state.position;
