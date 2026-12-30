@@ -4,7 +4,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../player/super_resolution.dart';
 import '../services/device_profile.dart';
 
-/// 全局播放偏好：倍速、自动连播、默认清晰度、桌面预加载。
+/// 全局播放偏好：倍速、自动连播、默认清晰度、桌面预加载、控制栏自动隐藏延时。
 ///
 /// 这些都是「用户习惯」而不是「单集状态」：在任意一部剧里调过之后，
 /// 换剧、切集、重启应用都沿用同一个值。模式与 appearance.dart /
@@ -94,6 +94,30 @@ LandscapeVerticalGesture landscapeVerticalGestureFromName(String? name) {
   return kDefaultLandscapeVerticalGesture;
 }
 
+/// 控制栏自动隐藏延时（秒，issue #181）：按输入方式分两份偏好——
+/// 手机档（短边 <600 的 Android/iOS，与播放页分支判定一致）默认 2 秒，
+/// 桌面档默认 3 秒；桌面小窗是鼠标窗口，并入桌面档（小窗移出区域时
+/// 立即渐隐由播放页小窗逻辑处理，不另设档位）。两档共用同一组
+/// 1/2/3 秒档位，设置页只展示当前设备分支那一项。
+/// 仅本地偏好，不进 WebDAV 同步；档位外脏值回落各自默认。
+const int kDefaultMobileControlsHideSeconds = 2;
+const int kDefaultDesktopControlsHideSeconds = 3;
+const List<int> kControlsHideOptions = <int>[1, 2, 3];
+
+final ValueNotifier<int> mobileControlsHideSecondsNotifier =
+    ValueNotifier<int>(kDefaultMobileControlsHideSeconds);
+final ValueNotifier<int> desktopControlsHideSecondsNotifier =
+    ValueNotifier<int>(kDefaultDesktopControlsHideSeconds);
+
+/// 设置页与播放页内弹层的档位文案。
+String controlsHideLabel(int seconds) => '$seconds 秒';
+
+int controlsHideFromValue(int? seconds, int fallback) {
+  return seconds != null && kControlsHideOptions.contains(seconds)
+      ? seconds
+      : fallback;
+}
+
 /// 视频兼容输出（issue #150）：开启后播放器视频输出走 SurfaceTexture
 /// 分支，绕开部分盒子 HEVC 硬解向 ImageReader Surface 分配缓冲失败
 /// 而回退软解的问题。默认关；名单设备首次启动自动开启（见
@@ -118,6 +142,8 @@ const String _kLegacyWindowsMutedKey = 'playback.windowsMuted.v1';
 const String _kSurfaceCompatKey = 'playback.surfaceTextureCompat.v1';
 const String _kPortraitControlsKey = 'playback.portraitControls.v1';
 const String _kLandscapeGestureKey = 'playback.landscapeVerticalGesture.v1';
+const String _kMobileControlsHideKey = 'playback.controlsHide.mobile.v1';
+const String _kDesktopControlsHideKey = 'playback.controlsHide.desktop.v1';
 const String _kSrModeKey = 'playback.superResolutionMode.v1';
 const String _kSrTierKey = 'playback.superResolutionTier.v1';
 bool windowsPreloadEnabled = true;
@@ -267,6 +293,14 @@ Future<void> loadPlaybackPrefs() async {
     landscapeVerticalGestureNotifier.value = landscapeVerticalGestureFromName(
       prefs.getString(_kLandscapeGestureKey),
     );
+    mobileControlsHideSecondsNotifier.value = controlsHideFromValue(
+      prefs.getInt(_kMobileControlsHideKey),
+      kDefaultMobileControlsHideSeconds,
+    );
+    desktopControlsHideSecondsNotifier.value = controlsHideFromValue(
+      prefs.getInt(_kDesktopControlsHideKey),
+      kDefaultDesktopControlsHideSeconds,
+    );
     final Object? surfaceCompat = prefs.get(_kSurfaceCompatKey);
     if (surfaceCompat is bool) {
       _surfaceTextureCompatConfigured = true;
@@ -332,6 +366,10 @@ Future<void> loadPlaybackPrefs() async {
     preferredDefinitionNotifier.value = '';
     portraitControlsModeNotifier.value = kDefaultPortraitControlsMode;
     landscapeVerticalGestureNotifier.value = kDefaultLandscapeVerticalGesture;
+    mobileControlsHideSecondsNotifier.value =
+        kDefaultMobileControlsHideSeconds;
+    desktopControlsHideSecondsNotifier.value =
+        kDefaultDesktopControlsHideSeconds;
     _surfaceTextureCompatConfigured = false;
     surfaceTextureCompatNotifier.value = false;
     superResolutionModeNotifier.value = 'off';
@@ -523,6 +561,39 @@ Future<void> saveLandscapeVerticalGesture(LandscapeVerticalGesture mode) async {
   try {
     final SharedPreferences prefs = await SharedPreferences.getInstance();
     await prefs.setString(_kLandscapeGestureKey, mode.name);
+  } catch (_) {
+    // 落盘失败不影响本次播放。
+  }
+}
+
+/// 记住手机档控制栏自动隐藏延时；档位外的值忽略，落盘失败仍沿用本次选择。
+Future<void> saveMobileControlsHideSeconds(int seconds) =>
+    _saveControlsHideSeconds(
+      notifier: mobileControlsHideSecondsNotifier,
+      key: _kMobileControlsHideKey,
+      seconds: seconds,
+    );
+
+/// 记住桌面档控制栏自动隐藏延时（桌面窗口与小窗共用）。
+Future<void> saveDesktopControlsHideSeconds(int seconds) =>
+    _saveControlsHideSeconds(
+      notifier: desktopControlsHideSecondsNotifier,
+      key: _kDesktopControlsHideKey,
+      seconds: seconds,
+    );
+
+Future<void> _saveControlsHideSeconds({
+  required ValueNotifier<int> notifier,
+  required String key,
+  required int seconds,
+}) async {
+  if (!kControlsHideOptions.contains(seconds)) {
+    return;
+  }
+  notifier.value = seconds;
+  try {
+    final SharedPreferences prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(key, seconds);
   } catch (_) {
     // 落盘失败不影响本次播放。
   }

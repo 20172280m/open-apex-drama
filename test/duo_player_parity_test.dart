@@ -165,6 +165,7 @@ const List<String> _settingRows = <String>[
   '自动播放',
   '竖屏控制栏',
   '横屏上下滑动',
+  '控制栏自动隐藏',
   '音量',
 ];
 

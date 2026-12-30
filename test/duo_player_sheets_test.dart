@@ -361,7 +361,7 @@ void main() {
       await close(tester);
     });
 
-    testWidgets('播放设置，及其上叠的两个选择层', (WidgetTester tester) async {
+    testWidgets('播放设置，及其上叠的三个选择层', (WidgetTester tester) async {
       await pumpPlayer(tester, _innerPortrait);
       await setFold(tester, HingeStatus.partiallyOpen);
       await open(tester, find.byTooltip('播放设置'));
@@ -372,7 +372,7 @@ void main() {
         lessThan(sheet(tester).bottom),
       );
 
-      for (final String row in <String>['竖屏控制栏', '横屏上下滑动']) {
+      for (final String row in <String>['竖屏控制栏', '横屏上下滑动', '控制栏自动隐藏']) {
         await open(tester, find.text(row));
         expect(find.byType(BottomSheet), findsNWidgets(2), reason: row);
         expectBelowCrease(sheet(tester), reason: row);

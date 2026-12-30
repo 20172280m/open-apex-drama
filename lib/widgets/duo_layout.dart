@@ -66,6 +66,15 @@ class DuoPose {
   String toString() => 'DuoPose(${onLeft ? 'left' : 'right'}, $stripWidth)';
 }
 
+/// 是否运行在 iPhone Duo 上。不认机型：系统给出了竖栏姿态，或折痕插件
+/// 报告设备有铰链，二者有一即是。
+bool isIPhoneDuo(BuildContext context) =>
+    !kIsWeb &&
+    defaultTargetPlatform == TargetPlatform.iOS &&
+    (DuoPose.of(context) != null ||
+        DuoMediaQuery.isFoldableOf(context) ||
+        DuoMediaQuery.statusOf(context) != HingeStatus.unknown);
+
 /// 竖栏里控件上下要让出的空间。状态区与摄像头通常在上方，反向横屏时在
 /// 下方；区域数据比姿态晚到，没有可用数据时按最大高度让位。
 ///

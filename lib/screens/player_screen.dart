@@ -422,6 +422,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 它知道小窗在哪；失败或未注册完成的平台回退 window_manager。
   bool _bossNative = false;
   bool _miniPlayer = false;
+  /// 小窗模式下已知鼠标移出小窗客户区：用于暂停态也保持收起，并防止
+  /// 异步 playing(false) 把控制层重新弹出来。
+  bool _miniPointerOutside = false;
   double? _miniSeekPreview;
   bool _windowBusy = false;
 
@@ -688,9 +691,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
-  /// 控制层自动隐藏延时：桌面 3 秒；移动端 2 秒。
-  static const Duration _controlsAutoHideDelay = Duration(seconds: 3);
-  static const Duration _mobileControlsAutoHideDelay = Duration(seconds: 2);
+  /// 控制层自动隐藏延时走用户偏好（issue #181）：手机档默认 2 秒、
+  /// 桌面档（含小窗）默认 3 秒，播放设置页与播放页内弹层可改 1/2/3 秒。
+  /// 小窗鼠标移出区域时由 _miniPointerOutside 路径立即渐隐，
+  /// 不受本延时影响（见 _handleMiniPointerExit）。
 
   /// 解锁角标自动隐藏延时：桌面端与移动端统一 5 秒。
   static const Duration _unlockAutoHideDelay = Duration(seconds: 5);
@@ -698,9 +702,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 当前按下的指针：按住按钮、拖动滑块期间不自动隐藏控制层/解锁角标。
   final Set<int> _activePointers = <int>{};
 
-  Duration get _controlsAutoHideDuration => _isMobilePlatform
-      ? _mobileControlsAutoHideDelay
-      : _controlsAutoHideDelay;
+  Duration get _controlsAutoHideDuration => Duration(
+    seconds: _isMobilePlatform
+        ? mobileControlsHideSecondsNotifier.value
+        : desktopControlsHideSecondsNotifier.value,
+  );
 
   late final _AutoHideSlot _controlsHide = _AutoHideSlot(
     readVisible: () => _controlsVisible,
@@ -734,7 +740,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   /// 安排控制层自动隐藏。
   ///
-  /// 移动端与桌面统一：播放中 2 秒（桌面 3 秒）后隐藏；
+  /// 按偏好档位隐藏（手机默认 2 秒、桌面默认 3 秒，均可调）；
   /// 暂停、按住/拖动、弹层打开等状态不隐藏，见 [_canAutoHideControls]。
   void _scheduleControlsHide() => _controlsHide.schedule();
 
@@ -850,13 +856,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   bool get _isIosPlatform =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
 
-  /// 是否运行在 iPhone Duo 上。不认机型：系统给出了竖栏姿态，或折痕插件
-  /// 报告设备有铰链，二者有一即是。
-  bool get _isDuo =>
-      _isIosPlatform &&
-      (DuoPose.of(context) != null ||
-          DuoMediaQuery.isFoldableOf(context) ||
-          DuoMediaQuery.statusOf(context) != HingeStatus.unknown);
+  /// 是否运行在 iPhone Duo 上（见 [isIPhoneDuo]）。
+  bool get _isDuo => isIPhoneDuo(context);
 
   /// 播放页当前的分区方式；只有 iPhone Duo 会离开单画面。
   PlayerStageLayout get _stageLayout {
@@ -1076,12 +1077,44 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       portraitControlsModeNotifier.value ==
       PortraitControlsMode.pauseWithControls;
 
-  void _onMouseHover(PointerEvent event) {
+  void _onMouseEnter(PointerEnterEvent event) {
+    _miniPointerOutside = false;
+    if (!_miniPlayer) {
+      return;
+    }
     if (_controlsLocked) {
       _showUnlockBadge();
       return;
     }
     _showControls();
+  }
+
+  void _onMouseHover(PointerEvent event) {
+    _miniPointerOutside = false;
+    if (_controlsLocked) {
+      _showUnlockBadge();
+      return;
+    }
+    _showControls();
+  }
+
+  void _onMouseExit(PointerExitEvent event) {
+    _handleMiniPointerExit();
+  }
+
+  /// 小窗模式下鼠标移出窗口后立即开始渐隐控制层（暂停态亦然，避免控件
+  /// 长期挡住小窗画面）；拖动进度条或按住控件期间延迟到松手后再收起。
+  void _handleMiniPointerExit() {
+    if (!mounted || !_miniPlayer) {
+      return;
+    }
+    _miniPointerOutside = true;
+    if (_miniSeekPreview != null || _activePointers.isNotEmpty) {
+      return;
+    }
+    _pendingControlsReveal?.cancel();
+    _pendingControlsReveal = null;
+    _hideControlsNow();
   }
 
   /// 片尾暂停的补弹：先压一小会儿，等 completed 确认是否进入自动连播。
@@ -1092,7 +1125,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _pendingControlsReveal?.cancel();
     _pendingControlsReveal = Timer(const Duration(milliseconds: 350), () {
       _pendingControlsReveal = null;
-      if (!mounted || _playing || _autoAdvanceTransition || _controlsLocked) {
+      if (!mounted ||
+          _playing ||
+          _autoAdvanceTransition ||
+          _controlsLocked ||
+          (_miniPlayer && _miniPointerOutside)) {
         return;
       }
       _showControls(autoHide: false);
@@ -1410,7 +1447,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       } else {
         _pendingControlsReveal?.cancel();
         _pendingControlsReveal = null;
-        if (!_controlsLocked) {
+        if (!_controlsLocked && !(_miniPlayer && _miniPointerOutside)) {
           _showControls(autoHide: false);
         }
       }
@@ -1488,6 +1525,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       },
     );
     HardwareKeyboard.instance.addHandler(_handleKeyEvent);
+    _initMiniPlayerChannel();
     _initBossKey();
     _swipeController = AnimationController(
       vsync: this,
@@ -1777,6 +1815,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _resetWindowPin();
     // 老板键：注销全局热键；若正隐藏着，先把窗口放回来（见 _releaseBossKey）。
     _releaseBossKey();
+    if (_miniPlayerSupported) {
+      _miniPlayerChannel.setMethodCallHandler(null);
+    }
     if (_miniPlayer) {
       unawaited(_miniPlayerChannel.invokeMethod<void>('exit').catchError(
         (Object error) => debugPrint('mini player restore error: $error'),
@@ -3177,6 +3218,28 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     );
   }
 
+  /// 监听原生小窗事件：Windows 进小窗或结束原生拖动/缩放时若光标已不在
+  /// 小窗客户区内，主动回传 pointerExited，补齐 WM_MOUSELEAVE 不会触发的场景。
+  void _initMiniPlayerChannel() {
+    if (!_miniPlayerSupported) return;
+    _miniPlayerChannel.setMethodCallHandler((MethodCall call) async {
+      if (call.method == 'pointerExited') {
+        _handleMiniPointerExit();
+      }
+    });
+  }
+
+  void _startMiniPlayerDrag() {
+    // 原生 SC_MOVE / performDrag 会吞掉鼠标抬起，先清掉按下记录，
+    // 避免 _activePointers 残留导致小窗控制层无法自动隐藏。
+    _activePointers.clear();
+    unawaited(
+      _miniPlayerChannel.invokeMethod<void>('drag').catchError(
+        (Object error) => debugPrint('mini player drag error: $error'),
+      ),
+    );
+  }
+
   /// 把视频宽高比同步给桌面小窗，让原生按画面比例钳制窗口、消除黑边。
   /// Windows 与 macOS 原生均实现了 `setAspectRatio`。
   Future<void> _syncMiniPlayerAspectRatio(double aspect) async {
@@ -3209,7 +3272,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _miniWasFullscreen = _isFullscreen;
       }
       // 先收起完整控制栏，避免缩窗时短暂溢出；恢复时等窗口放大再显示。
-      if (entering) setState(() => _miniPlayer = true);
+      if (entering) {
+        setState(() {
+          _miniPlayer = true;
+          _miniPointerOutside = false;
+        });
+      }
       await _miniPlayerChannel.invokeMethod<void>(
         entering ? 'enter' : 'exit',
         entering ? _videoHeight > _videoWidth : null,
@@ -3217,8 +3285,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       if (!entering && mounted) {
         setState(() {
           _miniPlayer = false;
+          _miniPointerOutside = false;
           _miniSeekPreview = null;
         });
+        // 退回主窗口后若当前暂停，恢复主窗口的暂停常显语义。
+        if (!_playing && !_controlsLocked) {
+          _showControls(autoHide: false);
+        }
         // 补回全屏：Windows 的主窗口全程保持全屏无需此步；macOS 的原生
         // 全屏在进小窗时退掉了，这里走与 F 键进全屏完全相同的链路。失败
         // 只落回窗口态（[_applyWindowsFullscreen] 内部会把标题栏恢复好），
@@ -3235,7 +3308,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       }
     } catch (error) {
       _miniWasFullscreen = false;
-      if (entering && mounted) setState(() => _miniPlayer = false);
+      if (entering && mounted) {
+        setState(() {
+          _miniPlayer = false;
+          _miniPointerOutside = false;
+        });
+      }
       debugPrint('mini player error: $error');
     } finally {
       _windowBusy = false;
@@ -5457,7 +5535,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                             onChangeEnd: (value) {
                               _seekToFraction(value);
                               setState(() => _miniSeekPreview = null);
-                              _scheduleControlsHide();
+                              if (_miniPlayer &&
+                                  _miniPointerOutside &&
+                                  _activePointers.isEmpty) {
+                                _hideControlsNow();
+                              } else {
+                                _scheduleControlsHide();
+                              }
                             },
                             ),
                           ),
@@ -5809,7 +5893,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                   ? _buildStripRail(pose, compact: compactControls)
                   : null,
               MouseRegion(
+              onEnter: _onMouseEnter,
               onHover: _onMouseHover,
+              onExit: _onMouseExit,
               cursor: hideCursor
                   ? SystemMouseCursors.none
                   : _isWindowsPlatform
@@ -5877,6 +5963,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                   onPointerDown: (PointerDownEvent event) {
                     _pointerStart = event.position;
                     _activePointers.add(event.pointer);
+                    _miniPointerOutside = false;
                     if (_isDirectPointerKind(event.kind)) {
                       _recordDirectInput(event.position);
                     }
@@ -5892,6 +5979,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                     _activePointers.remove(event.pointer);
                     if (_controlsLocked) {
                       _scheduleUnlockHide();
+                    } else if (_miniPlayer &&
+                        _miniPointerOutside &&
+                        _miniSeekPreview == null &&
+                        _activePointers.isEmpty) {
+                      _hideControlsNow();
                     } else {
                       _scheduleControlsHide();
                     }
@@ -5922,6 +6014,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                     _pointerStart = null;
                     if (_controlsLocked) {
                       _scheduleUnlockHide();
+                    } else if (_miniPlayer &&
+                        _miniPointerOutside &&
+                        _miniSeekPreview == null &&
+                        _activePointers.isEmpty) {
+                      _hideControlsNow();
                     } else {
                       _scheduleControlsHide();
                     }
@@ -6082,7 +6179,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                         Positioned.fill(
                           child: GestureDetector(
                             behavior: HitTestBehavior.opaque,
-                            onPanStart: (_) => _miniPlayerChannel.invokeMethod<void>('drag'),
+                            onPanStart: (_) => _startMiniPlayerDrag(),
                           ),
                         ),
                       // 桌面自动连播：重新 open 期间先盖住最后一帧，避免黑屏。

@@ -10,7 +10,7 @@ import 'player_sheet_anchor.dart';
 
 /// 移动端播放页的「播放设置」弹层。
 ///
-/// 承接右栏和长按中间两个入口：清晰度、弹幕设置、自动播放、音量。
+/// 承接右栏和长按中间两个入口：清晰度、弹幕设置、自动播放、控制栏隐藏、音量。
 /// 不常用但需要在播放中快速调整的项集中在这里，避免底部控制行拥挤。
 Future<void> showPlayerActionsSheet(
   BuildContext context, {
@@ -210,6 +210,59 @@ class _PlayerActionsSheetState extends State<PlayerActionsSheet> {
     );
   }
 
+  /// 控制栏自动隐藏三档选择（issue #181）：与竖屏控制栏同一叠层选择模式，
+  /// 选完只关选择层，本层行值由 [mobileControlsHideSecondsNotifier] 刷新；
+  /// 只写手机档，桌面档在播放设置页改。
+  void _pickControlsHide(BuildContext context) {
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      anchorPoint: playerSheetAnchor(context),
+      builder: (BuildContext context) {
+        return SafeArea(
+          top: false,
+          child: Container(
+            decoration: const BoxDecoration(
+              color: AppTokens.immersiveSurface,
+              borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                const _SheetHandle(),
+                for (final int seconds in kControlsHideOptions)
+                  ValueListenableBuilder<int>(
+                    valueListenable: mobileControlsHideSecondsNotifier,
+                    builder:
+                        (
+                          BuildContext context,
+                          int selected,
+                          Widget? child,
+                        ) => _SheetRow(
+                          icon: Icons.timer_outlined,
+                          label: controlsHideLabel(seconds),
+                          trailing: seconds == selected
+                              ? const Icon(
+                                  Icons.check_rounded,
+                                  size: 20,
+                                  color: Colors.white,
+                                )
+                              : null,
+                          onTap: () {
+                            unawaited(saveMobileControlsHideSeconds(seconds));
+                            Navigator.of(context).pop();
+                          },
+                        ),
+                  ),
+                const SizedBox(height: 8),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final String quality = widget.qualityLabel.isEmpty
@@ -340,6 +393,18 @@ class _PlayerActionsSheetState extends State<PlayerActionsSheet> {
                           ),
                         ),
                       ),
+                    // 「控制栏自动隐藏」：与设置页同一份手机档偏好（issue #181），
+                    // 播放中直接切换，选完由 notifier 刷新本行值。
+                    ValueListenableBuilder<int>(
+                      valueListenable: mobileControlsHideSecondsNotifier,
+                      builder: (BuildContext context, int seconds, _) =>
+                          _SheetRow(
+                            icon: Icons.timer_outlined,
+                            label: '控制栏自动隐藏',
+                            value: controlsHideLabel(seconds),
+                            onTap: () => _pickControlsHide(context),
+                          ),
+                    ),
                     _VolumeRow(
                       volume: _muted ? 0 : _volume,
                       muted: _muted,

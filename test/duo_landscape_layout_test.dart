@@ -11,6 +11,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:apexduanju/app.dart';
+import 'package:apexduanju/app_state/playback_prefs.dart';
 import 'package:apexduanju/app_state/search_history.dart';
 import 'package:apexduanju/data/mock_data.dart';
 import 'package:apexduanju/data/repository/mock_repositories.dart';
@@ -238,6 +239,33 @@ void main() {
       });
     }
   }
+
+  // 内屏短边 669pt，按尺寸是平板；但播放页把 Duo 两块屏都算手机、读的
+  // 是手机档，设置页要改同一份。
+  testWidgets('内屏横向：播放设置的「控制栏自动隐藏」是手机档', (WidgetTester tester) async {
+    mobileControlsHideSecondsNotifier.value = 2;
+    desktopControlsHideSecondsNotifier.value = 3;
+    addTearDown(() {
+      mobileControlsHideSecondsNotifier.value =
+          kDefaultMobileControlsHideSeconds;
+      desktopControlsHideSecondsNotifier.value =
+          kDefaultDesktopControlsHideSeconds;
+    });
+    _useDuo(tester, _innerLandscape);
+    await _pump(tester, const PlaybackSettingsScreen());
+    expect(find.text('控制栏自动隐藏'), findsOneWidget);
+    expect(find.text(controlsHideLabel(2)), findsOneWidget);
+    expect(find.text(controlsHideLabel(3)), findsNothing);
+
+    await tester.tap(find.text('控制栏自动隐藏'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(controlsHideLabel(1)));
+    await tester.pumpAndSettle();
+    expect(mobileControlsHideSecondsNotifier.value, 1);
+    expect(desktopControlsHideSecondsNotifier.value, 3);
+    expect(tester.takeException(), isNull);
+    debugDefaultTargetPlatformOverride = null;
+  });
 
   group('播放页', () {
     late List<List<Object?>> orientationCalls;
