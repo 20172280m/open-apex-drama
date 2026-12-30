@@ -82,4 +82,32 @@ void main() {
 
     _expectRightAligned(tester, <String>['615', '239']);
   });
+
+  testWidgets('移动端详情与播放评论的点赞数字右边缘对齐', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(412, 915);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    await _pumpComments(
+      tester,
+      SingleChildScrollView(
+        padding: const EdgeInsets.all(20),
+        child: CommentListSection.series(seriesId: 'series-1'),
+      ),
+    );
+    _expectRightAligned(tester, <String>['1024', '432']);
+
+    await _pumpComments(
+      tester,
+      const EpisodeCommentsSheet(
+        seriesId: 'series-1',
+        episodeId: 'ep-1',
+        episodeNumber: 1,
+        dramaTitle: '测试短剧',
+      ),
+    );
+    _expectRightAligned(tester, <String>['615', '239']);
+  });
 }
