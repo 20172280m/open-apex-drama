@@ -16,6 +16,7 @@ import '../providers/watch_providers.dart';
 import '../services/drama_share.dart';
 import '../theme/detail_palette.dart';
 import '../widgets/app_pill_button.dart';
+import '../widgets/comment_section.dart';
 import '../widgets/drama_detail_desktop_body.dart';
 import '../widgets/page_layout.dart';
 import '../widgets/poster_artwork.dart';
@@ -292,6 +293,12 @@ class _DramaDetailScreenState extends ConsumerState<DramaDetailScreen> {
                                 isPreparingPlayback: _preparingPlayback,
                                 onPlay: () => playAt(episode),
                               ),
+                              const SizedBox(height: 26),
+                              const SectionHeader(title: '观众剧评'),
+                              const SizedBox(height: 12),
+                              CommentListSection.series(
+                                seriesId: episodesSeriesId,
+                              ),
                             ] else ...<Widget>[
                               _DetailHead(drama: drama),
                               const SizedBox(height: 16),
@@ -311,7 +318,7 @@ class _DramaDetailScreenState extends ConsumerState<DramaDetailScreen> {
                                 const SizedBox(height: 12),
                               ],
                               UnderlineTabs(
-                                labels: const <String>['选集', '详情'],
+                                labels: const <String>['选集', '详情', '剧评'],
                                 selectedIndex: _tabIndex,
                                 dense: true,
                                 showDivider: false,
@@ -344,7 +351,7 @@ class _DramaDetailScreenState extends ConsumerState<DramaDetailScreen> {
                                   isPreparingPlayback: _preparingPlayback,
                                   onPlay: () => playAt(episode),
                                 )
-                              else
+                              else if (_tabIndex == 1)
                                 // 详情里的集数要跟当前选中的季一致，
                                 // 不能一直显示整部剧的总集数。
                                 _SynopsisSection(
@@ -353,6 +360,10 @@ class _DramaDetailScreenState extends ConsumerState<DramaDetailScreen> {
                                     showSeasons ? seasons[seasonIndex] : null,
                                   ),
                                   payType: detail?.payType ?? 0,
+                                )
+                              else
+                                CommentListSection.series(
+                                  seriesId: episodesSeriesId,
                                 ),
                             ],
                             if (related.isNotEmpty) ...<Widget>[

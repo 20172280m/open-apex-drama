@@ -49,6 +49,7 @@ import '../widgets/cast_control_sheet.dart';
 import '../widgets/cast_device_sheet.dart';
 import '../widgets/danmaku_layer.dart';
 import '../widgets/danmaku_settings.dart';
+import '../widgets/episode_comments_sheet.dart';
 import '../widgets/player_actions_sheet.dart';
 import '../widgets/player_sheet_header.dart';
 import '../widgets/player_sleep_timer.dart';
@@ -363,6 +364,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 这段异步窗口里页面没有任何反馈，用户会连点；没有这把锁，每次点击都会在
   /// 请求返回后各开一层弹窗，最后叠成一摞。
   bool _episodesSheetOpen = false;
+  bool _commentsSheetOpen = false;
 
   /// 当前播放的那一季对应的剧；切季时整体替换（进度/收藏都按 seriesId 记账）。
   late Drama _activeDrama = widget.drama;
@@ -3461,6 +3463,30 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _applyRate(picked);
   }
 
+  /// 评论面板：展示当前分集评论并支持一键切到整剧剧评，幂等防连点叠层。
+  Future<void> _showCommentsSheet() async {
+    if (_commentsSheetOpen) {
+      return;
+    }
+    _commentsSheetOpen = true;
+    _cancelControlsHide();
+    try {
+      await _showPlayerSheet<void>(
+        builder: (BuildContext _) => EpisodeCommentsSheet(
+          seriesId: _seriesId,
+          episodeId: _currentEpisodeId,
+          episodeNumber: _episode,
+          dramaTitle: _activeDrama.title,
+        ),
+      );
+    } finally {
+      _commentsSheetOpen = false;
+      if (mounted) {
+        _scheduleControlsHide();
+      }
+    }
+  }
+
   /// 倍速即时生效并记住：状态记在 [_rate]，切集 / 切清晰度后由 _boot 保持，
   /// 同时写入本地偏好，下次进任何一部剧都沿用这个值。
   void _applyRate(double rate) {
@@ -4960,6 +4986,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       danmakuOn: _danmakuOn,
       onToggleDanmaku: _toggleDanmaku,
       onDanmakuSettings: () => showDanmakuSettings(context),
+      onComments: _showCommentsSheet,
       onMore: _showPlayerActions,
     );
     // 竖屏胶囊容器：半透明深底 + 细描边，让按钮组在画面上是一个
@@ -7043,6 +7070,7 @@ class _ActionRail extends StatelessWidget {
     required this.danmakuOn,
     required this.onToggleDanmaku,
     required this.onDanmakuSettings,
+    required this.onComments,
     required this.onMore,
     this.favorited = false,
     this.compact = false,
@@ -7056,6 +7084,7 @@ class _ActionRail extends StatelessWidget {
   final bool danmakuOn;
   final VoidCallback onToggleDanmaku;
   final VoidCallback onDanmakuSettings;
+  final VoidCallback onComments;
 
   /// 移动端右栏的「播放设置」入口：稳定打开清晰度/弹幕设置/自动播放/音量。
   final VoidCallback onMore;
@@ -7079,6 +7108,14 @@ class _ActionRail extends StatelessWidget {
                 : Icons.subtitles_off_rounded,
             label: danmakuOn ? '弹幕开' : '弹幕关',
             onTap: onToggleDanmaku,
+            iconSize: iconSize,
+          ),
+          const SizedBox(height: 10),
+          _RailAction(
+            icon: Icons.chat_bubble_outline_rounded,
+            label: '评论',
+            tooltip: '查看评论',
+            onTap: onComments,
             iconSize: iconSize,
           ),
           const SizedBox(height: 10),
@@ -7112,7 +7149,14 @@ class _ActionRail extends StatelessWidget {
             label: '弹幕设置',
             onTap: onDanmakuSettings,
           ),
-          const SizedBox(height: 18),
+          const SizedBox(height: 16),
+          _RailAction(
+            icon: Icons.chat_bubble_outline_rounded,
+            label: '评论',
+            tooltip: '查看评论',
+            onTap: onComments,
+          ),
+          const SizedBox(height: 16),
           _RailAction(
             icon: favorited ? Icons.star_rounded : Icons.star_border_rounded,
             label: favorited ? '已收藏' : '收藏',
