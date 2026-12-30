@@ -28,6 +28,17 @@ class FakePlatformPlayer extends PlatformPlayer {
     videoParamsController.add(params);
   }
 
+  /// 模拟 mpv 写一条日志（播放页按错误文本触发解码/音轨兜底）。
+  void emitMpvLog(
+    String text, {
+    String prefix = 'ffmpeg/demuxer',
+    String level = 'error',
+  }) {
+    if (!logController.isClosed) {
+      logController.add(PlayerLog(prefix: prefix, level: level, text: text));
+    }
+  }
+
   /// 推进播放位置（position 流）。
   void tickPosition(Duration position) {
     state = state.copyWith(position: position);
