@@ -1099,6 +1099,15 @@ class SuperResolutionRuntime {
     } catch (_) {}
   }
 
+  /// 指定播放器当前是否已挂载超分、存在纹理尺寸覆盖或仍有在途超分配置
+  ///（供 Ping-Pong 复用槽判断回收后是否必须在下次复用前清理残留效果）。
+  bool mayHaveEffectsOn(Player player) =>
+      _supported &&
+      identical(_player, player) &&
+      (_appliedMode != SuperResolutionMode.off ||
+          _requestedMode != SuperResolutionMode.off ||
+          _textureOverridden);
+
   /// 绑定当前主播放器。首次挂载发生在 `player.open` 之前，GLSL 需等首个有效
   /// `videoParams` 到达后再下发，否则算不出 2× FBO 尺寸，放大 pass 的 `WHEN`
   /// 条件不会触发；已有尺寸或硬件 VPP 模式立即下发。
@@ -1133,10 +1142,10 @@ class SuperResolutionRuntime {
     _videoController = videoController;
     _requestedMode = mode;
     _requestedTier = tier;
-    _appliedMode = SuperResolutionMode.off;
-    _appliedTier = tier;
+    _appliedMode = preapplied?.mode ?? SuperResolutionMode.off;
+    _appliedTier = preapplied?.tier ?? tier;
     _textureOverridden = preapplied?.textureSize != null;
-    _appliedGlslMarkerContext = null;
+    _appliedGlslMarkerContext = preapplied?._markerContext;
     final bool expect = expectPlaying ?? player.state.playing;
     if (_bridgeFactory(player) == null) return;
 

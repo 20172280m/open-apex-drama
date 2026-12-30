@@ -337,8 +337,13 @@ Future<bool> warmUpDesktopPreloadPlayer({
       await abortSilently();
       return false;
     }
+    final bool ok = didAdvance && player.state.position <= zeroTolerance;
+    if (!ok) {
+      await abortSilently();
+      return false;
+    }
     await fastSetVolume(player, 0);
-    return didAdvance && player.state.position <= zeroTolerance;
+    return true;
   } catch (_) {
     await abortSilently();
     return false;
@@ -346,16 +351,21 @@ Future<bool> warmUpDesktopPreloadPlayer({
 }
 
 /// 桌面端（Windows / macOS / Linux）统一预加载就绪判据：
-/// 纹理已摆脱 1×1 占位、时长已知且至少缓存 [minLead]（超短片缓存至片尾）。
+/// 纹理已摆脱 1×1 占位、新流已解出视频宽高（避免 Ping-Pong 复用槽凭上一集
+/// 残留纹理尺寸误判就绪）、时长已知且至少缓存 [minLead]（超短片缓存至片尾）。
 bool desktopPreloadReady({
   required Rect? texture,
   required Duration duration,
   required Duration buffer,
+  required int? videoWidth,
+  required int? videoHeight,
   Duration minLead = const Duration(seconds: 2),
 }) {
   if (texture == null ||
       texture.width <= 1 ||
       texture.height <= 1 ||
+      (videoWidth ?? 0) <= 0 ||
+      (videoHeight ?? 0) <= 0 ||
       duration <= Duration.zero) {
     return false;
   }

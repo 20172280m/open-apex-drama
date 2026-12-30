@@ -70,7 +70,7 @@ class _UnusedPrecompileBackend implements ShaderPrecompileBackend {
 
 void main() {
   group('desktopPreloadReady 与 shouldCaptureLastFrame', () {
-    test('桌面预加载需摆脱 1x1 占位且缓冲满 2 秒（超短片缓冲到片尾）', () {
+    test('桌面预加载需摆脱 1x1 占位、解出新流视频宽高且缓冲满 2 秒（超短片缓冲到片尾）', () {
       const Rect valid = Rect.fromLTWH(0, 0, 1280, 720);
       const Rect stub = Rect.fromLTWH(0, 0, 1, 1);
 
@@ -79,6 +79,8 @@ void main() {
           texture: null,
           duration: const Duration(seconds: 60),
           buffer: const Duration(seconds: 5),
+          videoWidth: 1280,
+          videoHeight: 720,
         ),
         isFalse,
       );
@@ -87,6 +89,29 @@ void main() {
           texture: stub,
           duration: const Duration(seconds: 60),
           buffer: const Duration(seconds: 5),
+          videoWidth: 1280,
+          videoHeight: 720,
+        ),
+        isFalse,
+      );
+      expect(
+        desktopPreloadReady(
+          texture: valid,
+          duration: const Duration(seconds: 60),
+          buffer: const Duration(seconds: 5),
+          videoWidth: null,
+          videoHeight: null,
+        ),
+        isFalse,
+        reason: 'Ping-Pong 复用槽保留上一集纹理尺寸时，新流未解出宽高不得提前判就绪',
+      );
+      expect(
+        desktopPreloadReady(
+          texture: valid,
+          duration: const Duration(seconds: 60),
+          buffer: const Duration(seconds: 5),
+          videoWidth: 0,
+          videoHeight: 720,
         ),
         isFalse,
       );
@@ -95,6 +120,8 @@ void main() {
           texture: valid,
           duration: Duration.zero,
           buffer: const Duration(seconds: 5),
+          videoWidth: 1280,
+          videoHeight: 720,
         ),
         isFalse,
       );
@@ -103,6 +130,8 @@ void main() {
           texture: valid,
           duration: const Duration(seconds: 60),
           buffer: const Duration(milliseconds: 1900),
+          videoWidth: 1280,
+          videoHeight: 720,
         ),
         isFalse,
       );
@@ -111,6 +140,8 @@ void main() {
           texture: valid,
           duration: const Duration(seconds: 60),
           buffer: const Duration(seconds: 2),
+          videoWidth: 1280,
+          videoHeight: 720,
         ),
         isTrue,
       );
@@ -119,6 +150,8 @@ void main() {
           texture: valid,
           duration: const Duration(milliseconds: 1200),
           buffer: const Duration(milliseconds: 1200),
+          videoWidth: 1280,
+          videoHeight: 720,
         ),
         isTrue,
         reason: '不足 2 秒的短片缓冲满整集即视为就绪',
@@ -524,6 +557,39 @@ void main() {
       );
       await player.dispose();
     });
+
+    testWidgets('warmUpDesktopPreloadPlayer 跑帧超时失败时复位 audio-stream-silence 并保持暂停', (
+      WidgetTester tester,
+    ) async {
+      final FakePlatformPlayer fake = FakePlatformPlayer();
+      final Player player = Player(platformPlayer: fake);
+      await player.open(Media('https://example.com/ep2.mp4'), play: false);
+      final List<(String, String)> props = <(String, String)>[];
+
+      final Future<bool> warmFuture = warmUpDesktopPreloadPlayer(
+        player: player,
+        isCancelled: () => false,
+        stepTimeout: const Duration(milliseconds: 100),
+        setProperty: (Player _, String key, String value) async {
+          props.add((key, value));
+        },
+      );
+
+      await tester.pump();
+      // 模拟弱网：不推进 position，触发阶段 1 超时。
+      await tester.pump(const Duration(milliseconds: 120));
+      await tester.pump();
+
+      final bool warmed = await warmFuture;
+      expect(warmed, isFalse);
+      expect(fake.calls, contains('pause'));
+      expect(
+        props.where(((String, String) p) => p.$1 == 'audio-stream-silence').last,
+        ('audio-stream-silence', 'no'),
+        reason: '预热超时返回 false 时必须关闭 audio-stream-silence，避免长期占用音频输出',
+      );
+      await player.dispose();
+    });
   });
 
   group('fast* 无锁辅助指令', () {
@@ -757,5 +823,134 @@ void main() {
         await slotPlayer.dispose();
       });
     });
+
+    test('预加载已挂 Anime4K，提升前切至冷缓存 ArtCNN 编译失败时按原预挂模式回退且不失控', () async {
+      await runWindows(() async {
+        final _TestBridge preloadBridge = _TestBridge();
+        final FakePlatformPlayer preloadFake = FakePlatformPlayer();
+        final Player preloadPlayer = Player(platformPlayer: preloadFake);
+        final _FailingPrecompileBackend failingBackend =
+            _FailingPrecompileBackend();
+        SuperResolutionMode? fallbackMode;
+        SuperResolutionTier? fallbackTier;
+
+        final SuperResolutionRuntime runtime = SuperResolutionRuntime(
+          bridgeFactory: (_) => preloadBridge,
+          shaderPreparer: (_) async => r'C:\shaders',
+          shaderCacheDirProvider: () async => 'C:/cache',
+          shaderCacheWarmChecker: (
+            String cacheDir,
+            SuperResolutionMode mode,
+            SuperResolutionTier tier,
+            List<String> names,
+            String dir, {
+            int? width,
+            int? height,
+            String? hwdec,
+          }) async => false,
+          textureSizeSetter: (_, _, _) async {},
+          precompileBackend: failingBackend,
+          onBackgroundCompileFailed: (
+            String _,
+            SuperResolutionMode mode,
+            SuperResolutionTier tier,
+          ) {
+            fallbackMode = mode;
+            fallbackTier = tier;
+          },
+        );
+
+        final PreloadSuperResolutionState? preapplied = await runtime
+            .prewarmPreloadPlayer(
+              player: preloadPlayer,
+              videoController: null,
+              mode: SuperResolutionMode.anime4k,
+              tier: SuperResolutionTier.quality,
+            );
+        expect(preapplied, isNotNull);
+        expect(preloadBridge.props['glsl-shaders'], contains('Anime4K'));
+
+        preloadFake.emitVideoSize(1280, 720);
+        runtime.setMediaContext(media: 'https://example.com/ep2.mp4');
+        runtime.attachPlayer(
+          preloadPlayer,
+          null,
+          mode: SuperResolutionMode.artCnn,
+          tier: SuperResolutionTier.performance,
+          expectPlaying: true,
+          allowAutoPause: false,
+          preapplied: preapplied,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+
+        expect(failingBackend.calls, 1);
+        expect(fallbackMode, SuperResolutionMode.anime4k);
+        expect(fallbackTier, SuperResolutionTier.quality);
+        expect(runtime.mayHaveEffectsOn(preloadPlayer), isTrue);
+
+        runtime.dispose();
+        await preloadPlayer.dispose();
+      });
+    });
+
+    test('mayHaveEffectsOn 在关闭超分尚未落完前保持为 true，清理完成后归 false', () async {
+      await runWindows(() async {
+        final _TestBridge mainBridge = _TestBridge();
+        final FakePlatformPlayer mainFake = FakePlatformPlayer();
+        final Player mainPlayer = Player(platformPlayer: mainFake);
+
+        final SuperResolutionRuntime runtime = SuperResolutionRuntime(
+          bridgeFactory: (_) => mainBridge,
+          shaderPreparer: (_) async => r'C:\shaders',
+          shaderCacheDirProvider: () async => 'C:/cache',
+          textureSizeSetter: (_, _, _) async {},
+          precompileBackend: _UnusedPrecompileBackend(),
+        );
+
+        final PreloadSuperResolutionState? preapplied = await runtime
+            .prewarmPreloadPlayer(
+              player: mainPlayer,
+              videoController: null,
+              mode: SuperResolutionMode.anime4k,
+              tier: SuperResolutionTier.performance,
+            );
+        runtime.attachPlayer(
+          mainPlayer,
+          null,
+          mode: SuperResolutionMode.anime4k,
+          tier: SuperResolutionTier.performance,
+          preapplied: preapplied,
+        );
+        expect(runtime.mayHaveEffectsOn(mainPlayer), isTrue);
+
+        // 发起关闭超分但尚未等待异步队列落盘：旧播放器仍带残留着色器。
+        final Future<bool> turnOff = runtime.apply(
+          player: mainPlayer,
+          mode: SuperResolutionMode.off,
+          tier: SuperResolutionTier.performance,
+        );
+        expect(runtime.mayHaveEffectsOn(mainPlayer), isTrue);
+
+        await turnOff;
+        expect(runtime.mayHaveEffectsOn(mainPlayer), isFalse);
+
+        runtime.dispose();
+        await mainPlayer.dispose();
+      });
+    });
   });
+}
+
+class _FailingPrecompileBackend implements ShaderPrecompileBackend {
+  int calls = 0;
+
+  @override
+  Future<ShaderPrecompileResult> compile(ShaderPrecompileRequest request) async {
+    calls++;
+    return const ShaderPrecompileResult(
+      success: false,
+      cacheWarmed: false,
+      elapsed: Duration.zero,
+    );
+  }
 }

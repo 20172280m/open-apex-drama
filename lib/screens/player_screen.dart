@@ -237,6 +237,7 @@ class _StandbyPlayerSlot {
     required this.probe,
     required this.videoKey,
     required this.hadSuperResolution,
+    required this.audioSilenceActive,
     required this.ready,
   });
 
@@ -245,8 +246,10 @@ class _StandbyPlayerSlot {
   final PlayerProbe? probe;
   final GlobalKey videoKey;
   final bool hadSuperResolution;
+  final bool audioSilenceActive;
   final Future<void> ready;
   bool broken = false;
+  bool disposed = false;
 }
 
 class _PlayerScreenState extends ConsumerState<PlayerScreen>
@@ -272,6 +275,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   StreamSubscription<bool>? _completedSub;
   StreamSubscription<Duration>? _positionSub;
   StreamSubscription<bool>? _playingSub;
+  StreamSubscription<bool>? _bufferingSub;
   StreamSubscription<PlayerLog>? _logSub;
 
   /// 复用预取地址开流时的一次性错误监听：地址过期时丢弃缓存重试一次。
@@ -1846,6 +1850,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _completedSub?.cancel();
     _positionSub?.cancel();
     _playingSub?.cancel();
+    _bufferingSub?.cancel();
     _logSub?.cancel();
     _logSub = null;
     _cachedOpenErrorSub?.cancel();
@@ -1884,6 +1889,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   void _observeProgress(Player player) {
     _positionSub?.cancel();
     _playingSub?.cancel();
+    _bufferingSub?.cancel();
     _danmakuClock.value = player.state.position;
     _positionSub = player.stream.position.listen((Duration position) {
       _danmakuClock.value = position;
@@ -1893,6 +1899,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _maybePreloadNext(position);
       _maybePrefetchAndroidHead(player, position);
       _maybeSchedulePreRoll(player, position);
+    });
+    _bufferingSub = player.stream.buffering.listen((bool buffering) {
+      if (buffering && !_handoffCommitting && !_preRollIgnited) {
+        _preRollScheduler.cancel();
+      }
     });
     // 弹幕层与播放状态同步：暂停即冻结，恢复后按真实进度继续。
     _danmakuPlaying.value = player.state.playing;
@@ -3196,6 +3207,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _srRuntime.cancelBackgroundCompile();
       }
       if (bossAutoStopNotifier.value) {
+        _cancelSeamlessHandoff(disposePreloadIfIgnited: true);
         if (cast != null) {
           _bossPausedByMe = true;
           unawaited(
@@ -4042,11 +4054,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _srRuntime.relinquishBackgroundCompilePause(player);
       }
     }
-    if (player.state.playing) {
+    if (player.state.playing || _preRollIgnited || _handoffCommitting) {
       _cancelSeamlessHandoff(disposePreloadIfIgnited: true);
-      if (identical(_silenceResetPlayer, player)) {
-        _resetSilenceOnMain(player);
-      }
+    }
+    if (player.state.playing && identical(_silenceResetPlayer, player)) {
+      _resetSilenceOnMain(player);
     }
     player.playOrPause();
   }
@@ -4791,8 +4803,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (slot == null) {
       return;
     }
+    slot.disposed = true;
     slot.probe?.release();
-    unawaited(_stopAndDisposePreload(slot.player));
+    unawaited(
+      _stopAndDisposePreload(
+        slot.player,
+        silenceActive: slot.audioSilenceActive,
+      ),
+    );
   }
 
   /// 释放预加载与常驻待机槽（退页 / 切清晰度 / 进小窗 / 关闭开关时调用）。
@@ -4823,6 +4841,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       probe: probe,
       videoKey: videoKey,
       hadSuperResolution: hadSuperResolution,
+      audioSilenceActive: audioSilenceActive,
       ready: ready.future,
     );
     _standbySlot = slot;
@@ -4831,7 +4850,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         if (stopDelay > Duration.zero) {
           await Future<void>.delayed(stopDelay);
         }
-        if (!identical(_standbySlot, slot)) {
+        if (slot.disposed) {
           return;
         }
         if (audioSilenceActive) {
@@ -4847,7 +4866,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         if (!ready.isCompleted) {
           ready.complete();
         }
-        if (slot.broken && identical(_standbySlot, slot)) {
+        if (slot.broken && !slot.disposed && identical(_standbySlot, slot)) {
           _disposeStandbySlot();
         }
       }
@@ -4908,7 +4927,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         await slot.ready;
         if (superseded() || slot.broken) {
           slot.probe?.release();
-          unawaited(_stopAndDisposePreload(slot.player));
+          unawaited(
+            _stopAndDisposePreload(
+              slot.player,
+              silenceActive: slot.audioSilenceActive,
+            ),
+          );
           return;
         }
         player = slot.player;
@@ -5021,6 +5045,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           texture: controller.rect.value,
           duration: player.state.duration,
           buffer: player.state.buffer,
+          videoWidth: player.state.width ?? player.state.videoParams.dw,
+          videoHeight: player.state.height ?? player.state.videoParams.dh,
         )) {
           if (superseded()) return;
           if (deadline.elapsed >= _preloadLead) {
@@ -5093,6 +5119,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             await fastSetProperty(player, 'audio-stream-silence', 'yes');
             silenceActive = true;
           } catch (_) {}
+          if (superseded()) {
+            return;
+          }
         }
       }
       _preloadVideoKey =
@@ -5158,23 +5187,30 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         currentEpisode: _episode,
       );
 
-  /// 取消在途的微抢跑计时器与门控切屏；若预加载播放器已被微抢跑提前拉起，
-  /// 按需立即静音暂停并回收/释放，防止后台幽灵出声。
+  /// 取消在途的微抢跑计时器与门控切屏；若预加载播放器已被微抢跑或 EOF 门控
+  /// 提前拉起，按需立即静音暂停并回收/释放，同时结束连播过渡态，防止后台幽灵
+  /// 出声或控制层长期被压制。
   void _cancelSeamlessHandoff({bool disposePreloadIfIgnited = false}) {
     _preRollScheduler.cancel();
     _handoffGate?.cancel();
     _handoffGate = null;
     _handoffWatch = null;
-    final bool wasIgnited = _preRollIgnited;
+    final bool wasActive = _preRollIgnited || _handoffCommitting;
     _preRollIgnited = false;
     _handoffCommitting = false;
-    if (wasIgnited && disposePreloadIfIgnited) {
+    if (wasActive) {
+      _endAutoAdvanceTransition();
+    }
+    if (wasActive && disposePreloadIfIgnited) {
       final Player? pre = _preloadPlayer;
       if (pre != null) {
         unawaited(fastSetVolume(pre, 0).catchError((Object _) {}));
         unawaited(fastPause(pre).catchError((Object _) {}));
       }
       _disposePreload(recycle: true);
+      if (mounted && !_disposing) {
+        setState(() {});
+      }
     }
   }
 
@@ -5223,6 +5259,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         !_playing) {
       return;
     }
+    final Player? currentPlayer = _player;
+    if (currentPlayer == null ||
+        !currentPlayer.state.playing ||
+        currentPlayer.state.buffering ||
+        currentPlayer.state.completed) {
+      return;
+    }
     final Player? nextPlayer = _preloadPlayer;
     if (nextPlayer == null) {
       return;
@@ -5246,7 +5289,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _handoffGate = gate;
     gate.start(
       player: nextPlayer,
-      requireDelta: _preloadWarmed,
+      requireDelta: _preloadWarmed || nextPlayer.state.position > Duration.zero,
       onCommit: () {
         if (!mounted || !identical(_handoffGate, gate)) {
           return;
@@ -5364,7 +5407,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _handoffGate = gate;
     gate.start(
       player: nextPlayer,
-      requireDelta: _preloadWarmed,
+      requireDelta: _preloadWarmed || nextPlayer.state.position > Duration.zero,
       onCommit: () {
         if (!mounted || !identical(_handoffGate, gate)) {
           return;
@@ -5414,7 +5457,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     final PlayerProbe? oldProbe = _probe;
     final GlobalKey oldVideoKey = _mainVideoKey;
     final bool oldHadSr =
-        _superResolutionSupported && _srMode != SuperResolutionMode.off;
+        _superResolutionSupported &&
+        oldPlayer != null &&
+        (_srRuntime.mayHaveEffectsOn(oldPlayer) ||
+            _srMode != SuperResolutionMode.off);
     final bool oldHadSilence =
         oldPlayer != null && identical(_silenceResetPlayer, oldPlayer);
     if (oldHadSilence) {
@@ -7503,6 +7549,8 @@ bool _windowsPreloadReady(Rect? texture, PlayerState state) =>
       texture: texture,
       duration: state.duration,
       buffer: state.buffer,
+      videoWidth: state.width ?? state.videoParams.dw,
+      videoHeight: state.height ?? state.videoParams.dh,
     );
 
 /// 上下滑松手方向：1 = 下一集，-1 = 上一集，0 = 回弹。
