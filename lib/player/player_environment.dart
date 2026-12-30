@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
+import '../models/playback.dart';
 import '../services/diagnostic_log.dart';
 import 'video_output.dart';
 
@@ -47,6 +48,28 @@ const List<(PlayerErrorKind, List<String>)> _errorKeys = [
   (PlayerErrorKind.audio, ['ao/', 'audio', 'device']),
   (PlayerErrorKind.open, ['open', 'load']),
 ];
+
+/// 把分段流（如电影）的独立音轨挂到 mpv；没有独立音轨时清空列表。
+///
+/// 不能把 `audio-files` 设为空字符串：mpv 会把它当成一个空路径去打开，
+/// 短剧开流时报 `Cannot open file ''`。也不能用 `setProperty('audio-files', url)`
+/// 一次性写入：`audio-files` 是路径列表选项，Unix 平台按 `:` 分隔会把
+/// `https://...` 拆成两项；`change-list ... append` 单条追加不解析分隔符。
+Future<void> applyExternalAudioTrack(
+  Player player,
+  PlaybackBundle bundle,
+) async {
+  final dynamic platform = player.platform;
+  await platform.command(<String>['change-list', 'audio-files', 'clr', '']);
+  if (bundle.audioUrl.isNotEmpty) {
+    await platform.command(<String>[
+      'change-list',
+      'audio-files',
+      'append',
+      bundle.audioUrl,
+    ]);
+  }
+}
 
 /// 一路播放器的诊断探针：只订阅事件流、在固定节点记一条，不起定时器；
 /// 事件名与字段名固定，值只有布尔 / 数值 / 自带 enum，mpv 原文不落盘。

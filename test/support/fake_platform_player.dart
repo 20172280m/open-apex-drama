@@ -15,6 +15,10 @@ class FakePlatformPlayer extends PlatformPlayer {
 
   /// 按发生顺序记录的调用与事件，如 `open:`、`stop`、`episodeEnd`、`dispose`。
   final List<String> calls = <String>[];
+  final Map<String, String> properties = <String, String>{};
+
+  /// 当前 `audio-files` 列表；用于验证外挂音轨清空与单条追加。
+  final List<String> audioFiles = <String>[];
   bool disposed = false;
   Future<void> Function()? onPause;
 
@@ -124,7 +128,25 @@ class FakePlatformPlayer extends PlatformPlayer {
 
   /// 播放页通过 `(platform as dynamic).setProperty` 设置解密密钥与 UA。
   Future<void> setProperty(String name, String value) async {
+    properties[name] = value;
     calls.add('setProperty:$name');
+  }
+
+  /// 播放页通过 `(platform as dynamic).command` 管理外挂音轨列表。
+  Future<void> command(List<String> args) async {
+    calls.add('command:${args.join(' ')}');
+    if (args.length < 3 ||
+        args[0] != 'change-list' ||
+        args[1] != 'audio-files') {
+      return;
+    }
+    if (args[2] == 'clr') {
+      audioFiles.clear();
+      properties['audio-files'] = '';
+    } else if (args[2] == 'append' && args.length >= 4 && args[3].isNotEmpty) {
+      audioFiles.add(args[3]);
+      properties['audio-files'] = args[3];
+    }
   }
 
   @override

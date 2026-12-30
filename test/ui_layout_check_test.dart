@@ -1781,6 +1781,8 @@ class _MiniPlayerBackend extends media.PlatformPlayer {
 
   Future<void> setProperty(String key, String value) async {}
 
+  Future<void> command(List<String> args) async {}
+
   // 播放页改成「先 play:false 开流、seek 到位再起播」后，起播会显式调
   // play/pause；假播放器不实现会抛 UnimplementedError，页面直接落错误态。
   @override

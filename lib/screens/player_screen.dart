@@ -2169,6 +2169,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       }
       if (superseded()) return;
       await _configureWindowsAudio(player);
+      await applyExternalAudioTrack(player, bundle);
       if (superseded()) return;
       // play:false —— 不能让 open 自己起播。
       //
@@ -4579,6 +4580,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         'user-agent',
         kCdnUserAgent,
       );
+      await applyExternalAudioTrack(player, bundle);
       if (_isWindowsPlatform) {
         await _configureWindowsAudio(player);
         await player.open(Media(chosen.url), play: false);
