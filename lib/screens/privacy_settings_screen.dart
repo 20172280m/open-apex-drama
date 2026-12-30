@@ -4,6 +4,7 @@ import '../app_state/privacy_prefs.dart';
 import '../app_state/search_history.dart';
 import '../theme/app_colors.dart';
 import '../widgets/ambient_glow.dart';
+import '../widgets/duo_layout.dart';
 import '../widgets/page_header.dart';
 import '../widgets/page_layout.dart';
 import '../widgets/setting_tile.dart';
@@ -67,49 +68,55 @@ class PrivacySettingsScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final AppColors colors = context.colors;
-    final double horizontal = horizontalPagePadding(context);
 
     return Scaffold(
       backgroundColor: colors.page,
-      body: AmbientGlow(
-        child: Column(
-          children: <Widget>[
-            const PageHeader(title: '隐私设置'),
-            Expanded(
-              child: ListView(
-                padding: EdgeInsets.fromLTRB(horizontal, 10, horizontal, 28),
-                children: <Widget>[
-                  _TelemetryCard(onResetId: () => _resetInstallId(context)),
-                  const SizedBox(height: 16),
-                  const _PrivacyNoticeCard(),
-                  const SizedBox(height: 16),
-                  ValueListenableBuilder<List<String>>(
-                    valueListenable: searchHistory,
-                    builder:
-                        (BuildContext context, List<String> history, _) {
-                          return SettingsGroup(
-                            children: <Widget>[
-                              SettingTile(
-                                icon: Icons.history_rounded,
-                                title: '清空搜索历史',
-                                value: history.isEmpty
-                                    ? '暂无记录'
-                                    : '${history.length} 条',
-                                showDivider: false,
-                                onTap: history.isEmpty
-                                    ? null
-                                    : () => _confirmClearSearchHistory(context),
-                              ),
-                            ],
-                          );
-                        },
-                  ),
-                ],
+      body: AmbientGlow(child: AdaptivePage(child: Builder(builder: _buildContent))),
+    );
+  }
+
+  /// 边距按 [AdaptivePage] 扣除安全区后的宽度算，因此放在它之下构建。
+  Widget _buildContent(BuildContext context) {
+    // 整段文字的阅读页：Duo 内屏横向限宽，其余沿用页面边距。
+    final double horizontal = DuoPose.of(context) == null
+        ? horizontalPagePadding(context)
+        : horizontalFormPadding(context);
+    return Column(
+      children: <Widget>[
+        const PageHeader(title: '隐私设置'),
+        Expanded(
+          child: ListView(
+            padding: EdgeInsets.fromLTRB(horizontal, 10, horizontal, 28),
+            children: <Widget>[
+              _TelemetryCard(onResetId: () => _resetInstallId(context)),
+              const SizedBox(height: 16),
+              const _PrivacyNoticeCard(),
+              const SizedBox(height: 16),
+              ValueListenableBuilder<List<String>>(
+                valueListenable: searchHistory,
+                builder:
+                    (BuildContext context, List<String> history, _) {
+                      return SettingsGroup(
+                        children: <Widget>[
+                          SettingTile(
+                            icon: Icons.history_rounded,
+                            title: '清空搜索历史',
+                            value: history.isEmpty
+                                ? '暂无记录'
+                                : '${history.length} 条',
+                            showDivider: false,
+                            onTap: history.isEmpty
+                                ? null
+                                : () => _confirmClearSearchHistory(context),
+                          ),
+                        ],
+                      );
+                    },
               ),
-            ),
-          ],
+            ],
+          ),
         ),
-      ),
+      ],
     );
   }
 }
