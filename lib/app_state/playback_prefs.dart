@@ -108,12 +108,95 @@ const String _kRateKey = 'playback.rate.v1';
 const String _kAutoPlayKey = 'playback.autoPlay.v1';
 const String _kDefinitionKey = 'playback.definition.v1';
 const String _windowsPreloadKey = 'playback.windowsPreload.v1';
+const String _kDesktopVolumeKey = 'playback.desktopVolume.v1';
+const String _kDesktopMutedKey = 'playback.desktopMuted.v1';
+const String _kDesktopLastNonZeroVolumeKey =
+    'playback.desktopLastNonZeroVolume.v1';
+// 兼容早期仅 Windows 版本写过的 key：读取时回退，写入统一写新 key。
+const String _kLegacyWindowsVolumeKey = 'playback.windowsVolume.v1';
+const String _kLegacyWindowsMutedKey = 'playback.windowsMuted.v1';
 const String _kSurfaceCompatKey = 'playback.surfaceTextureCompat.v1';
 const String _kPortraitControlsKey = 'playback.portraitControls.v1';
 const String _kLandscapeGestureKey = 'playback.landscapeVerticalGesture.v1';
 const String _kSrModeKey = 'playback.superResolutionMode.v1';
 const String _kSrTierKey = 'playback.superResolutionTier.v1';
 bool windowsPreloadEnabled = true;
+
+/// 桌面端（Windows / macOS / Linux）全局播放音量默认值（0.0–1.0，对应播放器 0–100）。
+const double kDefaultDesktopVolume = 1.0;
+
+/// 音量不高于该阈值时按静音处理（与播放页滑杆判定一致）。
+const double kDesktopVolumeMuteThreshold = 0.01;
+
+/// 无有效历史非零音量时，取消静音的兜底音量。
+const double kDesktopUnmuteFallbackVolume = 0.5;
+
+/// 是否为使用应用内全局音量的桌面平台（Windows / macOS / Linux）。
+///
+/// 使用 [defaultTargetPlatform] 便于 widget 测试通过 override 覆盖各平台。
+bool get isDesktopAudioPlatform =>
+    defaultTargetPlatform == TargetPlatform.windows ||
+    defaultTargetPlatform == TargetPlatform.macOS ||
+    defaultTargetPlatform == TargetPlatform.linux;
+
+/// 桌面端全局音频状态：音量、静音与上次非零音量作为一个原子值对象，
+/// 避免同时更新时触发多次通知产生短暂撕裂态。
+@immutable
+class DesktopAudioState {
+  const DesktopAudioState({
+    this.volume = kDefaultDesktopVolume,
+    this.muted = false,
+    this.lastNonZeroVolume = kDefaultDesktopVolume,
+  });
+
+  final double volume;
+  final bool muted;
+
+  /// 最近一次有效的非零音量（> [kDesktopVolumeMuteThreshold]）：
+  /// 拖到 0 或点击静音时保留它，取消静音时恢复到该值；仅无有效历史值时
+  /// 回落到 [kDesktopUnmuteFallbackVolume]。
+  final double lastNonZeroVolume;
+
+  /// 下发给底层播放器的目标音量（0–100）。
+  double get effectivePlayerVolume => muted ? 0.0 : volume * 100;
+
+  /// 取消静音时应恢复到的目标音量（0.0–1.0）。
+  double get unmuteTargetVolume {
+    if (volume.isFinite && volume > kDesktopVolumeMuteThreshold) {
+      return volume.clamp(0.0, 1.0).toDouble();
+    }
+    if (lastNonZeroVolume.isFinite &&
+        lastNonZeroVolume > kDesktopVolumeMuteThreshold) {
+      return lastNonZeroVolume.clamp(0.0, 1.0).toDouble();
+    }
+    return kDesktopUnmuteFallbackVolume;
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is DesktopAudioState &&
+      other.volume == volume &&
+      other.muted == muted &&
+      other.lastNonZeroVolume == lastNonZeroVolume;
+
+  @override
+  int get hashCode => Object.hash(volume, muted, lastNonZeroVolume);
+}
+
+/// 桌面端（Windows / macOS / Linux）全局播放音量与静音态：
+/// 跨剧、跨页（含看剧信息流）与重启后沿用；移动端不读写该值。
+final ValueNotifier<DesktopAudioState> desktopAudioNotifier =
+    ValueNotifier<DesktopAudioState>(const DesktopAudioState());
+
+Future<void>? _desktopAudioSaveInFlight;
+bool _desktopAudioSaveDirty = false;
+
+double? _parseStoredDesktopVolume(Object? raw) {
+  if (raw is! num) return null;
+  final double value = raw.toDouble();
+  if (!value.isFinite || value < 0.0 || value > 1.0) return null;
+  return value;
+}
 
 /// 超分偏好字符串 key（默认关闭、性能档）；枚举解析在 `player/super_resolution.dart`。
 final ValueNotifier<String> superResolutionModeNotifier = ValueNotifier<String>(
@@ -196,6 +279,36 @@ Future<void> loadPlaybackPrefs() async {
     if (rate != null && rate > 0) {
       playbackRateNotifier.value = rate;
     }
+    if (isDesktopAudioPlatform) {
+      final Object? rawVolume = prefs.containsKey(_kDesktopVolumeKey)
+          ? prefs.get(_kDesktopVolumeKey)
+          : prefs.get(_kLegacyWindowsVolumeKey);
+      final double normalizedVolume =
+          _parseStoredDesktopVolume(rawVolume) ?? kDefaultDesktopVolume;
+      final Object? rawMuted = prefs.containsKey(_kDesktopMutedKey)
+          ? prefs.get(_kDesktopMutedKey)
+          : prefs.get(_kLegacyWindowsMutedKey);
+      final bool savedMuted = rawMuted is bool ? rawMuted : false;
+      final double? savedLastNonZero = _parseStoredDesktopVolume(
+        prefs.get(_kDesktopLastNonZeroVolumeKey),
+      );
+      final double normalizedLastNonZero;
+      if (savedLastNonZero != null &&
+          savedLastNonZero > kDesktopVolumeMuteThreshold) {
+        normalizedLastNonZero = savedLastNonZero;
+      } else if (normalizedVolume > kDesktopVolumeMuteThreshold) {
+        normalizedLastNonZero = normalizedVolume;
+      } else {
+        normalizedLastNonZero = kDesktopUnmuteFallbackVolume;
+      }
+      desktopAudioNotifier.value = DesktopAudioState(
+        volume: normalizedVolume,
+        muted: savedMuted || normalizedVolume <= kDesktopVolumeMuteThreshold,
+        lastNonZeroVolume: normalizedLastNonZero,
+      );
+    } else {
+      desktopAudioNotifier.value = const DesktopAudioState();
+    }
     if (superResolutionSupported) {
       final SuperResolutionMode mode = SuperResolutionMode.fromStorage(
         prefs.getString(_kSrModeKey),
@@ -223,6 +336,109 @@ Future<void> loadPlaybackPrefs() async {
     surfaceTextureCompatNotifier.value = false;
     superResolutionModeNotifier.value = 'off';
     superResolutionTierNotifier.value = 'performance';
+    desktopAudioNotifier.value = const DesktopAudioState();
+  }
+}
+
+/// 更新桌面端全局音量与静音态并串行落盘（尾合并，避免滑杆拖动并发写盘）。
+///
+/// - 当 [volume] 大于静音阈值且 [rememberNonZero] 为 true 时，同步更新
+///   `lastNonZeroVolume`；拖到 0 静音或仅切静音态时保留上次非零音量。
+/// - 滑杆连续拖动期间可将 [rememberNonZero] 设为 false，待松手若停在非零
+///   音量再提交，避免从 30% 拖到 0% 途中被极小中间帧覆盖。
+/// - 非桌面平台为空操作，不改动全局状态也不写盘。
+Future<void> saveDesktopAudioState({
+  double? volume,
+  bool? muted,
+  double? lastNonZeroVolume,
+  bool rememberNonZero = true,
+}) {
+  if (!isDesktopAudioPlatform) {
+    return Future<void>.value();
+  }
+  final DesktopAudioState current = desktopAudioNotifier.value;
+  final double nextVolume = (volume != null && volume.isFinite)
+      ? volume.clamp(0.0, 1.0).toDouble()
+      : current.volume;
+  final bool nextMuted = muted ?? current.muted;
+  double nextLastNonZero = current.lastNonZeroVolume;
+  if (lastNonZeroVolume != null &&
+      lastNonZeroVolume.isFinite &&
+      lastNonZeroVolume > kDesktopVolumeMuteThreshold) {
+    nextLastNonZero = lastNonZeroVolume.clamp(0.0, 1.0).toDouble();
+  } else if (rememberNonZero &&
+      !nextMuted &&
+      nextVolume > kDesktopVolumeMuteThreshold) {
+    nextLastNonZero = nextVolume;
+  }
+  if (!nextLastNonZero.isFinite ||
+      nextLastNonZero <= kDesktopVolumeMuteThreshold) {
+    nextLastNonZero = kDesktopUnmuteFallbackVolume;
+  }
+  desktopAudioNotifier.value = DesktopAudioState(
+    volume: nextVolume,
+    muted: nextMuted,
+    lastNonZeroVolume: nextLastNonZero,
+  );
+  return _enqueueDesktopAudioPersist();
+}
+
+/// 切换桌面端全局静音状态：
+/// - 静音时保留当前有效非零音量；
+/// - 取消静音时恢复到 `lastNonZeroVolume`（无有效历史值时兜底 50%）。
+Future<void> toggleDesktopMute() {
+  if (!isDesktopAudioPlatform) {
+    return Future<void>.value();
+  }
+  final DesktopAudioState current = desktopAudioNotifier.value;
+  if (current.muted) {
+    final double restored = current.unmuteTargetVolume;
+    return saveDesktopAudioState(
+      volume: restored,
+      muted: false,
+      lastNonZeroVolume: restored,
+    );
+  }
+  final double remembered = current.volume > kDesktopVolumeMuteThreshold
+      ? current.volume
+      : current.lastNonZeroVolume;
+  return saveDesktopAudioState(
+    volume: current.volume,
+    muted: true,
+    lastNonZeroVolume: remembered,
+  );
+}
+
+Future<void> _enqueueDesktopAudioPersist() {
+  _desktopAudioSaveDirty = true;
+  final Future<void>? existing = _desktopAudioSaveInFlight;
+  if (existing != null) {
+    return existing;
+  }
+  final Future<void> task = _flushDesktopAudioPersist();
+  _desktopAudioSaveInFlight = task;
+  return task;
+}
+
+Future<void> _flushDesktopAudioPersist() async {
+  try {
+    while (_desktopAudioSaveDirty) {
+      _desktopAudioSaveDirty = false;
+      final DesktopAudioState snapshot = desktopAudioNotifier.value;
+      try {
+        final SharedPreferences prefs = await SharedPreferences.getInstance();
+        await prefs.setDouble(_kDesktopVolumeKey, snapshot.volume);
+        await prefs.setBool(_kDesktopMutedKey, snapshot.muted);
+        await prefs.setDouble(
+          _kDesktopLastNonZeroVolumeKey,
+          snapshot.lastNonZeroVolume,
+        );
+      } catch (_) {
+        // 落盘失败不影响本次播放，内存态已更新。
+      }
+    }
+  } finally {
+    _desktopAudioSaveInFlight = null;
   }
 }
 
