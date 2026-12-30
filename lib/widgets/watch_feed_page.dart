@@ -169,16 +169,21 @@ class WatchFeedPage extends StatelessWidget {
         Align(
           alignment: Alignment.bottomCenter,
           child: Padding(
-            padding: EdgeInsets.fromLTRB(
-              paned
-                  ? layout.infoLeft +
-                        FeedStageLayout.margin +
-                        (layout.split ? 0 : safe.left)
-                  : 20 + safe.left,
-              paned ? layout.contentTop : 0,
-              20 + safe.right,
-              math.max(22, safe.bottom + 8),
-            ),
+            // 只有 iPhone Duo（有竖栏，或分了窗格）才按安全区留白：竖栏姿态
+            // 没有底部标签栏，页面一直铺到主屏幕指示条底下。其它设备保持
+            // 原来的固定留白，位置一点不动。
+            padding: paned || layout.pose != null
+                ? EdgeInsets.fromLTRB(
+                    paned
+                        ? layout.infoLeft +
+                              FeedStageLayout.margin +
+                              (layout.split ? 0 : safe.left)
+                        : 20 + safe.left,
+                    paned ? layout.contentTop : 0,
+                    20 + safe.right,
+                    math.max(22, safe.bottom + 8),
+                  )
+                : const EdgeInsets.fromLTRB(20, 0, 20, 22),
             child: Column(
               // 分窗格后占满整格：信息从标题栏下方读起，按钮留在底部原位。
               mainAxisSize: paned ? MainAxisSize.max : MainAxisSize.min,

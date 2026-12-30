@@ -733,8 +733,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
               ),
             ),
-            // 与窄屏列表同一开关、同一平台限制：桌面宽屏面板也放一份（issue #88）。
-            if (!kIsWeb && defaultTargetPlatform != TargetPlatform.iOS)
+            // 与窄屏列表同一开关：桌面宽屏面板也放一份（issue #88）。
+            // iPhone Duo 是触屏无遥控场景，各姿态都不展示。
+            if (!isIPhoneDuo(context))
               ValueListenableBuilder<bool>(
                 valueListenable: tvControlModeNotifier,
                 builder: (BuildContext context, bool enabled, _) {

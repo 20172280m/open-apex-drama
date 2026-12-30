@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -244,32 +243,27 @@ class _AppShellState extends ConsumerState<AppShell> {
           final DuoPose? pose = DuoPose.of(context);
           final bool wide =
               pose == null && constraints.maxWidth >= _wideLayoutBreakpoint;
-          // 按收起 / 展开的目标宽度给内容算排版尺寸：动画期间只有侧边栏
-          // 自己在变，七页不必逐帧重建。
-          final double sideNavWidth = wide
-              ? AppSideNav.widthOf(context, collapsed: _sideNavCollapsed)
-              : 0;
-          Widget page(Widget child) =>
-              HorizontalInsetPane(leadingWidth: sideNavWidth, child: child);
+          // iPhone Duo 各姿态的导航都没有榜单 / 最近更新这两项（HIG：功能
+          // 不随姿态增减），首页入口改走 push；其它设备照旧切页签。
+          final bool duo = isIPhoneDuo(context);
+          Widget page(Widget child) => HorizontalInsetPane(child: child);
           final Widget content = IndexedStack(
             key: _contentKey,
             index: _index,
             children: <Widget>[
               page(
                 HomeScreen(
-                  // 只有侧边栏里有这两个页签；其余布局为 null，首页改走 push。
-                  onOpenRankTab: wide ? () => _selectTab(_rankTab) : null,
-                  onOpenUpdatesTab: wide ? () => _selectTab(_updatesTab) : null,
+                  onOpenRankTab: duo ? null : () => _selectTab(_rankTab),
+                  onOpenUpdatesTab: duo
+                      ? null
+                      : () => _selectTab(_updatesTab),
                 ),
               ),
               page(const CategoryScreen()),
               // 焦点停在导航上时停播只对遥控器成立：触屏下 _navHasFocus
               // 可能是上一次遥控留下的，不能继续压着看剧的 active。
-              _ImmersivePane(
-                leadingWidth: sideNavWidth,
-                child: WatchFeedScreen(
-                  active: _index == _feedTab && !(_remoteInput && _navHasFocus),
-                ),
+              WatchFeedScreen(
+                active: _index == _feedTab && !(_remoteInput && _navHasFocus),
               ),
               page(const RankScreen(showBack: false)),
               page(const RecentUpdatesScreen(showBack: false)),
@@ -305,10 +299,9 @@ class _AppShellState extends ConsumerState<AppShell> {
               body: Stack(
                 fit: StackFit.expand,
                 children: <Widget>[
-                  // 光晕铺满全窗：玻璃侧边栏背后取色、竖栏与刘海侧的底衬
-                  // 都是这层。没有侧边留空的手机竖屏由页面自己画，不重复。
-                  if (wide || MediaQuery.paddingOf(context).horizontal > 0)
-                    const AmbientGlowBackdrop(),
+                  // 光晕铺满全窗：玻璃侧边栏背后取色、iPhone Duo 竖栏的底衬
+                  // 都是这层。其余布局由页面自己画，不重复。
+                  if (wide || pose != null) const AmbientGlowBackdrop(),
                   if (wide)
                     Row(
                       children: <Widget>[
@@ -355,27 +348,6 @@ class _AppShellState extends ConsumerState<AppShell> {
           );
         },
       ),
-    );
-  }
-}
-
-/// 看剧页专用：画面铺满到竖栏 / 刘海底下，只在有侧边栏时去掉已被它占用的
-/// 左侧。右侧安全区原样留给页面，由页面自己把文字和按钮让出来。
-class _ImmersivePane extends StatelessWidget {
-  const _ImmersivePane({required this.leadingWidth, required this.child});
-
-  final double leadingWidth;
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    final MediaQueryData data = MediaQuery.of(context);
-    return MediaQuery(
-      data: data.copyWith(
-        size: Size(math.max(0, data.size.width - leadingWidth), data.size.height),
-        padding: leadingWidth > 0 ? data.padding.copyWith(left: 0) : null,
-      ),
-      child: child,
     );
   }
 }

@@ -648,7 +648,7 @@ class _SearchBodyState extends ConsumerState<_SearchBody>
                   // 在宽屏上是名次在最左、热度在最右，中间空一大片。
                   final double width = constraints.crossAxisExtent;
                   final PaneSplit? split =
-                      allowColumns && width + 6 >= kTwoPaneMinWidth
+                      allowColumns && reflowsToTwoPanes(context, width + 6)
                       ? paneSplit(context, width: width, margin: horizontal + 6)
                       : null;
                   final int columns = split == null ? 1 : 2;

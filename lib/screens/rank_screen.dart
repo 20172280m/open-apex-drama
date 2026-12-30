@@ -232,7 +232,7 @@ class _RankScreenState extends ConsumerState<RankScreen> {
           isActor: actorSkeleton,
         ),
         SliverToBoxAdapter(
-          child: SizedBox(height: 24 + MediaQuery.paddingOf(context).bottom),
+          child: SizedBox(height: 24 + duoBottomInset(context)),
         ),
       ];
     }
@@ -276,7 +276,7 @@ class _RankScreenState extends ConsumerState<RankScreen> {
         onOpen: _openDrama,
       ),
       SliverToBoxAdapter(
-        child: SizedBox(height: 24 + MediaQuery.paddingOf(context).bottom),
+        child: SizedBox(height: 24 + duoBottomInset(context)),
       ),
     ];
   }

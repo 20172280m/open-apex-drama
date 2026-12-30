@@ -265,17 +265,21 @@ void main() {
   };
 
   /// 今天的单页叠层：信息压在画面左下，标题栏在顶部居中。
+  ///
+  /// [duo] 为 false（普通手机、平板、安卓）：底部是原来的固定留白 22，不看
+  /// 安全区。
   void expectOverlay(
     WidgetTester tester,
     Size size, {
     double safeTop = 0,
     double safeRight = 0,
+    bool duo = true,
   }) {
     final Rect page = tester.getRect(find.byType(WatchFeedPage));
     expect(page.topLeft, Offset.zero);
     expect(page.width, size.width);
     // 底部有标签栏时安全区已被它吃掉。
-    final double safeBottom = page.height < size.height ? 0 : 34;
+    final double safeBottom = !duo || page.height < size.height ? 0 : 34;
     final double bottom =
         page.height - (safeBottom + 8 > 22 ? safeBottom + 8 : 22);
     final Drama drama = current(tester);
@@ -579,14 +583,14 @@ void main() {
 
     testWidgets('普通 iPhone 与 iPad：与原来一致', (WidgetTester tester) async {
       await pumpApp(tester, const Size(402, 874), duo: false);
-      expectOverlay(tester, const Size(402, 874), safeTop: 47);
+      expectOverlay(tester, const Size(402, 874), safeTop: 47, duo: false);
       expect(
         tester.getRect(find.byType(Video)),
         tester.getRect(find.byType(WatchFeedPage)),
       );
       resize(tester, const Size(1180, 820), duo: false);
       await settle(tester);
-      expectOverlay(tester, const Size(1180, 820), safeTop: 47);
+      expectOverlay(tester, const Size(1180, 820), safeTop: 47, duo: false);
       expect(
         tester.getRect(find.byType(Video)),
         tester.getRect(find.byType(WatchFeedPage)),
@@ -597,7 +601,7 @@ void main() {
     testWidgets('安卓同尺寸同安全区：版面与控件树都不变', (WidgetTester tester) async {
       await pumpApp(tester, _innerLandscape, platform: TargetPlatform.android);
       await setFold(tester, HingeStatus.partiallyOpen);
-      expectOverlay(tester, _innerLandscape, safeRight: _strip);
+      expectOverlay(tester, _innerLandscape, safeRight: _strip, duo: false);
       expect(tester.getRect(find.byType(Video)), Offset.zero & _innerLandscape);
       // mediacodec_embed 的 PlatformView 多包一层就黑屏：Video 到页面根
       // 的这条链必须和改动前一模一样。

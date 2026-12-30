@@ -7,6 +7,7 @@ import '../models/series_detail.dart';
 import '../theme/detail_palette.dart';
 import 'app_pill_button.dart';
 import 'duo_fold.dart';
+import 'duo_layout.dart';
 import 'poster_artwork.dart';
 
 /// 桌面端 / 宽屏详情页双栏主体（宽度 >= 840px 时启用）。
@@ -62,8 +63,8 @@ class DramaDetailDesktopBody extends StatefulWidget {
 class _DramaDetailDesktopBodyState extends State<DramaDetailDesktopBody> {
   static const int _pageSize = 30;
 
-  /// 左栏占比与上下限：桌面宽窗停在原设计的 396，窄到 840 上下时跟着收，
-  /// 免得右侧选集网格被挤到不足一半。
+  /// iPhone Duo 上左栏的占比与上下限：内屏展平时跟着窗口收窄，免得右侧
+  /// 选集网格被挤到不足一半。其它设备左栏固定 [_infoMaxWidth]。
   static const double _infoWidthFactor = 0.42;
   static const double _infoMinWidth = 300;
   static const double _infoMaxWidth = 396;
@@ -109,8 +110,12 @@ class _DramaDetailDesktopBodyState extends State<DramaDetailDesktopBody> {
             SizedBox(
               key: const Key('detail-info-column'),
               width: widget.fold?.leading ??
-                  (constraints.maxWidth * _infoWidthFactor)
-                      .clamp(_infoMinWidth, _infoMaxWidth),
+                  (isIPhoneDuo(context)
+                      ? (constraints.maxWidth * _infoWidthFactor).clamp(
+                          _infoMinWidth,
+                          _infoMaxWidth,
+                        )
+                      : _infoMaxWidth),
               child: _LeftInfoPanel(
                 drama: widget.drama,
                 totalCount: _totalCount,
@@ -466,20 +471,24 @@ class _RightEpisodePanelState extends State<_RightEpisodePanel> {
                 ),
               ),
               const SizedBox(width: 10),
-              // 双栏收窄后这行放不下完整提示，截断而不是溢出。
+              // 双栏收窄后这行放不下完整提示，截断而不是溢出；放得下时
+              // 文字仍是自己的宽度，后面的按钮照旧靠右。
               Expanded(
-                child: Text(
-                  widget.totalCount > 0
-                      ? widget.seasons.isNotEmpty
-                          ? '共 ${widget.totalCount} 集 · 当前第 ${widget.selectedEpisode} 集 · 点击季名可切换不同季'
-                          : '共 ${widget.totalCount} 集 · 当前第 ${widget.selectedEpisode} 集'
-                      : '暂未开播',
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    color: palette.textSecondary,
+                child: Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: Text(
+                    widget.totalCount > 0
+                        ? widget.seasons.isNotEmpty
+                            ? '共 ${widget.totalCount} 集 · 当前第 ${widget.selectedEpisode} 集 · 点击季名可切换不同季'
+                            : '共 ${widget.totalCount} 集 · 当前第 ${widget.selectedEpisode} 集'
+                        : '暂未开播',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      color: palette.textSecondary,
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                   ),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
                 ),
               ),
               if (rangeCount > 1)
@@ -580,8 +589,9 @@ class _RightEpisodePanelState extends State<_RightEpisodePanel> {
                     .clamp(5, 8);
                 final int count = endEp - startEp + 1;
                 return GridView.builder(
-                  // 不清零会把底部安全区当成内边距，卡片下方多出一截空白。
-                  padding: EdgeInsets.zero,
+                  // 不清零会把底部安全区当成内边距，卡片下方多出一截空白
+                  // （iPhone Duo 竖栏姿态页面一直铺到主屏幕指示条底下）。
+                  padding: isIPhoneDuo(context) ? EdgeInsets.zero : null,
                   shrinkWrap: true,
                   physics: const NeverScrollableScrollPhysics(),
                   itemCount: count,
@@ -848,8 +858,8 @@ class _DesktopSeasonBarState extends State<_DesktopSeasonBar> {
               ),
             ),
             child: GridView.builder(
-              // 不清零会把底部安全区当成内边距，卡片下方多出一截空白。
-              padding: EdgeInsets.zero,
+              // 同上：iPhone Duo 上不把底部安全区当成内边距。
+              padding: isIPhoneDuo(context) ? EdgeInsets.zero : null,
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
               itemCount: widget.seasons.length,

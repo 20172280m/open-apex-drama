@@ -1,4 +1,3 @@
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -12,6 +11,7 @@ import '../services/update_prompt.dart';
 import '../services/update_service.dart';
 import '../theme/app_colors.dart';
 import '../widgets/app_pill_button.dart';
+import '../widgets/duo_layout.dart';
 import '../widgets/duo_reflow.dart';
 import '../widgets/page_backdrop.dart';
 import '../widgets/page_layout.dart';
@@ -43,11 +43,6 @@ class ProfileScreen extends ConsumerStatefulWidget {
 }
 
 class _ProfileScreenState extends ConsumerState<ProfileScreen> {
-  static bool get _isDesktop =>
-      defaultTargetPlatform == TargetPlatform.windows ||
-      defaultTargetPlatform == TargetPlatform.macOS ||
-      defaultTargetPlatform == TargetPlatform.linux;
-
   String _version = '';
   bool _checkingUpdate = false;
 
@@ -88,8 +83,9 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
     final String? nickname = await showModalBottomSheet<String>(
       context: context,
       backgroundColor: Colors.transparent,
-      // 弹层挂在根导航上，拿到的是整窗安全区，要自己让开侧边状态栏。
-      useSafeArea: true,
+      // 弹层挂在根导航上，拿到的是整窗安全区；iPhone Duo 上要自己让开
+      // 侧边状态栏，其它设备照旧。
+      useSafeArea: isIPhoneDuo(context),
       builder: (BuildContext sheetContext) {
         final AppColors colors = sheetContext.colors;
         return Padding(
@@ -205,11 +201,10 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
         ref.watch(favoritesProvider).value?.length ?? 0;
     final int historyCount = ref.watch(historyProvider).value?.length ?? 0;
 
-    // 内容区够宽时分两栏：身份、统计与按钮在左，菜单在右，一屏看全，
-    // 不再是一条 640 的单列悬在宽屏中间。
-    // 桌面宽窗仍不分栏：那里早先定过居中单列（见下），这次不动。
+    // iPhone Duo 内屏够宽时分两栏：身份、统计与按钮在左，菜单在右，一屏
+    // 看全。平板与桌面宽窗仍是居中单列（见下），不动。
     final double contentWidth = pageContentWidth(context);
-    final PaneSplit? split = !_isDesktop && contentWidth >= kTwoPaneMinWidth
+    final PaneSplit? split = reflowsToTwoPanes(context, contentWidth)
         ? paneSplit(context, width: contentWidth, margin: horizontal)
         : null;
 
@@ -267,6 +262,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
     ];
 
     return PageBackdrop(
+      bottomGlow: true,
       child: SafeArea(
         bottom: false,
         child: ListView(
@@ -274,7 +270,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
             horizontal,
             16,
             horizontal,
-            28 + MediaQuery.paddingOf(context).bottom,
+            28 + duoBottomInset(context),
           ),
           children: <Widget>[
             if (split != null)

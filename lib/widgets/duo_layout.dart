@@ -75,6 +75,12 @@ bool isIPhoneDuo(BuildContext context) =>
         DuoMediaQuery.isFoldableOf(context) ||
         DuoMediaQuery.statusOf(context) != HingeStatus.unknown);
 
+/// 滚动内容末尾要多垫出的底部安全区。iPhone Duo 竖栏姿态没有底部标签栏，
+/// 页面一直铺到主屏幕指示条底下，末尾得垫出来；其它设备为 0，末尾留白与
+/// 原来一样。
+double duoBottomInset(BuildContext context) =>
+    isIPhoneDuo(context) ? MediaQuery.paddingOf(context).bottom : 0;
+
 /// 竖栏里控件上下要让出的空间。状态区与摄像头通常在上方，反向横屏时在
 /// 下方；区域数据比姿态晚到，没有可用数据时按最大高度让位。
 ///
@@ -207,33 +213,32 @@ class DuoStrip extends StatelessWidget {
 /// 把水平安全区从内容区里扣掉，并让子树的 [MediaQuery] 宽度等于真实可用
 /// 宽度。各页按 `MediaQuery.sizeOf` 算列数与边距，不扣会按整窗排版。
 ///
+/// 只在 iPhone Duo 上生效：其它设备原样透传，版面与没有这一层时一样。
+/// 树形不随它变（始终是 Padding + MediaQuery），折痕数据晚到、判定从
+/// 「不是」变成「是」的那一帧，子树的状态不丢。
+///
 /// 刻意保留 viewPadding：子树仍要靠它识别竖栏姿态。
 class HorizontalInsetPane extends StatelessWidget {
-  const HorizontalInsetPane({
-    super.key,
-    required this.child,
-    this.leadingWidth = 0,
-  });
+  const HorizontalInsetPane({super.key, required this.child});
 
   final Widget child;
-
-  /// 同一行里左侧已被占用的宽度（如侧边栏，含其左安全区）。大于 0 时左安全区
-  /// 由占用者负责，这里只扣右侧。
-  final double leadingWidth;
 
   @override
   Widget build(BuildContext context) {
     final MediaQueryData data = MediaQuery.of(context);
-    final double left = leadingWidth > 0 ? 0 : data.padding.left;
-    final double right = data.padding.right;
-    final double width = data.size.width - leadingWidth - left - right;
+    final bool duo = isIPhoneDuo(context);
+    final double left = duo ? data.padding.left : 0;
+    final double right = duo ? data.padding.right : 0;
+    final double width = data.size.width - left - right;
     return Padding(
       padding: EdgeInsets.only(left: left, right: right),
       child: MediaQuery(
-        data: data.copyWith(
-          size: Size(width < 0 ? 0 : width, data.size.height),
-          padding: data.padding.copyWith(left: 0, right: 0),
-        ),
+        data: duo
+            ? data.copyWith(
+                size: Size(width < 0 ? 0 : width, data.size.height),
+                padding: data.padding.copyWith(left: 0, right: 0),
+              )
+            : data,
         child: child,
       ),
     );

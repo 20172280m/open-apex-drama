@@ -12,6 +12,11 @@ import 'duo_layout.dart';
 /// 内容区至少这么宽才分两栏：两栏各自要有一台小屏手机的内容宽度（约 328）。
 const double kTwoPaneMinWidth = 680;
 
+/// 宽 [width] 的内容区是否重排成两栏。只在 iPhone Duo 上做：平板和桌面的
+/// 宽窗各有既定的版面，不跟着改。
+bool reflowsToTwoPanes(BuildContext context, double width) =>
+    width >= kTwoPaneMinWidth && isIPhoneDuo(context);
+
 /// 平放时两栏之间的间距。
 const double kPaneGap = 24;
 
@@ -230,7 +235,7 @@ class ReflowList extends StatelessWidget {
     return LayoutBuilder(
       builder: (BuildContext context, BoxConstraints constraints) {
         final double width = constraints.maxWidth - margin * 2;
-        final PaneSplit? split = width >= kTwoPaneMinWidth
+        final PaneSplit? split = reflowsToTwoPanes(context, width)
             ? paneSplit(context, width: width, margin: margin)
             : null;
         final Widget sliver;

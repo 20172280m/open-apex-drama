@@ -364,11 +364,12 @@ void main() {
       await close(tester);
     });
 
-    testWidgets('iPad 横屏保持单画面', (WidgetTester tester) async {
+    testWidgets('iPad 横屏保持单画面，全屏按钮与原来一样看窗口形状', (WidgetTester tester) async {
       await pumpPlayer(tester, const Size(1180, 820), strip: false);
       await videoSize(tester, 1080, 1920);
       expect(panel, findsNothing);
-      expect(find.byTooltip('全屏'), findsOneWidget);
+      // iPad 不是 iPhone Duo：横着的窗口就算全屏态，按钮是「退出全屏」。
+      expect(find.byTooltip('退出全屏'), findsOneWidget);
       await close(tester);
     });
   });
@@ -672,14 +673,15 @@ void main() {
     });
   });
 
-  testWidgets('普通 iPhone 横屏：操作栏留在画面右侧并让开刘海', (WidgetTester tester) async {
+  testWidgets('普通 iPhone 横屏：操作栏留在画面右侧，位置与原来一样', (WidgetTester tester) async {
     await pumpPlayer(tester, const Size(874, 402), strip: false);
     const FakeViewPadding notch = FakeViewPadding(left: 177, right: 177);
     tester.view.padding = notch;
     tester.view.viewPadding = notch;
     await tester.pump();
     expect(find.byType(PlayerStripRail), findsNothing);
-    expect(tester.getRect(find.byType(PlayerActionRail)).right, 874 - 59 - 10);
+    // 两侧对称的安全区不是竖栏姿态：只有 iPhone Duo 才让开，这里不动。
+    expect(tester.getRect(find.byType(PlayerActionRail)).right, 874 - 10);
     await close(tester);
   });
 

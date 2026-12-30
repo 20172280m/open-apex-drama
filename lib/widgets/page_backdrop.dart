@@ -7,9 +7,12 @@ import 'ambient_glow.dart';
 /// 外壳已把水平安全区扣掉时（见 HorizontalInsetPane），整窗光晕由外壳铺好，
 /// 页面再画一份会在竖栏 / 刘海边界露出一条竖直接缝，这时保持透明。
 class PageBackdrop extends StatelessWidget {
-  const PageBackdrop({super.key, required this.child});
+  const PageBackdrop({super.key, required this.child, this.bottomGlow = false});
 
   final Widget child;
+
+  /// 同 [AmbientGlow.bottomGlow]：页面底部再补一团光晕。
+  final bool bottomGlow;
 
   /// viewPadding 仍有水平安全区而 padding 已归零 = 有外层让过位。
   static bool drawnOutside(BuildContext context) =>
@@ -25,7 +28,7 @@ class PageBackdrop extends StatelessWidget {
         if (drawnOutside(context))
           const SizedBox.shrink()
         else
-          const AmbientGlowBackdrop(),
+          AmbientGlowBackdrop(bottomGlow: bottomGlow),
         child,
       ],
     );

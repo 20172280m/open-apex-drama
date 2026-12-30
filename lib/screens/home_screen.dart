@@ -13,6 +13,7 @@ import '../widgets/app_icon_button.dart';
 import '../widgets/carousel_key_handler.dart';
 import '../widgets/drama_card.dart';
 import '../widgets/drama_compact_tile.dart';
+import '../widgets/duo_layout.dart';
 import '../widgets/duo_reflow.dart';
 import '../widgets/page_backdrop.dart';
 import '../widgets/page_layout.dart';
@@ -300,7 +301,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             ],
             SliverToBoxAdapter(
               child: SizedBox(
-                height: 26 + MediaQuery.paddingOf(context).bottom,
+                height: 26 + duoBottomInset(context),
               ),
             ),
           ],
@@ -559,15 +560,18 @@ class _HeroCarousel extends StatelessWidget {
   /// 分栏时由外层定高（与右栏对齐）；为空按自身宽度算。
   final double? height;
 
-  /// 维持 1.30 比例但要限高：桌面 380，更宽的窗口不再线性撑高
-  /// （1.30 在 900+ 宽会撑出 700px）；移动端不超过窗高的 55%，
-  /// 矮窗（iPhone Duo 横向）首屏才露得出推荐列表，手机竖屏够不到上限。
-  static double heightFor(BuildContext context, double width) => math.min(
-    width / 1.30,
-    _HomeScreenState._isDesktop
-        ? 380
-        : MediaQuery.sizeOf(context).height * 0.55,
-  );
+  /// 移动端维持 1.30 竖版比例；桌面同比例但限高 380：更宽的窗口不再线性
+  /// 撑高（1.30 在 900+ 宽会撑出 700px）。iPhone Duo 另外不超过窗高的
+  /// 55%：横向窗口矮，首屏才露得出推荐列表。
+  static double heightFor(BuildContext context, double width) {
+    final double natural = width / 1.30;
+    if (_HomeScreenState._isDesktop) {
+      return math.min(natural, 380);
+    }
+    return isIPhoneDuo(context)
+        ? math.min(natural, MediaQuery.sizeOf(context).height * 0.55)
+        : natural;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -924,7 +928,7 @@ class _TopPanes {
     required double contentWidth,
     required double margin,
   }) {
-    if (contentWidth < kTwoPaneMinWidth) {
+    if (!reflowsToTwoPanes(context, contentWidth)) {
       return null;
     }
     final PaneSplit split = paneSplit(

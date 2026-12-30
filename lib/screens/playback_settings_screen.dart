@@ -864,8 +864,9 @@ Future<void> _pickOption<T>(
     context: context,
     backgroundColor: context.colors.surface,
     isScrollControlled: true,
-    // 面板整体让开左右安全区；只在内部留白会让选项在面板里偏向一侧。
-    useSafeArea: true,
+    // iPhone Duo 上面板整体让开竖栏一侧的安全区；只在内部留白会让选项在
+    // 面板里偏向一侧。其它设备照旧。
+    useSafeArea: isIPhoneDuo(context),
     shape: const RoundedRectangleBorder(
       borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
     ),

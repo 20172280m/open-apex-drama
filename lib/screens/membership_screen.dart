@@ -63,7 +63,14 @@ class _MembershipScreenState extends State<MembershipScreen> {
                 color: AppTokens.gold.withValues(alpha: isDark ? 0.06 : 0.12),
               ),
             ),
-            AdaptivePage(child: Builder(builder: _buildContent)),
+            // SafeArea 留着：iPhone Duo 上水平安全区已由 AdaptivePage 扣掉，
+            // 这层只对其它设备（横屏刘海）起作用，与原来一致。
+            AdaptivePage(
+              child: SafeArea(
+                bottom: false,
+                child: Builder(builder: _buildContent),
+              ),
+            ),
           ],
         ),
       ),

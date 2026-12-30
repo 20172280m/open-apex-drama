@@ -420,7 +420,7 @@ class _CategoryScreenState extends ConsumerState<CategoryScreen> {
           ),
         ),
       SliverToBoxAdapter(
-        child: SizedBox(height: 26 + MediaQuery.paddingOf(context).bottom),
+        child: SizedBox(height: 26 + duoBottomInset(context)),
       ),
     ];
 
@@ -485,7 +485,7 @@ class _CategoryScreenState extends ConsumerState<CategoryScreen> {
                         width: filterWidth,
                         child: SingleChildScrollView(
                           padding: EdgeInsets.only(
-                            bottom: 24 + MediaQuery.paddingOf(context).bottom,
+                            bottom: 24 + duoBottomInset(context),
                           ),
                           child: _buildDesktopSidebarPanel(context, panelAsync),
                         ),

@@ -60,11 +60,6 @@ const List<_Window> _stripWindows = <_Window>[
 const List<_Window> _barWindows = <_Window>[
   ('内屏竖向', Size(669, 951), FakeViewPadding(top: 82, bottom: 34)),
   ('普通手机竖屏', Size(402, 874), FakeViewPadding(top: 59, bottom: 34)),
-  (
-    '普通手机横屏',
-    Size(874, 402),
-    FakeViewPadding(left: 59, right: 59, bottom: 21),
-  ),
 ];
 
 final List<(String, Widget)> _pages = <(String, Widget)>[

@@ -76,10 +76,22 @@ void main() {
     await tester.pump();
   }
 
-  testWidgets('iOS 大窗口只放开、不加锁', (WidgetTester tester) async {
+  testWidgets('iPhone Duo 内屏只放开、不加锁', (WidgetTester tester) async {
     use(tester, TargetPlatform.iOS, inner);
+    policy.sync(duo: true);
     policy.request(portrait);
     expect(calls, isEmpty);
+    debugDefaultTargetPlatformOverride = null;
+  });
+
+  testWidgets('iPad 这样的 iOS 大窗口不是 iPhone Duo：原样下发', (WidgetTester tester) async {
+    use(tester, TargetPlatform.iOS, const Size(1180, 820));
+    await pumpScope(tester);
+    policy.request(portrait);
+    expect(calls, <List<Object?>>[
+      <Object?>['DeviceOrientation.portraitUp'],
+    ]);
+    expect(policy.neverLocksNow, isFalse);
     debugDefaultTargetPlatformOverride = null;
   });
 
@@ -97,6 +109,11 @@ void main() {
 
   testWidgets('外屏留下的锁在展开后放开一次，与播放页是否还在无关', (WidgetTester tester) async {
     use(tester, TargetPlatform.iOS, outer);
+    // 外屏的状态区在侧边竖栏里：凭这个姿态认出是 iPhone Duo，铰链数据
+    // 还没到也照样放开。
+    const FakeViewPadding strip = FakeViewPadding(right: 84 * 3);
+    tester.view.padding = strip;
+    tester.view.viewPadding = strip;
     await pumpScope(tester);
     policy.request(portrait);
     tester.view.physicalSize = inner * 3;
@@ -135,7 +152,7 @@ void main() {
     debugDefaultTargetPlatformOverride = null;
   });
 
-  testWidgets('判据：铰链合上或未知只看尺寸，安卓不受铰链影响', (WidgetTester tester) async {
+  testWidgets('判据：铰链合上或未知时 iPhone Duo 看尺寸，安卓不受铰链影响', (WidgetTester tester) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
     expect(
@@ -144,9 +161,14 @@ void main() {
     );
     expect(OrientationPolicy.neverLocks(outer), isFalse);
     expect(
-      OrientationPolicy.neverLocks(inner, hinge: HingeStatus.closed),
+      OrientationPolicy.neverLocks(inner, hinge: HingeStatus.closed, duo: true),
       isTrue,
       reason: '铰链数据滞后时尺寸规则仍然兜底',
+    );
+    expect(
+      OrientationPolicy.neverLocks(inner, hinge: HingeStatus.closed),
+      isFalse,
+      reason: '没认出是 iPhone Duo（如 iPad）时不看尺寸',
     );
     expect(
       OrientationPolicy.neverLocks(splitHalf, hinge: HingeStatus.fullyOpen),

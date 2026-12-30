@@ -860,8 +860,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   ///
   /// 不能直接用 [_isWideLayout]：Windows 窗口本身就是横的宽窗，它恒为 true，
   /// 于是进/退全屏图标永远不变（桌面用户实际遇到的问题）。Windows 全屏是
-  /// 窗口级全屏，只认 [_isFullscreen]；不锁方向的 iOS 窗口（Duo 内屏 /
-  /// iPad）同理。其它平台的全屏靠强制横屏实现，物理旋转后同样是全屏态，
+  /// 窗口级全屏，只认 [_isFullscreen]；不锁方向的窗口（iPhone Duo 内屏）
+  /// 同理。其它平台的全屏靠强制横屏实现，物理旋转后同样是全屏态，
   /// 沿用 [_isWideLayout]。
   bool get _fullscreenIndicator =>
       _isWindowFullscreenPlatform || OrientationPolicy.neverLocksOf(context)
@@ -937,7 +937,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     final bool large = OrientationPolicy.neverLocksOf(context);
     // 铰链状态先交给方向策略，之后的请求才按最新姿态判断。内屏期间的请求
     // 它只记不发（全屏的横屏锁、退出全屏的竖屏锁），合回外屏时由它补发。
-    orientationPolicy.sync(hinge: DuoMediaQuery.statusOf(context));
+    orientationPolicy.sync(
+      hinge: DuoMediaQuery.statusOf(context),
+      duo: _isDuo,
+    );
     if (_wasLargeWindow == false && large) {
       // 手指按在外屏上展开：画面换到了另一块屏，这次触摸不再算数。
       _voidActiveTouch();
@@ -5742,9 +5745,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     final DuoPose? pose = DuoPose.of(context);
     // 操作栏放哪：竖栏里，还是压在画面上。
     final bool railInStrip = _railInStrip(layout);
-    // 压在画面上时让开右侧安全区（横屏刘海；Duo 全屏时是右侧的竖栏，
-    // 操作栏停在竖栏以内）。分栏时画面窗格里没有水平安全区。
-    final double railInset = layout.split
+    // iPhone Duo 上压在画面上时让开右侧安全区（全屏时是右侧的竖栏，操作栏
+    // 停在竖栏以内）；分栏时画面窗格里没有水平安全区。其它设备位置不动。
+    final double railInset = layout.split || !_isDuo
         ? 0
         : MediaQuery.paddingOf(context).right;
     final double screenHeight = MediaQuery.sizeOf(context).height;

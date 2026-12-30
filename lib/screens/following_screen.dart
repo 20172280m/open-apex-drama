@@ -8,6 +8,7 @@ import '../models/drama.dart';
 import '../providers/sync_providers.dart';
 import '../providers/watch_providers.dart';
 import '../theme/app_colors.dart';
+import '../widgets/duo_layout.dart';
 import '../widgets/app_icon_button.dart';
 import '../widgets/app_pill_button.dart';
 import '../widgets/drama_card.dart';
@@ -44,6 +45,7 @@ class FollowingScreen extends StatelessWidget {
     final double horizontal = horizontalPagePadding(context);
 
     return PageBackdrop(
+      bottomGlow: true,
       child: SafeArea(
         bottom: false,
         child: Column(
@@ -249,7 +251,7 @@ class _ContinueTab extends ConsumerWidget {
         horizontal,
         18,
         horizontal,
-        28 + MediaQuery.paddingOf(context).bottom,
+        28 + duoBottomInset(context),
       ),
       children: <Widget>[
         for (int i = 0; i < continueList.length; i += columns)
@@ -533,7 +535,7 @@ class _FavoritesTab extends ConsumerWidget {
         horizontal,
         18,
         horizontal,
-        28 + MediaQuery.paddingOf(context).bottom,
+        28 + duoBottomInset(context),
       ),
       gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
         crossAxisCount: columns,
@@ -579,7 +581,7 @@ class _HistoryTab extends ConsumerWidget {
         horizontal,
         14,
         horizontal,
-        28 + MediaQuery.paddingOf(context).bottom,
+        28 + duoBottomInset(context),
       ),
       itemCount: history.length + 1,
       separatorBuilder: (BuildContext _, int _) => const SizedBox(height: 14),

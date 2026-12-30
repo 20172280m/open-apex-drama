@@ -194,7 +194,7 @@ class _RecentUpdatesScreenState extends ConsumerState<RecentUpdatesScreen> {
             horizontal,
             12,
             horizontal,
-            24 + MediaQuery.paddingOf(context).bottom,
+            24 + duoBottomInset(context),
           ),
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: columns,
@@ -223,7 +223,7 @@ class _RecentUpdatesScreenState extends ConsumerState<RecentUpdatesScreen> {
         horizontal,
         12,
         horizontal,
-        24 + MediaQuery.paddingOf(context).bottom,
+        24 + duoBottomInset(context),
       ),
       gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
         crossAxisCount: columns,

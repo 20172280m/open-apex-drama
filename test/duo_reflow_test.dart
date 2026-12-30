@@ -15,7 +15,6 @@ import 'package:foldable/foldable.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:apexduanju/app_state/search_history.dart';
-import 'package:apexduanju/app_state/tv_prefs.dart';
 import 'package:apexduanju/data/repository/mock_repositories.dart';
 import 'package:apexduanju/models/drama.dart';
 import 'package:apexduanju/providers/data_providers.dart';
@@ -33,7 +32,6 @@ import 'package:apexduanju/services/download/download_store.dart';
 import 'package:apexduanju/theme/app_theme.dart';
 import 'package:apexduanju/widgets/app_bottom_nav.dart';
 import 'package:apexduanju/widgets/app_pill_button.dart';
-import 'package:apexduanju/widgets/app_side_nav.dart';
 import 'package:apexduanju/widgets/drama_card.dart';
 import 'package:apexduanju/widgets/drama_compact_tile.dart';
 import 'package:apexduanju/widgets/duo_tab_bar.dart';
@@ -649,30 +647,21 @@ void main() {
       );
     });
 
-    _test('普通 iPhone 横屏：高度不够两栏，保持单列', (WidgetTester tester) async {
-      _resize(tester, _phoneLandscape);
-      await _pump(tester);
-      expect(_carousel, findsOneWidget);
-      expect(_pane, findsNothing);
-      await _scrollHomeToEnd(tester);
-      expect(_updatesRow, findsOneWidget);
-    });
-
-    _test('iPad 横屏：内容区够宽，同一条宽度规则给出两栏', (WidgetTester tester) async {
+    _test('iPad 横屏：不是 iPhone Duo，够宽也不重排，页面与原先一致', (
+      WidgetTester tester,
+    ) async {
+      // iPad 上折痕插件报告的是「不是折叠设备」。
+      _fold.value = FoldableData.unsupported;
       _resize(
         tester,
         const Size(1024, 768),
         insets: const FakeViewPadding(top: 24, bottom: 20),
       );
       await _pump(tester);
-      final Rect hero = tester.getRect(_carousel);
-      final Rect pane = tester.getRect(_pane);
-      // 没有折痕时两栏等宽。
-      expect(pane.width, closeTo(hero.width, 0.5));
-      expect(hero.width, greaterThanOrEqualTo(320));
-      expect(pane.top, closeTo(hero.top, 0.5));
-      expect(pane.bottom, closeTo(hero.bottom, 0.5));
-      expect(_paneRows.evaluate().length, greaterThanOrEqualTo(3));
+      expect(_carousel, findsOneWidget);
+      expect(_pane, findsNothing);
+      await _scrollHomeToEnd(tester);
+      expect(_updatesRow, findsOneWidget);
     });
 
     for (final double width in <double>[720, 860, 1000, 1150, 1300]) {
@@ -929,21 +918,17 @@ void main() {
       expect(tester.getRect(_menu).right, closeTo(951 - _margin, 0.5));
     });
 
-    _test('电视遥控：左右键在两栏之间来回，上下键走完整栏', (WidgetTester tester) async {
-      tvControlModeNotifier.value = true;
-      addTearDown(() => tvControlModeNotifier.value = false);
-      _resize(tester, const Size(960, 540), insets: const FakeViewPadding());
-      await _pump(
-        tester,
-        home: Scaffold(
-          body: ProfileScreen(
-            onOpenFollowing: (FollowingTab _) {},
-            onOpenCategory: () {},
-          ),
-        ),
-      );
+    _test('方向键：左右键在两栏之间来回，上下键走完整栏', (WidgetTester tester) async {
+      // 两栏只在 iPhone Duo 上有；接了键盘时焦点要能在两栏间走。
+      _resize(tester, _innerLandscape);
+      await _pump(tester);
+      await _openProfile(tester);
       final Rect menu = tester.getRect(_menu);
-      expect(menu.top, lessThan(tester.getRect(_profileHeader).top));
+      expect(
+        menu.left,
+        greaterThan(tester.getRect(_profileHeader).right),
+        reason: '菜单在右栏',
+      );
       Rect focused() => FocusManager.instance.primaryFocus!.rect;
       Focus.of(tester.element(_profileHeader)).requestFocus();
       await tester.pump();
@@ -977,7 +962,7 @@ void main() {
         expect(focused().right, lessThan(menu.left));
       }
       expect(tops.length, greaterThanOrEqualTo(3));
-    }, platform: TargetPlatform.android);
+    });
 
     for (final double scale in <double>[1.3, 2, 3]) {
       _test('内屏横向字号 $scale 倍：平放与半折都不溢出', (WidgetTester tester) async {
@@ -989,26 +974,6 @@ void main() {
         expect(tester.takeException(), isNull);
       });
     }
-
-    _test('普通 iPhone 横屏：内容区不够两栏，保持单列', (WidgetTester tester) async {
-      _resize(tester, _phoneLandscape);
-      await _pump(tester);
-      // 矮窗里侧边栏自己要滚动，「我的」在最下面。
-      final Finder entry = find.descendant(
-        of: find.byType(AppSideNav),
-        matching: find.byWidgetPredicate(
-          (Widget w) => w is Semantics && w.properties.label == '我的',
-        ),
-      );
-      await tester.ensureVisible(entry);
-      await tester.pumpAndSettle();
-      await tester.tap(entry);
-      await _settle(tester);
-      expect(
-        tester.getRect(_menu).top,
-        greaterThan(tester.getRect(_profileHeader).bottom),
-      );
-    });
 
     for (final double width in <double>[720, 1000, 1300]) {
       _test('桌面 ${width.toInt()} 宽：仍是 640 居中单列', (
