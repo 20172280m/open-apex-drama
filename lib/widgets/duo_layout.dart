@@ -4,7 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:foldable/foldable.dart';
 
-import 'app_icon_button.dart';
+import '../theme/app_colors.dart';
 
 /// iPhone Duo 布局公共层，依据 Apple HIG「Designing for iPhone Duo」：
 /// 外屏与内屏横向时控件竖排在状态栏所在的一侧，内屏竖向保持横向栏。
@@ -292,17 +292,17 @@ class AdaptivePage extends StatelessWidget {
               if (pose != null)
                 DuoStrip(
                   pose: pose,
-                  child: SizedBox.square(
-                    dimension: _backExtent,
-                    child: Center(
-                      child: AppIconButton(
-                        icon: Icons.arrow_back_ios_new_rounded,
-                        tooltip: '返回',
-                        onPressed:
-                            onBack ?? () => Navigator.of(context).maybePop(),
-                        size: 44,
-                        iconSize: 19,
-                      ),
+                  child: IconButton(
+                    tooltip: '返回',
+                    onPressed: onBack ?? () => Navigator.of(context).maybePop(),
+                    icon: Icon(
+                      Icons.arrow_back_ios_new_rounded,
+                      size: 20,
+                      color: context.colors.textPrimary,
+                    ),
+                    constraints: const BoxConstraints.tightFor(
+                      width: _backExtent,
+                      height: _backExtent,
                     ),
                   ),
                 ),

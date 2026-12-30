@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 
 import '../theme/app_colors.dart';
-import 'app_icon_button.dart';
 import 'duo_layout.dart';
 
 class PageHeader extends StatelessWidget {
@@ -34,12 +33,19 @@ class PageHeader extends StatelessWidget {
             if (showBack && !backInStrip)
               Positioned(
                 left: 8,
-                child: AppIconButton(
-                  icon: Icons.arrow_back_ios_new_rounded,
+                child: IconButton(
                   tooltip: '返回',
                   onPressed: onBack ?? () => Navigator.of(context).maybePop(),
-                  size: 44,
-                  iconSize: 19,
+                  icon: Icon(
+                    Icons.arrow_back_ios_new_rounded,
+                    size: 19,
+                    color: colors.textPrimary,
+                  ),
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints.tightFor(
+                    width: 44,
+                    height: 44,
+                  ),
                 ),
               ),
             Container(

@@ -6,8 +6,6 @@ import '../theme/app_colors.dart';
 ///
 /// [plain] renders a bare icon (used on the photo-like top bars of the new
 /// prototype), while the default renders a soft circular surface.
-/// [immersive] 用在画面之上（播放页）：半透明深色圆面 + 白色图标，不跟随
-/// 主题。
 class AppIconButton extends StatelessWidget {
   const AppIconButton({
     super.key,
@@ -17,7 +15,6 @@ class AppIconButton extends StatelessWidget {
     this.size = 40,
     this.iconSize = 20,
     this.plain = false,
-    this.immersive = false,
   });
 
   final IconData icon;
@@ -26,7 +23,6 @@ class AppIconButton extends StatelessWidget {
   final double size;
   final double iconSize;
   final bool plain;
-  final bool immersive;
 
   @override
   Widget build(BuildContext context) {
@@ -34,18 +30,10 @@ class AppIconButton extends StatelessWidget {
     return Tooltip(
       message: tooltip,
       child: Material(
-        color: plain
-            ? Colors.transparent
-            : immersive
-            ? Colors.black.withValues(alpha: 0.36)
-            : colors.surface,
+        color: plain ? Colors.transparent : colors.surface,
         shape: CircleBorder(
           side: BorderSide(
-            color: plain
-                ? Colors.transparent
-                : immersive
-                ? Colors.white.withValues(alpha: 0.18)
-                : colors.hairline,
+            color: plain ? Colors.transparent : colors.hairline,
             width: 0.8,
           ),
         ),
@@ -57,11 +45,7 @@ class AppIconButton extends StatelessWidget {
             width: size,
             height: size,
             child: Center(
-              child: Icon(
-                icon,
-                size: iconSize,
-                color: immersive ? Colors.white : colors.textPrimary,
-              ),
+              child: Icon(icon, size: iconSize, color: colors.textPrimary),
             ),
           ),
         ),

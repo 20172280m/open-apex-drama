@@ -55,7 +55,6 @@ import '../widgets/cast_device_sheet.dart';
 import '../widgets/danmaku_layer.dart';
 import '../widgets/danmaku_settings.dart';
 import '../widgets/duo_layout.dart';
-import '../widgets/app_icon_button.dart';
 import '../widgets/player_action_rail.dart';
 import '../widgets/episode_comments_sheet.dart';
 import '../widgets/player_actions_sheet.dart';
@@ -6891,19 +6890,16 @@ class _PlayerTopBar extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(4, 2, 6, 0),
       child: Row(
         children: <Widget>[
-          // 画面之上的返回键：带圆面，亮画面上也看得清。
-          SizedBox.square(
-            dimension: 44,
-            child: Center(
-              child: AppIconButton(
-                icon: Icons.arrow_back_ios_new_rounded,
-                tooltip: '返回',
-                onPressed: () => Navigator.of(context).maybePop(),
-                size: 40,
-                iconSize: 18,
-                immersive: true,
-              ),
+          IconButton(
+            tooltip: '返回',
+            onPressed: () => Navigator.of(context).maybePop(),
+            icon: const Icon(
+              Icons.arrow_back_ios_new_rounded,
+              size: 20,
+              color: Colors.white,
             ),
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints.tightFor(width: 44, height: 44),
           ),
           Expanded(
             child: Column(
