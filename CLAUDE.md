@@ -87,6 +87,10 @@ providers/data_providers.dart ──watch(dataModeProvider)──▶  data/repos
   **刻意不持久化完整 `Drama`**：真实封面 URL 带签名会过期，只存 `coverColorsSeed`，展示时用
   `mappers.paletteFor` 重建三色渐变；rating / viewers 等易变字段不存。SharedPreferences 不可用时
   自动降级为内存实现（测试环境），此时 `watch_providers.dart` 会播种 demo 数据。
+- Windows 偏好在 `main.dart` 最前面把 `SharedPreferencesStorePlatform` 替换为
+  `data/local/atomic_preferences_store.dart` 的 `AtomicPreferencesStore`：`.tmp` + rename 原子写、
+  `.bak` 快照与损坏自愈，防官方插件原地截断在磁盘满时把 JSON 变 0 字节清空。新增偏好仍照常走
+  `SharedPreferences.getInstance()`，不要绕过这层直接写文件。
 - `providers/watch_providers.dart`：`historyProvider` / `favoritesProvider` /
   `continueWatchingProvider`，三者由同一 store 派生，收藏态天然联动。
 - `services/watch_sync_service.dart` + `providers/sync_providers.dart`：WebDAV 同步。
