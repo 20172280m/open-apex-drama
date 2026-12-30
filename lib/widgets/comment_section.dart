@@ -492,7 +492,7 @@ class _CommentTileState extends State<_CommentTile> {
             children: <Widget>[
               Row(
                 children: <Widget>[
-                  Flexible(
+                  Expanded(
                     child: Text(
                       item.displayName,
                       maxLines: 1,
@@ -521,7 +521,6 @@ class _CommentTileState extends State<_CommentTile> {
                       ),
                     ),
                   ],
-                  const Spacer(),
                   if (likesLabel.isNotEmpty)
                     Row(
                       mainAxisSize: MainAxisSize.min,
