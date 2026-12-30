@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -246,7 +247,14 @@ class _AppShellState extends ConsumerState<AppShell> {
           // iPhone Duo 各姿态的导航都没有榜单 / 最近更新这两项（HIG：功能
           // 不随姿态增减），首页入口改走 push；其它设备照旧切页签。
           final bool duo = isIPhoneDuo(context);
-          Widget page(Widget child) => HorizontalInsetPane(child: child);
+          // 有侧边栏时内容区按扣掉它之后的宽度排版（不扣的话各页按整窗宽度
+          // 算列数，海报被压扁）。按收起 / 展开的目标宽度算：动画期间只有
+          // 侧边栏自己在变，七页不必逐帧重建。
+          final double sideNavWidth = wide
+              ? AppSideNav.widthOf(context, collapsed: _sideNavCollapsed)
+              : 0;
+          Widget page(Widget child) =>
+              HorizontalInsetPane(leadingWidth: sideNavWidth, child: child);
           final Widget content = IndexedStack(
             key: _contentKey,
             index: _index,
@@ -262,8 +270,11 @@ class _AppShellState extends ConsumerState<AppShell> {
               page(const CategoryScreen()),
               // 焦点停在导航上时停播只对遥控器成立：触屏下 _navHasFocus
               // 可能是上一次遥控留下的，不能继续压着看剧的 active。
-              WatchFeedScreen(
-                active: _index == _feedTab && !(_remoteInput && _navHasFocus),
+              _ImmersivePane(
+                leadingWidth: sideNavWidth,
+                child: WatchFeedScreen(
+                  active: _index == _feedTab && !(_remoteInput && _navHasFocus),
+                ),
               ),
               page(const RankScreen(showBack: false)),
               page(const RecentUpdatesScreen(showBack: false)),
@@ -348,6 +359,27 @@ class _AppShellState extends ConsumerState<AppShell> {
           );
         },
       ),
+    );
+  }
+}
+
+/// 看剧页专用：画面铺满到刘海底下，只在有侧边栏时去掉已被它占用的左侧。
+/// 右侧安全区原样留给页面。
+class _ImmersivePane extends StatelessWidget {
+  const _ImmersivePane({required this.leadingWidth, required this.child});
+
+  final double leadingWidth;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final MediaQueryData data = MediaQuery.of(context);
+    return MediaQuery(
+      data: data.copyWith(
+        size: Size(math.max(0, data.size.width - leadingWidth), data.size.height),
+        padding: leadingWidth > 0 ? data.padding.copyWith(left: 0) : null,
+      ),
+      child: child,
     );
   }
 }
