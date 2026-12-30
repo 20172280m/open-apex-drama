@@ -87,6 +87,10 @@ providers/data_providers.dart ──watch(dataModeProvider)──▶  data/repos
   **刻意不持久化完整 `Drama`**：真实封面 URL 带签名会过期，只存 `coverColorsSeed`，展示时用
   `mappers.paletteFor` 重建三色渐变；rating / viewers 等易变字段不存。SharedPreferences 不可用时
   自动降级为内存实现（测试环境），此时 `watch_providers.dart` 会播种 demo 数据。
+- Windows 偏好在 `main.dart` 最前面把 `SharedPreferencesStorePlatform` 替换为
+  `data/local/atomic_preferences_store.dart` 的 `AtomicPreferencesStore`：`.tmp` + rename 原子写、
+  `.bak` 快照与损坏自愈，防官方插件原地截断在磁盘满时把 JSON 变 0 字节清空。新增偏好仍照常走
+  `SharedPreferences.getInstance()`，不要绕过这层直接写文件。
 - `providers/watch_providers.dart`：`historyProvider` / `favoritesProvider` /
   `continueWatchingProvider`，三者由同一 store 派生，收藏态天然联动。
 - `services/watch_sync_service.dart` + `providers/sync_providers.dart`：WebDAV 同步。
@@ -197,8 +201,9 @@ Android / Windows / macOS 默认展示入口（`player_screen` 顶栏 cast 按�
   （512KB 探针，结果缓存 6 小时），下载按实测顺序从快到慢尝试；默认 gh-proxy →
   xget → ghfast.top → 官方直链。仓库标识同时硬编码在
   `app_state/project_info.dart`，改仓库需两处同步。
-- `update_service` 按文件名筛选 Release 资产：`ApexDrama-v<ver>-arm64-v8a.apk`、
-  `-armeabi-v7a.apk`、`ApexDrama-<ver>-windows-x64-setup.exe`、`-windows-x64.zip`。命名不符会回退到 Release 页面。
+- `update_service` 按文件名筛选 Release 资产：Android `ApexDrama-v<ver>-arm64-v8a.apk` /
+  `-armeabi-v7a.apk`、Windows `ApexDrama-<ver>-windows-x64-setup.exe` / `-windows-x64.zip`、
+  macOS `-macos-universal.zip`、Linux `-linux-x64.tar.gz`。命名不符会回退到 Release 页面。
 - 中转镜像只负责传字节，不被信任（`services/update_integrity.dart`）：`downloadUrl` 只认
   `https://github.com/<本仓库>/releases/…` 下该版本的路径，清单里的 `downloads` 覆盖值同样要过
   白名单；候选下完先算 SHA-256，有 GitHub API 资产的 `digest` 就按它验，没有就要求两家独立
@@ -206,7 +211,10 @@ Android / Windows / macOS 默认展示入口（`player_screen` 顶栏 cast 按�
   必须是本平台的约定命名。改更新链路时不要绕过 `IntegrityGate`，`launchUrl` 只收 http/https。
 - 版本号只认 tag：`buildNumber = major*100 + minor*10 + patch`，patch 为单数字；
   发版用 `tool/bump_version.ps1`，不要手改。
-- 发版前必须在 `updates.json` 补该版本条目（`notes` 是 Markdown），缺失会让发布脚本直接失败。
+- 正式版发版前在 `updates.json` **顶层**补该版本条目（`notes` 是 Markdown）：有顶层条目才判
+  `stable`；缺条目不会失败，会静默发成**预发布**（`prerelease.<ver>.notes` 手写摘要或自动 notes），
+  转正用 `tool/promote_release.ps1`。iOS 发版构建在 `xcode-27` runner 上跑（SDK 须 ≥ 27.1），
+  若排队约 15 分钟被取消按 `AGENTS.md` 用 `databaseId` 重跑该 job，不要删 Release 或重推 tag。
 - `notes` 里每个功能块要把贡献者 @ 在该功能标题行末尾，如 `**封面加载更快了** @xxx`，
   只 @ 本版对该功能有代码合入的外部贡献者（GitHub 用户名），维护者自己不计入。
   README 的「代码贡献」头像块由 `.github/workflows/contributors.yml` 随发版自动刷新，
