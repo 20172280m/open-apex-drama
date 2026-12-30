@@ -664,9 +664,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
-  /// 控制层自动隐藏延时：桌面 3 秒；移动端 2 秒。
-  static const Duration _controlsAutoHideDelay = Duration(seconds: 3);
-  static const Duration _mobileControlsAutoHideDelay = Duration(seconds: 2);
+  /// 控制层自动隐藏延时走用户偏好（issue #181）：手机档默认 2 秒、
+  /// 桌面档（含小窗）默认 3 秒，播放设置页与播放页内弹层可改 1/2/3 秒。
+  /// 小窗鼠标移出区域时由 _miniPointerOutside 路径立即渐隐，
+  /// 不受本延时影响（见 _handleMiniPointerExit）。
 
   /// 解锁角标自动隐藏延时：桌面端与移动端统一 5 秒。
   static const Duration _unlockAutoHideDelay = Duration(seconds: 5);
@@ -674,9 +675,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 当前按下的指针：按住按钮、拖动滑块期间不自动隐藏控制层/解锁角标。
   final Set<int> _activePointers = <int>{};
 
-  Duration get _controlsAutoHideDuration => _isMobilePlatform
-      ? _mobileControlsAutoHideDelay
-      : _controlsAutoHideDelay;
+  Duration get _controlsAutoHideDuration => Duration(
+    seconds: _isMobilePlatform
+        ? mobileControlsHideSecondsNotifier.value
+        : desktopControlsHideSecondsNotifier.value,
+  );
 
   late final _AutoHideSlot _controlsHide = _AutoHideSlot(
     readVisible: () => _controlsVisible,
@@ -709,7 +712,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   /// 安排控制层自动隐藏。
   ///
-  /// 移动端与桌面统一：播放中 2 秒（桌面 3 秒）后隐藏；
+  /// 按偏好档位隐藏（手机默认 2 秒、桌面默认 3 秒，均可调）；
   /// 暂停、按住/拖动、弹层打开等状态不隐藏，见 [_canAutoHideControls]。
   void _scheduleControlsHide() => _controlsHide.schedule();
 
