@@ -122,7 +122,7 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
   int _loadToken = 0;
   bool _loading = false;
   bool _muted = false;
-  bool _listeningWindowsAudio = false;
+  bool _listeningDesktopAudio = false;
   bool _scheduledCurrent = false;
   bool _autoplayAllowed = false;
   int? _preloadingToken;
@@ -232,13 +232,11 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
   double _wheelAccum = 0;
   bool _stepping = false;
 
-  bool get _isWindows => defaultTargetPlatform == TargetPlatform.windows;
-
   bool get _effectiveMuted =>
-      _isWindows ? windowsAudioNotifier.value.muted : _muted;
+      _isDesktop ? desktopAudioNotifier.value.muted : _muted;
 
-  double get _effectivePlayerVolume => _isWindows
-      ? windowsAudioNotifier.value.effectivePlayerVolume
+  double get _effectivePlayerVolume => _isDesktop
+      ? desktopAudioNotifier.value.effectivePlayerVolume
       : (_muted ? 0 : 100);
 
   /// 用 [defaultTargetPlatform] 而不是 [Platform.isWindows]：widget 测试里也能覆盖。
@@ -250,9 +248,9 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
   @override
   void initState() {
     super.initState();
-    if (_isWindows) {
-      _listeningWindowsAudio = true;
-      windowsAudioNotifier.addListener(_onWindowsAudioChanged);
+    if (_isDesktop) {
+      _listeningDesktopAudio = true;
+      desktopAudioNotifier.addListener(_onDesktopAudioChanged);
     }
     WidgetsBinding.instance.addObserver(this);
     // 桌面端方向键整页切换。HardwareKeyboard 处理器先于焦点链，
@@ -262,9 +260,9 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
 
   @override
   void dispose() {
-    if (_listeningWindowsAudio) {
-      _listeningWindowsAudio = false;
-      windowsAudioNotifier.removeListener(_onWindowsAudioChanged);
+    if (_listeningDesktopAudio) {
+      _listeningDesktopAudio = false;
+      desktopAudioNotifier.removeListener(_onDesktopAudioChanged);
     }
     routeObserver.unsubscribe(this);
     WidgetsBinding.instance.removeObserver(this);
@@ -1022,7 +1020,7 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
     );
   }
 
-  void _onWindowsAudioChanged() {
+  void _onDesktopAudioChanged() {
     if (!mounted) {
       return;
     }
@@ -1039,14 +1037,8 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
   }
 
   void _toggleMute() {
-    if (_isWindows) {
-      final WindowsAudioState current = windowsAudioNotifier.value;
-      final bool nextMuted = !current.muted;
-      final double nextVolume =
-          !nextMuted && current.volume <= kWindowsVolumeMuteThreshold
-          ? kWindowsUnmuteFallbackVolume
-          : current.volume;
-      unawaited(saveWindowsAudioState(volume: nextVolume, muted: nextMuted));
+    if (_isDesktop) {
+      unawaited(toggleDesktopMute());
       return;
     }
     setState(() => _muted = !_muted);

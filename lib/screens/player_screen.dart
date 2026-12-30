@@ -440,7 +440,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   static const MethodChannel _windowPinChannel =
       MethodChannel('apexduanju/window_pin');
   double _volume = 1.0;
-  bool _listeningWindowsAudio = false;
+  bool _listeningDesktopAudio = false;
+  bool _draggingVolumeSlider = false;
   Offset? _pointerStart;
   String? _error;
 
@@ -1280,12 +1281,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   @override
   void initState() {
     super.initState();
-    if (_isWindowsPlatform) {
-      final WindowsAudioState audio = windowsAudioNotifier.value;
+    if (_isDesktopPlatform) {
+      final DesktopAudioState audio = desktopAudioNotifier.value;
       _volume = audio.volume;
       _muted = audio.muted;
-      _listeningWindowsAudio = true;
-      windowsAudioNotifier.addListener(_syncWindowsAudioFromGlobal);
+      _listeningDesktopAudio = true;
+      desktopAudioNotifier.addListener(_syncDesktopAudioFromGlobal);
     }
     _history = ref.read(historyProvider.notifier);
     _lifecycle = AppLifecycleListener(
@@ -1587,9 +1588,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   @override
   void dispose() {
     _disposing = true;
-    if (_listeningWindowsAudio) {
-      _listeningWindowsAudio = false;
-      windowsAudioNotifier.removeListener(_syncWindowsAudioFromGlobal);
+    if (_listeningDesktopAudio) {
+      _listeningDesktopAudio = false;
+      desktopAudioNotifier.removeListener(_syncDesktopAudioFromGlobal);
     }
     _srCompilingShader = null;
     _srRuntime.dispose();
@@ -3201,11 +3202,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
-  void _syncWindowsAudioFromGlobal() {
+  void _syncDesktopAudioFromGlobal() {
     if (!mounted || _disposing) {
       return;
     }
-    final WindowsAudioState next = windowsAudioNotifier.value;
+    final DesktopAudioState next = desktopAudioNotifier.value;
     if (next.volume == _volume && next.muted == _muted) {
       return;
     }
@@ -3217,33 +3218,53 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   void _toggleMute() {
-    final bool nextMuted = !_muted;
-    double nextVolume = _volume;
-    if (_isWindowsPlatform &&
-        !nextMuted &&
-        nextVolume <= kWindowsVolumeMuteThreshold) {
-      nextVolume = kWindowsUnmuteFallbackVolume;
+    if (_isDesktopPlatform) {
+      _draggingVolumeSlider = false;
+      unawaited(toggleDesktopMute());
+      return;
     }
-    setState(() {
-      _muted = nextMuted;
-      _volume = nextVolume;
-    });
+    setState(() => _muted = !_muted);
     _player?.setVolume(_muted ? 0 : _volume * 100);
-    if (_isWindowsPlatform) {
-      unawaited(saveWindowsAudioState(volume: _volume, muted: _muted));
-    }
   }
 
-  void _setVolume(double value) {
+  void _setVolume(double value, {bool rememberNonZero = true}) {
     final double clamped = value.clamp(0.0, 1.0).toDouble();
-    final bool nextMuted = clamped <= kWindowsVolumeMuteThreshold;
+    final bool nextMuted = clamped <= kDesktopVolumeMuteThreshold;
     setState(() {
       _volume = clamped;
       _muted = nextMuted;
     });
     _player?.setVolume(_muted ? 0 : _volume * 100);
-    if (_isWindowsPlatform) {
-      unawaited(saveWindowsAudioState(volume: _volume, muted: _muted));
+    if (_isDesktopPlatform) {
+      unawaited(
+        saveDesktopAudioState(
+          volume: _volume,
+          muted: _muted,
+          rememberNonZero: rememberNonZero,
+        ),
+      );
+    }
+  }
+
+  void _onVolumeSlideStart(double _) {
+    _draggingVolumeSlider = true;
+  }
+
+  void _onVolumeSlideChanged(double value) {
+    _setVolume(value, rememberNonZero: !_draggingVolumeSlider);
+  }
+
+  void _onVolumeSlideEnd(double value) {
+    _draggingVolumeSlider = false;
+    final double clamped = value.clamp(0.0, 1.0).toDouble();
+    if (_isDesktopPlatform && clamped > kDesktopVolumeMuteThreshold) {
+      unawaited(
+        saveDesktopAudioState(
+          volume: clamped,
+          muted: false,
+          lastNonZeroVolume: clamped,
+        ),
+      );
     }
   }
 
@@ -5624,7 +5645,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                                               muted: _muted,
                                               volume: _volume,
                                               onToggleMute: _toggleMute,
-                                              onVolumeChanged: _setVolume,
+                                              onVolumeChangeStart:
+                                                  _onVolumeSlideStart,
+                                              onVolumeChanged:
+                                                  _onVolumeSlideChanged,
+                                              onVolumeChangeEnd:
+                                                  _onVolumeSlideEnd,
                                               // 桌面音量条聚焦时 → 仍归长按
                                               // 判定管（issue #88）；电视保留
                                               // Slider 内建调值。
@@ -6532,7 +6558,9 @@ class _PlaybackProgress extends StatelessWidget {
     required this.muted,
     required this.volume,
     required this.onToggleMute,
+    this.onVolumeChangeStart,
     required this.onVolumeChanged,
+    this.onVolumeChangeEnd,
     this.onArrowRightHold,
     required this.speedLabel,
     required this.onSpeed,
@@ -6561,7 +6589,9 @@ class _PlaybackProgress extends StatelessWidget {
   final bool muted;
   final double volume;
   final VoidCallback onToggleMute;
+  final ValueChanged<double>? onVolumeChangeStart;
   final ValueChanged<double> onVolumeChanged;
+  final ValueChanged<double>? onVolumeChangeEnd;
 
   /// 桌面：音量条聚焦时长按 → 的点按/长按判定（[_PlayerScreenState
   /// ._handleArrowRight]）。传 null（电视端）保持 Slider 内建 ←/→ 调值。
@@ -6744,7 +6774,9 @@ class _PlaybackProgress extends StatelessWidget {
                                         0.0,
                                         1.0,
                                       ),
+                                      onChangeStart: onVolumeChangeStart,
                                       onChanged: onVolumeChanged,
+                                      onChangeEnd: onVolumeChangeEnd,
                                     ),
                                   ),
                                 ),
