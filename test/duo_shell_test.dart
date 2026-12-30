@@ -1,9 +1,12 @@
 // iPhone Duo 外壳：竖排标签栏的位置、姿态切换保状态，以及桌面侧边栏的
 // 宽度结算（内容区按扣掉侧边栏与安全区后的真实宽度排版）。
+import 'dart:ui' show DisplayFeature;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:foldable/foldable.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:apexduanju/app_state/search_history.dart';
@@ -35,6 +38,21 @@ const Size _innerPortrait = Size(669, 951);
 const Size _outerLandscape = Size(678, 466);
 const Size _outerPortrait = Size(466, 678);
 const double _strip = 84;
+
+const FoldableData _duoFlat = FoldableData(
+  capabilities: FoldableCapabilities(
+    supportLevel: FoldableSupportLevel.available,
+    isFoldable: true,
+    hingeApiPresent: true,
+    regionApiPresent: true,
+    angleUnitVerified: false,
+    strategy: 'test',
+  ),
+  status: HingeStatus.fullyOpen,
+  angleDegrees: 180,
+  regions: <ReservedRegion>[],
+  displayFeatures: <DisplayFeature>[],
+);
 
 const FakeViewPadding _side = FakeViewPadding(right: _strip, bottom: 34);
 const FakeViewPadding _top = FakeViewPadding(top: 82, bottom: 34);
@@ -87,11 +105,14 @@ Future<void> _pump(
       ],
       child: MaterialApp(
         theme: AppTheme.light,
-        builder: (BuildContext context, Widget? child) => MediaQuery(
-          data: MediaQuery.of(
-            context,
-          ).copyWith(textScaler: TextScaler.linear(textScale)),
-          child: child!,
+        builder: (BuildContext context, Widget? child) => DuoMediaQuery(
+          data: _duoFlat,
+          child: MediaQuery(
+            data: MediaQuery.of(
+              context,
+            ).copyWith(textScaler: TextScaler.linear(textScale)),
+            child: child!,
+          ),
         ),
         home: home,
       ),
@@ -453,7 +474,7 @@ void main() {
     });
   });
 
-  group('其它设备的榜单 / 最近更新照旧是页签', () {
+  group('其它设备的榜单 / 最近更新入口', () {
     testWidgets('有侧边栏时榜单直接切页签，不 push', (WidgetTester tester) async {
       _resize(
         tester,
@@ -468,7 +489,9 @@ void main() {
       expect(find.byTooltip('返回'), findsNothing);
     });
 
-    testWidgets('普通手机竖屏：首页入口也是切页签，不 push', (WidgetTester tester) async {
+    testWidgets('普通手机竖屏：首页入口走 push 带返回键，不切入底栏没有的页签', (
+      WidgetTester tester,
+    ) async {
       debugDefaultTargetPlatformOverride = TargetPlatform.android;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
       _resize(
@@ -477,13 +500,28 @@ void main() {
         insets: const FakeViewPadding(top: 24),
       );
       addTearDown(tester.view.reset);
-      await _pump(tester);
-      await tester.tap(find.byTooltip('榜单'));
-      await _settle(tester);
-      expect(find.byType(RankScreen), findsOneWidget);
-      expect(find.byType(AppBottomNav), findsOneWidget);
-      expect(find.byTooltip('返回'), findsNothing);
-      debugDefaultTargetPlatformOverride = null;
+      try {
+        await _pump(tester);
+        await tester.tap(find.byTooltip('榜单'));
+        await _settle(tester);
+        final Finder rank = find.byType(RankScreen);
+        expect(rank, findsOneWidget);
+        expect(tester.widget<RankScreen>(rank).showBack, isTrue);
+        expect(
+          find.descendant(of: rank, matching: find.byTooltip('返回')),
+          findsOneWidget,
+        );
+        expect(
+          tester
+              .widget<AppBottomNav>(
+                find.byType(AppBottomNav, skipOffstage: false),
+              )
+              .index,
+          0,
+        );
+      } finally {
+        debugDefaultTargetPlatformOverride = null;
+      }
     });
   });
 }
