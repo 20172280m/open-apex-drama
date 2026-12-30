@@ -1530,7 +1530,381 @@ void main() {
         await preloadPlayer.dispose();
       });
     });
+
+    test('prewarmPreloadPlayer 在 GLSL 下发或设纹理期间正常 dispose 不误删健康热缓存标记', () async {
+      await runWindows(() async {
+        // 场景 A：glsl-shaders set 挂起期间退页 dispose。
+        final Completer<void> setGate = Completer<void>();
+        final _GatedTestBridge bridgeA = _GatedTestBridge(
+          onCommand: (List<String> args) async {
+            if (args.length >= 4 &&
+                args[2] == 'glsl-shaders' &&
+                args[3] == 'set') {
+              await setGate.future;
+            }
+          },
+        );
+        final FakePlatformPlayer fakeA = FakePlatformPlayer();
+        final Player playerA = Player(platformPlayer: fakeA);
+        int removedA = 0;
+
+        final SuperResolutionRuntime runtimeA = SuperResolutionRuntime(
+          bridgeFactory: (_) => bridgeA,
+          shaderPreparer: (_) async => r'C:\shaders',
+          shaderCacheDirProvider: () async => 'C:/cache',
+          shaderCacheWarmChecker: (
+            String cacheDir,
+            SuperResolutionMode mode,
+            SuperResolutionTier tier,
+            List<String> names,
+            String dir, {
+            int? width,
+            int? height,
+            String? hwdec,
+          }) async => true,
+          shaderCacheWarmMarkerRemover: (
+            String cacheDir,
+            SuperResolutionMode mode,
+            SuperResolutionTier tier,
+            List<String> names,
+            String dir, {
+            int? width,
+            int? height,
+            String? hwdec,
+          }) async {
+            removedA++;
+          },
+          textureSizeSetter: (_, _, _) async {},
+          precompileBackend: _UnusedPrecompileBackend(),
+        );
+
+        final Future<PreloadSuperResolutionState?> prewarmA = runtimeA
+            .prewarmPreloadPlayer(
+              player: playerA,
+              videoController: null,
+              mode: SuperResolutionMode.artCnn,
+              tier: SuperResolutionTier.performance,
+            );
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        runtimeA.dispose();
+        setGate.complete();
+        expect(await prewarmA, isNull);
+        expect(removedA, 0, reason: '正常退页中断预挂载不得删除磁盘上健康的热缓存标记');
+        await playerA.dispose();
+
+        // 场景 B：dispose 后底层因播放器销毁抛出异常进入 catch，同样不得删健康缓存标记。
+        final Completer<void> throwGate = Completer<void>();
+        final _GatedTestBridge bridgeB = _GatedTestBridge(
+          onCommand: (List<String> args) async {
+            if (args.length >= 4 &&
+                args[2] == 'glsl-shaders' &&
+                args[3] == 'set') {
+              await throwGate.future;
+              throw StateError('Player disposed');
+            }
+          },
+        );
+        final FakePlatformPlayer fakeB = FakePlatformPlayer();
+        final Player playerB = Player(platformPlayer: fakeB);
+        int removedB = 0;
+
+        final SuperResolutionRuntime runtimeB = SuperResolutionRuntime(
+          bridgeFactory: (_) => bridgeB,
+          shaderPreparer: (_) async => r'C:\shaders',
+          shaderCacheDirProvider: () async => 'C:/cache',
+          shaderCacheWarmChecker: (
+            String cacheDir,
+            SuperResolutionMode mode,
+            SuperResolutionTier tier,
+            List<String> names,
+            String dir, {
+            int? width,
+            int? height,
+            String? hwdec,
+          }) async => true,
+          shaderCacheWarmMarkerRemover: (
+            String cacheDir,
+            SuperResolutionMode mode,
+            SuperResolutionTier tier,
+            List<String> names,
+            String dir, {
+            int? width,
+            int? height,
+            String? hwdec,
+          }) async {
+            removedB++;
+          },
+          textureSizeSetter: (_, _, _) async {},
+          precompileBackend: _UnusedPrecompileBackend(),
+        );
+
+        final Future<PreloadSuperResolutionState?> prewarmB = runtimeB
+            .prewarmPreloadPlayer(
+              player: playerB,
+              videoController: null,
+              mode: SuperResolutionMode.artCnn,
+              tier: SuperResolutionTier.performance,
+            );
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        runtimeB.dispose();
+        throwGate.complete();
+        expect(await prewarmB, isNull);
+        expect(removedB, 0, reason: '退页销毁引发的命令异常不得误删热缓存标记');
+        await playerB.dispose();
+
+        // 场景 C：dispose 前已捕获真实着色器编译错误，仍须删除损坏的热缓存标记。
+        final Completer<void> sizeGate = Completer<void>();
+        final _TestBridge bridgeC = _TestBridge();
+        final _LogFakePlatformPlayer fakeC = _LogFakePlatformPlayer();
+        final Player playerC = Player(platformPlayer: fakeC);
+        int removedC = 0;
+
+        final SuperResolutionRuntime runtimeC = SuperResolutionRuntime(
+          bridgeFactory: (_) => bridgeC,
+          shaderPreparer: (_) async => r'C:\shaders',
+          shaderCacheDirProvider: () async => 'C:/cache',
+          shaderCacheWarmChecker: (
+            String cacheDir,
+            SuperResolutionMode mode,
+            SuperResolutionTier tier,
+            List<String> names,
+            String dir, {
+            int? width,
+            int? height,
+            String? hwdec,
+          }) async => true,
+          shaderCacheWarmMarkerRemover: (
+            String cacheDir,
+            SuperResolutionMode mode,
+            SuperResolutionTier tier,
+            List<String> names,
+            String dir, {
+            int? width,
+            int? height,
+            String? hwdec,
+          }) async {
+            removedC++;
+          },
+          textureSizeSetter: (_, int? w, int? h) async {
+            if (w != null && h != null && !sizeGate.isCompleted) {
+              await sizeGate.future;
+            }
+          },
+          precompileBackend: _UnusedPrecompileBackend(),
+        );
+
+        final Future<PreloadSuperResolutionState?> prewarmC = runtimeC
+            .prewarmPreloadPlayer(
+              player: playerC,
+              videoController: null,
+              mode: SuperResolutionMode.artCnn,
+              tier: SuperResolutionTier.performance,
+            );
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        fakeC.emitLog(
+          prefix: 'vo/gpu',
+          level: 'error',
+          text: 'D3DCompile failed for user_shader ArtCNN_C4F16.glsl',
+        );
+        await Future<void>.delayed(Duration.zero);
+        runtimeC.dispose();
+        sizeGate.complete();
+        expect(await prewarmC, isNull);
+        expect(removedC, 1, reason: '销毁前已发生真实着色器错误时仍须删除损坏的热缓存标记');
+        await playerC.dispose();
+      });
+    });
+
+    test('cancelPreloadSuperResolution 清理预加载槽效果且保留热缓存标记，切冷缓存 ArtCNN 不复活已关闭模式', () async {
+      await runWindows(() async {
+        final _TestBridge preloadBridge = _TestBridge();
+        final FakePlatformPlayer preloadFake = FakePlatformPlayer();
+        final Player preloadPlayer = Player(platformPlayer: preloadFake);
+        final _FailingPrecompileBackend failingBackend =
+            _FailingPrecompileBackend();
+        final List<(int?, int?)> sizeCalls = <(int?, int?)>[];
+        int removedMarkers = 0;
+        SuperResolutionMode? fallbackMode;
+        SuperResolutionTier? fallbackTier;
+
+        final SuperResolutionRuntime runtime = SuperResolutionRuntime(
+          bridgeFactory: (_) => preloadBridge,
+          shaderPreparer: (_) async => r'C:\shaders',
+          shaderCacheDirProvider: () async => 'C:/cache',
+          shaderCacheWarmChecker: (
+            String cacheDir,
+            SuperResolutionMode mode,
+            SuperResolutionTier tier,
+            List<String> names,
+            String dir, {
+            int? width,
+            int? height,
+            String? hwdec,
+          }) async => false,
+          shaderCacheWarmMarkerRemover: (
+            String cacheDir,
+            SuperResolutionMode mode,
+            SuperResolutionTier tier,
+            List<String> names,
+            String dir, {
+            int? width,
+            int? height,
+            String? hwdec,
+          }) async {
+            removedMarkers++;
+          },
+          textureSizeSetter: (_, int? w, int? h) async {
+            sizeCalls.add((w, h));
+          },
+          precompileBackend: failingBackend,
+          onBackgroundCompileFailed: (
+            String _,
+            SuperResolutionMode mode,
+            SuperResolutionTier tier,
+          ) {
+            fallbackMode = mode;
+            fallbackTier = tier;
+          },
+        );
+
+        final PreloadSuperResolutionState? preapplied = await runtime
+            .prewarmPreloadPlayer(
+              player: preloadPlayer,
+              videoController: null,
+              mode: SuperResolutionMode.anime4k,
+              tier: SuperResolutionTier.quality,
+            );
+        expect(preapplied, isNotNull);
+        expect(preloadBridge.props['glsl-shaders'], contains('Anime4K'));
+        expect(sizeCalls.last, (2560, 1440));
+
+        // 模拟用户在当前集关闭超分（或运行期回退至 off）后主动取消预加载槽超分。
+        await runtime.cancelPreloadSuperResolution(
+          player: preloadPlayer,
+          videoController: null,
+          state: preapplied!,
+        );
+        expect(preapplied.failed, isTrue);
+        expect(removedMarkers, 0, reason: '主动关闭超分清理预加载槽不得删除健康缓存标记');
+        expect(preloadBridge.props['glsl-shaders'], isEmpty);
+        expect(sizeCalls.last, (null, null));
+
+        // 随后用户切到冷缓存 ArtCNN 并换集提升：编译失败必须回退到 off，不得复活 Anime4K。
+        preloadFake.emitVideoSize(1280, 720);
+        runtime.setMediaContext(media: 'https://example.com/ep2.mp4');
+        runtime.attachPlayer(
+          preloadPlayer,
+          null,
+          mode: SuperResolutionMode.artCnn,
+          tier: SuperResolutionTier.performance,
+          expectPlaying: true,
+          allowAutoPause: false,
+          preapplied: preapplied,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+
+        expect(failingBackend.calls, 1);
+        expect(fallbackMode, SuperResolutionMode.off);
+        expect(fallbackTier, SuperResolutionTier.performance);
+        expect(runtime.mayHaveEffectsOn(preloadPlayer), isFalse);
+
+        runtime.dispose();
+        await preloadPlayer.dispose();
+      });
+    });
+
+    test('cancelPreloadSuperResolution 清理在途时立即提升或回收，attachPlayer 与 waitPreloadCleanup 串行排空后再执行', () async {
+      await runWindows(() async {
+        final Completer<void> clearGate = Completer<void>();
+        final _GatedTestBridge preloadBridge = _GatedTestBridge(
+          onCommand: (List<String> args) async {
+            if (args.length >= 4 &&
+                args[2] == 'glsl-shaders' &&
+                args[3] == 'clr' &&
+                !clearGate.isCompleted) {
+              await clearGate.future;
+            }
+          },
+        );
+        final FakePlatformPlayer preloadFake = FakePlatformPlayer();
+        final Player preloadPlayer = Player(platformPlayer: preloadFake);
+
+        final SuperResolutionRuntime runtime = SuperResolutionRuntime(
+          bridgeFactory: (_) => preloadBridge,
+          shaderPreparer: (_) async => r'C:\shaders',
+          shaderCacheDirProvider: () async => 'C:/cache',
+          textureSizeSetter: (_, _, _) async {},
+          precompileBackend: _UnusedPrecompileBackend(),
+        );
+
+        final PreloadSuperResolutionState? preapplied = await runtime
+            .prewarmPreloadPlayer(
+              player: preloadPlayer,
+              videoController: null,
+              mode: SuperResolutionMode.anime4k,
+              tier: SuperResolutionTier.performance,
+            );
+        expect(preapplied, isNotNull);
+
+        // 发起取消清理但卡在 glsl-shaders clr 阶段。
+        final Future<void> cancelFuture = runtime.cancelPreloadSuperResolution(
+          player: preloadPlayer,
+          videoController: null,
+          state: preapplied!,
+        );
+        bool cleanupWaited = false;
+        final Future<void> waitFuture = runtime
+            .waitPreloadCleanup(preapplied)
+            .then((_) => cleanupWaited = true);
+
+        // 紧接着立即切到 FSRCNN 并提升该播放器。
+        preloadFake.emitVideoSize(1280, 720);
+        runtime.attachPlayer(
+          preloadPlayer,
+          null,
+          mode: SuperResolutionMode.fsrcnn,
+          tier: SuperResolutionTier.performance,
+          expectPlaying: true,
+          allowAutoPause: false,
+          preapplied: preapplied,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(cleanupWaited, isFalse);
+        expect(
+          preloadBridge.props['glsl-shaders'],
+          isNot(contains('FSRCNN')),
+          reason: '在途清理完成前，新模式的下发必须排队等待',
+        );
+
+        // 放行旧清理后，FSRCNN 随后下发且不会被旧 clr 反向抹掉。
+        clearGate.complete();
+        await cancelFuture;
+        await waitFuture;
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+
+        expect(cleanupWaited, isTrue);
+        expect(preloadBridge.props['glsl-shaders'], contains('FSRCNN'));
+
+        runtime.dispose();
+        await preloadPlayer.dispose();
+      });
+    });
   });
+}
+
+class _GatedTestBridge extends _TestBridge {
+  _GatedTestBridge({this.onCommand});
+
+  final Future<void> Function(List<String> args)? onCommand;
+
+  @override
+  Future<void> command(List<String> args) async {
+    final Future<void> Function(List<String> args)? hook = onCommand;
+    if (hook != null) {
+      await hook(args);
+    }
+    await super.command(args);
+  }
 }
 
 class _FailingPrecompileBackend implements ShaderPrecompileBackend {

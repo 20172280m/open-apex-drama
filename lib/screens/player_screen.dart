@@ -330,6 +330,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 切集瞬间重建 D3D11 纹理。
   PreloadSuperResolutionState? _preloadSrState;
 
+  /// 超分关闭/运行期回退代次：用于识别 `_preloadNext` 预挂载期间主播放器已
+  /// 关闭或回退过超分，避免入槽或换集时复活旧模式。
+  int _srPreloadResetEpoch = 0;
+
   /// 当前预加载播放器是否已完成主动静音预热 / 是否复用了 Ping-Pong 常驻槽 /
   /// 是否开启了 `audio-stream-silence=yes` 维持 WASAPI 热待机。
   bool _preloadWarmed = false;
@@ -1567,6 +1571,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     _setSuperResolutionSelection(mode, tier);
+    if (mode == SuperResolutionMode.off) {
+      _clearPreloadSuperResolutionIfNeeded();
+    }
     _showPlayerSnackBar(message);
   }
 
@@ -3983,12 +3990,35 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     );
   }
 
+  void _clearPreloadSuperResolutionIfNeeded() {
+    if (!_superResolutionSupported) {
+      return;
+    }
+    _srPreloadResetEpoch++;
+    if (_preRollIgnited || _handoffCommitting) {
+      return;
+    }
+    final Player? preload = _preloadPlayer;
+    final PreloadSuperResolutionState? state = _preloadSrState;
+    if (preload == null || state == null || state.failed) {
+      return;
+    }
+    unawaited(
+      _srRuntime.cancelPreloadSuperResolution(
+        player: preload,
+        videoController: _preloadController,
+        state: state,
+      ),
+    );
+  }
+
   void _onSuperResolutionFallback(String message) {
     if (!mounted || _disposing) {
       return;
     }
     setState(() => _srMode = SuperResolutionMode.off);
     unawaited(saveSuperResolutionMode(SuperResolutionMode.off.storageValue));
+    _clearPreloadSuperResolutionIfNeeded();
     _showPlayerSnackBar(message);
   }
 
@@ -4008,6 +4038,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     _setSuperResolutionSelection(mode, tier);
+    if (mode == SuperResolutionMode.off) {
+      _clearPreloadSuperResolutionIfNeeded();
+    }
     final Player? player = _player;
     // 播放器未就绪时仅记录偏好，待后续 attachPlayer 补发。
     if (player == null) {
@@ -5217,6 +5250,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       }
       // Windows 预加载阶段提前挂载硬件 VPP 或已命中热缓存的 GLSL 超分，
       // 把着色器加载与 2× D3D11 纹理分配消化在片尾窗口内，换集零重建。
+      final int srResetEpoch = _srPreloadResetEpoch;
       if (_isWindowsPlatform &&
           _superResolutionSupported &&
           _srMode != SuperResolutionMode.off) {
@@ -5228,6 +5262,19 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         );
         if (superseded()) {
           return;
+        }
+        if (preappliedSr != null &&
+            (_srMode == SuperResolutionMode.off ||
+                srResetEpoch != _srPreloadResetEpoch)) {
+          await _srRuntime.cancelPreloadSuperResolution(
+            player: player,
+            videoController: controller,
+            state: preappliedSr,
+          );
+          preappliedSr = null;
+          if (superseded()) {
+            return;
+          }
         }
       }
       // 复用槽位曾挂过超分、而本次未成功预挂载（用户关闭超分或命中冷缓存
@@ -5285,16 +5332,42 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         }
       }
       if (preappliedSr != null) {
-        final bool srHealthy = await _srRuntime.verifyPreloadSuperResolution(
-          player: player,
-          videoController: controller,
-          state: preappliedSr,
-        );
-        if (superseded()) {
-          return;
-        }
-        if (!srHealthy) {
+        if (_srMode == SuperResolutionMode.off ||
+            srResetEpoch != _srPreloadResetEpoch) {
+          await _srRuntime.cancelPreloadSuperResolution(
+            player: player,
+            videoController: controller,
+            state: preappliedSr,
+          );
           preappliedSr = null;
+          if (superseded()) {
+            return;
+          }
+        } else {
+          final bool srHealthy = await _srRuntime.verifyPreloadSuperResolution(
+            player: player,
+            videoController: controller,
+            state: preappliedSr,
+          );
+          if (superseded()) {
+            return;
+          }
+          if (!srHealthy) {
+            preappliedSr = null;
+          }
+          if (preappliedSr != null &&
+              (_srMode == SuperResolutionMode.off ||
+                  srResetEpoch != _srPreloadResetEpoch)) {
+            await _srRuntime.cancelPreloadSuperResolution(
+              player: player,
+              videoController: controller,
+              state: preappliedSr,
+            );
+            preappliedSr = null;
+            if (superseded()) {
+              return;
+            }
+          }
         }
       }
       // 预热与超分复查为异步等待：入槽前复核当前是否仍允许维持静音流，

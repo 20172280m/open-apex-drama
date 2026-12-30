@@ -963,6 +963,9 @@ class SuperResolutionRuntime {
     StreamSubscription<PlayerLog>? logSub;
     _GlslMarkerContext? markerContext;
 
+    _GlslMarkerContext? failureMarkerContext() =>
+        (!_disposed || prewarmFailed) ? markerContext : null;
+
     void startPreloadLogWatch() {
       logSub = player.stream.log.listen((PlayerLog event) {
         if (_disposed || !_isFatalLogForMode(mode, event)) {
@@ -1084,7 +1087,7 @@ class SuperResolutionRuntime {
         await _cleanupFailedPreloadState(
           bridge: bridge,
           controller: videoController,
-          markerContext: markerContext,
+          markerContext: failureMarkerContext(),
         );
         return null;
       }
@@ -1093,7 +1096,7 @@ class SuperResolutionRuntime {
         await _cleanupFailedPreloadState(
           bridge: bridge,
           controller: videoController,
-          markerContext: markerContext,
+          markerContext: failureMarkerContext(),
         );
         return null;
       }
@@ -1106,7 +1109,7 @@ class SuperResolutionRuntime {
         await _cleanupFailedPreloadState(
           bridge: bridge,
           controller: videoController,
-          markerContext: markerContext,
+          markerContext: failureMarkerContext(),
         );
         return null;
       }
@@ -1125,7 +1128,7 @@ class SuperResolutionRuntime {
         await _cleanupFailedPreloadState(
           bridge: bridge,
           controller: videoController,
-          markerContext: markerContext,
+          markerContext: failureMarkerContext(),
         );
       } catch (_) {}
       return null;
@@ -1199,8 +1202,30 @@ class SuperResolutionRuntime {
     state._detachLog();
   }
 
-  /// 等待预加载超分失败后仍在途的异步清理完成（供 Ping-Pong 回收槽在开放
-  /// 复用前排空旧清理，避免与新集预挂载并发竞态）。
+  /// 主动取消预加载槽上已挂载的超分（如用户关闭超分或主播放器运行期回退），
+  /// 立即标记状态失效、解除日志监听并在后台清理残留滤镜/着色器与纹理尺寸
+  /// （保留健康的热缓存标记）；清理 Future 挂在 [state] 上，供后续提升
+  /// （`attachPlayer`）或回收（`waitPreloadCleanup`）在操作同一播放器前排空。
+  Future<void> cancelPreloadSuperResolution({
+    required Player player,
+    required VideoController? videoController,
+    required PreloadSuperResolutionState state,
+  }) {
+    releasePreloadState(state);
+    if (state._failed) {
+      return waitPreloadCleanup(state);
+    }
+    state._failed = true;
+    final Future<void> cleanup = clearPreloadPlayer(
+      player: player,
+      videoController: videoController,
+    );
+    state._cleanupInFlight = cleanup;
+    return cleanup;
+  }
+
+  /// 等待预加载超分失败或被取消后仍在途的异步清理完成（供 Ping-Pong 回收槽
+  /// 在开放复用前排空旧清理，避免与新集预挂载并发竞态）。
   Future<void> waitPreloadCleanup(PreloadSuperResolutionState? state) async {
     final Future<void>? cleanup = state?._cleanupInFlight;
     if (cleanup == null) return;
