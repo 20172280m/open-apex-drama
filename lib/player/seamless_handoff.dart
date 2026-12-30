@@ -67,6 +67,26 @@ const Duration kDesktopPreloadMinRemaining = Duration(milliseconds: 250);
 /// WASAPI 持续热运行，之后切回默认以便用户暂停时正常释放音频会话。
 const Duration kPostPromoteSilenceResetDelay = Duration(milliseconds: 1500);
 
+/// 预加载/预取流地址有效期安全余量（与仓库层 `SdkPlaybackRepository._expiryMargin`
+/// 对齐）：临近过期即丢弃重解析，避免长集或久停后带过期签名地址提升。
+const Duration kPreloadUrlExpiryMargin = Duration(seconds: 30);
+
+/// 仅在距片尾最后这段窗口内才在隐藏预加载槽维持 `audio-stream-silence=yes`，
+/// 避免整集提前常驻、手动暂停或老板键隐藏期间持续向系统音频后端输出静音流。
+const Duration kPreloadAudioSilenceArmWindow = Duration(seconds: 5);
+
+/// 预加载或预取流地址是否仍在有效期内（`expiresAt <= 0` 表示服务端未给失效时间）。
+bool isPreloadBundleUsable({
+  required int expiresAt,
+  required DateTime now,
+  Duration margin = kPreloadUrlExpiryMargin,
+}) {
+  if (expiresAt <= 0) {
+    return true;
+  }
+  return expiresAt * 1000 > now.add(margin).millisecondsSinceEpoch;
+}
+
 /// 绕开 media_kit 全局静态锁 `NativePlayer.lock` 的快速音量设置。
 ///
 /// 仅在目标播放器已初始化完毕且无并发调用方时使用（如静置在首帧的预加载
@@ -207,6 +227,7 @@ Future<bool> warmUpDesktopPreloadPlayer({
   Duration stepTimeout = kDesktopWarmupStepTimeout,
   Duration zeroTolerance = kDesktopWarmupZeroTolerance,
   bool enabled = kEnableDesktopActiveWarmup,
+  bool keepAudioSilence = true,
 }) async {
   if (!enabled || isCancelled()) {
     return false;
@@ -342,6 +363,11 @@ Future<bool> warmUpDesktopPreloadPlayer({
       await abortSilently();
       return false;
     }
+    if (!keepAudioSilence) {
+      try {
+        await setProperty(player, 'audio-stream-silence', 'no');
+      } catch (_) {}
+    }
     await fastSetVolume(player, 0);
     return true;
   } catch (_) {
@@ -351,8 +377,10 @@ Future<bool> warmUpDesktopPreloadPlayer({
 }
 
 /// 桌面端（Windows / macOS / Linux）统一预加载就绪判据：
-/// 纹理已摆脱 1×1 占位、新流已解出视频宽高（避免 Ping-Pong 复用槽凭上一集
-/// 残留纹理尺寸误判就绪）、时长已知且至少缓存 [minLead]（超短片缓存至片尾）。
+/// 纹理已摆脱 1×1 占位（Linux 下 `media_kit_video` 直到 `Texture` 挂载才
+/// 更新 `rect`，可由 [requireTextureSize] 关闭该项）、新流已解出视频宽高
+///（避免 Ping-Pong 复用槽凭上一集残留纹理尺寸误判就绪）、时长已知且至少缓存
+/// [minLead]（超短片缓存至片尾）。
 bool desktopPreloadReady({
   required Rect? texture,
   required Duration duration,
@@ -360,10 +388,10 @@ bool desktopPreloadReady({
   required int? videoWidth,
   required int? videoHeight,
   Duration minLead = const Duration(seconds: 2),
+  bool requireTextureSize = true,
 }) {
-  if (texture == null ||
-      texture.width <= 1 ||
-      texture.height <= 1 ||
+  if ((requireTextureSize &&
+          (texture == null || texture.width <= 1 || texture.height <= 1)) ||
       (videoWidth ?? 0) <= 0 ||
       (videoHeight ?? 0) <= 0 ||
       duration <= Duration.zero) {

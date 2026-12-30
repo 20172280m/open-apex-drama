@@ -156,6 +156,54 @@ void main() {
         isTrue,
         reason: '不足 2 秒的短片缓冲满整集即视为就绪',
       );
+      expect(
+        desktopPreloadReady(
+          texture: stub,
+          duration: const Duration(seconds: 60),
+          buffer: const Duration(seconds: 2),
+          videoWidth: 1280,
+          videoHeight: 720,
+          requireTextureSize: false,
+        ),
+        isTrue,
+        reason: 'Linux 在挂载 Texture 前 rect 恒为 1x1，跳过纹理尺寸门槛时按视频宽高/时长/缓冲判就绪',
+      );
+      expect(
+        desktopPreloadReady(
+          texture: stub,
+          duration: const Duration(seconds: 60),
+          buffer: const Duration(seconds: 2),
+          videoWidth: null,
+          videoHeight: null,
+          requireTextureSize: false,
+        ),
+        isFalse,
+        reason: '跳过纹理尺寸门槛时仍必须等新流解出视频宽高',
+      );
+    });
+
+    test('isPreloadBundleUsable 按 30 秒安全余量校验预加载签名地址有效期', () {
+      final DateTime now = DateTime.utc(2026, 12, 31, 12, 0, 0);
+      final int nowSec = now.millisecondsSinceEpoch ~/ 1000;
+
+      expect(
+        isPreloadBundleUsable(expiresAt: 0, now: now),
+        isTrue,
+        reason: 'expiresAt <= 0 表示服务端未返回失效时间，按可用放行',
+      );
+      expect(
+        isPreloadBundleUsable(expiresAt: nowSec + 31, now: now),
+        isTrue,
+      );
+      expect(
+        isPreloadBundleUsable(expiresAt: nowSec + 30, now: now),
+        isFalse,
+        reason: '落入 30 秒安全余量内即视为不可复用，避免提升后播到一半 403',
+      );
+      expect(
+        isPreloadBundleUsable(expiresAt: nowSec - 10, now: now),
+        isFalse,
+      );
     });
 
     test('已有预加载播放器（就绪或加载中）时跳过片尾截图，避免抢锁编码', () {
@@ -520,6 +568,38 @@ void main() {
         props.where(((String, String) p) => p.$1 == 'audio-stream-silence').last,
         ('audio-stream-silence', 'yes'),
         reason: '预热完成后维持 audio-stream-silence=yes 保持 WASAPI 热待机',
+      );
+      await player.dispose();
+    });
+
+    testWidgets('warmUpDesktopPreloadPlayer 在 keepAudioSilence=false 时回零后关闭 audio-stream-silence', (
+      WidgetTester tester,
+    ) async {
+      final FakePlatformPlayer fake = FakePlatformPlayer();
+      final Player player = Player(platformPlayer: fake);
+      await player.open(Media('https://example.com/ep2.mp4'), play: false);
+      final List<(String, String)> props = <(String, String)>[];
+
+      final Future<bool> warmFuture = warmUpDesktopPreloadPlayer(
+        player: player,
+        isCancelled: () => false,
+        keepAudioSilence: false,
+        setProperty: (Player _, String key, String value) async {
+          props.add((key, value));
+        },
+      );
+
+      await tester.pump();
+      fake.tickPosition(const Duration(milliseconds: 150));
+      await tester.pump();
+      await tester.pump();
+
+      final bool warmed = await warmFuture;
+      expect(warmed, isTrue);
+      expect(
+        props.where(((String, String) p) => p.$1 == 'audio-stream-silence').last,
+        ('audio-stream-silence', 'no'),
+        reason: '提前预加载远离片尾时，预热完成回零后必须关闭 audio-stream-silence 释放音频会话',
       );
       await player.dispose();
     });
@@ -938,6 +1018,197 @@ void main() {
         await mainPlayer.dispose();
       });
     });
+
+    test('预加载预热期间捕获 GLSL 编译错误时，自动清理预加载超分并移除损坏的热缓存标记', () async {
+      await runWindows(() async {
+        final _TestBridge preloadBridge = _TestBridge();
+        final _LogFakePlatformPlayer preloadFake = _LogFakePlatformPlayer();
+        final Player preloadPlayer = Player(platformPlayer: preloadFake);
+        final List<(int?, int?)> sizeCalls = <(int?, int?)>[];
+        int removedMarkers = 0;
+
+        final SuperResolutionRuntime runtime = SuperResolutionRuntime(
+          bridgeFactory: (_) => preloadBridge,
+          shaderPreparer: (_) async => r'C:\shaders',
+          shaderCacheDirProvider: () async => 'C:/cache',
+          shaderCacheWarmChecker: (
+            String cacheDir,
+            SuperResolutionMode mode,
+            SuperResolutionTier tier,
+            List<String> names,
+            String dir, {
+            int? width,
+            int? height,
+            String? hwdec,
+          }) async => true,
+          shaderCacheWarmMarkerRemover: (
+            String cacheDir,
+            SuperResolutionMode mode,
+            SuperResolutionTier tier,
+            List<String> names,
+            String dir, {
+            int? width,
+            int? height,
+            String? hwdec,
+          }) async {
+            removedMarkers++;
+          },
+          textureSizeSetter: (_, int? w, int? h) async {
+            sizeCalls.add((w, h));
+          },
+          precompileBackend: _UnusedPrecompileBackend(),
+        );
+
+        final PreloadSuperResolutionState? preapplied = await runtime
+            .prewarmPreloadPlayer(
+              player: preloadPlayer,
+              videoController: null,
+              mode: SuperResolutionMode.artCnn,
+              tier: SuperResolutionTier.performance,
+            );
+        expect(preapplied, isNotNull);
+        expect(preloadBridge.props['glsl-shaders'], contains('ArtCNN'));
+
+        // 模拟主动静音预热跑帧期间 mpv 报出 D3DCompile 错误。
+        preloadFake.emitLog(
+          prefix: 'vo/gpu',
+          level: 'error',
+          text: 'D3DCompile failed for user_shader ArtCNN_C4F16.glsl',
+        );
+        await Future<void>.delayed(Duration.zero);
+
+        final bool healthy = await runtime.verifyPreloadSuperResolution(
+          player: preloadPlayer,
+          videoController: null,
+          state: preapplied!,
+        );
+        expect(healthy, isFalse);
+        expect(preapplied.failed, isTrue);
+        expect(removedMarkers, 1);
+        expect(preloadBridge.props['glsl-shaders'], isEmpty);
+        expect(sizeCalls.last, (null, null));
+
+        runtime.dispose();
+        await preloadPlayer.dispose();
+      });
+    });
+
+    test('预加载硬件 VPP 在预热期间被 mpv 禁用时，verifyPreloadSuperResolution 判失败并清理', () async {
+      await runWindows(() async {
+        final _TestBridge preloadBridge = _TestBridge();
+        final FakePlatformPlayer preloadFake = FakePlatformPlayer();
+        final Player preloadPlayer = Player(platformPlayer: preloadFake);
+
+        final SuperResolutionRuntime runtime = SuperResolutionRuntime(
+          bridgeFactory: (_) => preloadBridge,
+          shaderPreparer: (_) async => r'C:\shaders',
+          shaderCacheDirProvider: () async => 'C:/cache',
+          textureSizeSetter: (_, _, _) async {},
+          precompileBackend: _UnusedPrecompileBackend(),
+        );
+
+        final PreloadSuperResolutionState? preapplied = await runtime
+            .prewarmPreloadPlayer(
+              player: preloadPlayer,
+              videoController: null,
+              mode: SuperResolutionMode.rtxVsr,
+              tier: SuperResolutionTier.performance,
+            );
+        expect(preapplied, isNotNull);
+        expect(preloadBridge.props['vf'], contains('d3d11vpp'));
+
+        // 模拟首帧渲染时 mpv 静默禁用 d3d11vpp。
+        preloadBridge.props['vf'] = '';
+        final bool healthy = await runtime.verifyPreloadSuperResolution(
+          player: preloadPlayer,
+          videoController: null,
+          state: preapplied!,
+        );
+        expect(healthy, isFalse);
+        expect(preapplied.failed, isTrue);
+
+        runtime.dispose();
+        await preloadPlayer.dispose();
+      });
+    });
+
+    test('驻留期间捕获超分错误的 preapplied 在提升时不会被误复用，而是重新走下发/后台编译流程', () async {
+      await runWindows(() async {
+        final _TestBridge preloadBridge = _TestBridge();
+        final _LogFakePlatformPlayer preloadFake = _LogFakePlatformPlayer();
+        final Player preloadPlayer = Player(platformPlayer: preloadFake);
+        final _UnusedPrecompileBackend backend = _UnusedPrecompileBackend();
+        bool cacheWarm = true;
+
+        final SuperResolutionRuntime runtime = SuperResolutionRuntime(
+          bridgeFactory: (_) => preloadBridge,
+          shaderPreparer: (_) async => r'C:\shaders',
+          shaderCacheDirProvider: () async => 'C:/cache',
+          shaderCacheWarmChecker: (
+            String cacheDir,
+            SuperResolutionMode mode,
+            SuperResolutionTier tier,
+            List<String> names,
+            String dir, {
+            int? width,
+            int? height,
+            String? hwdec,
+          }) async => cacheWarm,
+          shaderCacheWarmMarkerRemover: (
+            String cacheDir,
+            SuperResolutionMode mode,
+            SuperResolutionTier tier,
+            List<String> names,
+            String dir, {
+            int? width,
+            int? height,
+            String? hwdec,
+          }) async {
+            cacheWarm = false;
+          },
+          textureSizeSetter: (_, _, _) async {},
+          precompileBackend: backend,
+        );
+
+        final PreloadSuperResolutionState? preapplied = await runtime
+            .prewarmPreloadPlayer(
+              player: preloadPlayer,
+              videoController: null,
+              mode: SuperResolutionMode.artCnn,
+              tier: SuperResolutionTier.performance,
+            );
+        expect(preapplied, isNotNull);
+
+        // 驻留期间捕获编译错误：删除损坏热缓存并清理预加载槽。
+        preloadFake.emitLog(
+          prefix: 'vo/gpu',
+          level: 'error',
+          text: 'shaderc compile error in user_shader',
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        expect(preapplied!.failed, isTrue);
+        expect(cacheWarm, isFalse);
+
+        // 提升时即使仍传入该 preapplied，也应拒绝热复用并重新触发后台编译自愈。
+        preloadFake.emitVideoSize(1280, 720);
+        runtime.setMediaContext(media: 'https://example.com/ep2.mp4');
+        runtime.attachPlayer(
+          preloadPlayer,
+          null,
+          mode: SuperResolutionMode.artCnn,
+          tier: SuperResolutionTier.performance,
+          expectPlaying: true,
+          allowAutoPause: false,
+          preapplied: preapplied,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+
+        expect(backend.calls, 1);
+
+        runtime.dispose();
+        await preloadPlayer.dispose();
+      });
+    });
   });
 }
 
@@ -952,5 +1223,17 @@ class _FailingPrecompileBackend implements ShaderPrecompileBackend {
       cacheWarmed: false,
       elapsed: Duration.zero,
     );
+  }
+}
+
+class _LogFakePlatformPlayer extends FakePlatformPlayer {
+  void emitLog({
+    String prefix = 'test',
+    required String level,
+    required String text,
+  }) {
+    if (!logController.isClosed) {
+      logController.add(PlayerLog(prefix: prefix, level: level, text: text));
+    }
   }
 }
