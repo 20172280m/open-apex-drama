@@ -3,7 +3,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-/// [ReflowList]：两栏只给 iPhone Duo；一行一对的排法按需加载。
+/// [ReflowList]：两栏只给 iPhone Duo，且两种排法都按需加载。
 void main() {
   const int total = 400;
 
@@ -64,7 +64,7 @@ void main() {
     });
   }
 
-  for (final bool stackColumns in <bool>[false]) {
+  for (final bool stackColumns in <bool>[true, false]) {
     testWidgets('iPhone Duo 内屏横向：两栏（stackColumns: $stackColumns），'
         '只建视口附近的条目', (WidgetTester tester) async {
       final Set<int> built = await pump(

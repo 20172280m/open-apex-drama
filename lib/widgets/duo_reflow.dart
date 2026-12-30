@@ -227,7 +227,7 @@ class ReflowList extends StatelessWidget {
 
   /// 两栏各自往下堆（奇数项在左、偶数项在右），而不是一行一对。条目高度
   /// 会变（可展开）时用：展开一张只推开本栏下面的，不在邻栏留出空洞。
-  /// 这种排法两栏要整栏量高，不是懒加载，只适合条目不多的列表。
+  /// 两栏各是一条懒加载的列表，只建视口里的条目。
   final bool stackColumns;
 
   @override
@@ -245,18 +245,29 @@ class ReflowList extends StatelessWidget {
             itemBuilder: itemBuilder,
           );
         } else if (stackColumns) {
-          Widget column(int first) => Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              for (int i = first; i < itemCount; i += 2) itemBuilder(context, i),
-            ],
+          // 从第 [first] 项起隔一项取一项。
+          Widget column(int first) => SliverList.builder(
+            itemCount: (itemCount - first + 1) ~/ 2,
+            itemBuilder: (BuildContext context, int index) =>
+                itemBuilder(context, first + index * 2),
           );
-          sliver = SliverToBoxAdapter(
-            child: TwoPaneRow(
-              split: split,
-              leading: column(0),
-              trailing: column(1),
-            ),
+          // 栏宽的兜底与 [TwoPaneRow] 一致：分法按 MediaQuery 算，页面被
+          // 盖住时可能还拿着旧的约束，右栏至少留够一栏。
+          final double gap = math.min(split.gap, width);
+          final double room = width - gap;
+          final double lead = math.max(
+            0,
+            math.min(split.leading, room - math.min(_kMinPaneWidth, room / 2)),
+          );
+          sliver = SliverCrossAxisGroup(
+            slivers: <Widget>[
+              SliverConstrainedCrossAxis(maxExtent: lead, sliver: column(0)),
+              SliverConstrainedCrossAxis(
+                maxExtent: gap,
+                sliver: const SliverToBoxAdapter(child: SizedBox.shrink()),
+              ),
+              SliverCrossAxisExpanded(flex: 1, sliver: column(1)),
+            ],
           );
         } else {
           sliver = SliverList.builder(
