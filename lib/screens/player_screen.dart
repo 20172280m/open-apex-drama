@@ -435,11 +435,19 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   static const MethodChannel _windowPinChannel =
       MethodChannel('apexduanju/window_pin');
   double _volume = 1.0;
+  bool _listeningDesktopAudio = false;
+  bool _draggingVolumeSlider = false;
 
   /// iOS 上音量归系统管：[_volume] 镜像系统媒体音量（与实体音量键、控制
   /// 中心同一个值），播放器自身保持满音量，只有静音仍由播放器负责。
   /// 原生通道应答过才置真；通道不可用时保持为假，退回调播放器音量。
   bool _systemVolume = false;
+
+  /// 上一次读到的、听得见的系统音量，见 [_restoreSilentSystemVolume]。只在
+  /// 对齐系统音量时记：一路拖到 0 会途经一串趋近 0 的值，在 [_setVolume]
+  /// 里记下来的就是几乎没声的音量。
+  double? _lastAudibleSystemVolume;
+  static const double _unmuteFallbackVolume = 0.5;
   Offset? _pointerStart;
   String? _error;
 
@@ -1439,6 +1447,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   @override
   void initState() {
     super.initState();
+    if (_isDesktopPlatform) {
+      final DesktopAudioState audio = desktopAudioNotifier.value;
+      _volume = audio.volume;
+      _muted = audio.muted;
+      _listeningDesktopAudio = true;
+      desktopAudioNotifier.addListener(_syncDesktopAudioFromGlobal);
+    }
     unawaited(_syncSystemVolume());
     _history = ref.read(historyProvider.notifier);
     _lifecycle = AppLifecycleListener(
@@ -1740,6 +1755,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   @override
   void dispose() {
     _disposing = true;
+    if (_listeningDesktopAudio) {
+      _listeningDesktopAudio = false;
+      desktopAudioNotifier.removeListener(_syncDesktopAudioFromGlobal);
+    }
     _srCompilingShader = null;
     _srRuntime.dispose();
     _stallTimer?.cancel();
@@ -3347,6 +3366,21 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
+  void _syncDesktopAudioFromGlobal() {
+    if (!mounted || _disposing) {
+      return;
+    }
+    final DesktopAudioState next = desktopAudioNotifier.value;
+    if (next.volume == _volume && next.muted == _muted) {
+      return;
+    }
+    setState(() {
+      _volume = next.volume;
+      _muted = next.muted;
+    });
+    _player?.setVolume(_playerGain);
+  }
+
   /// 播放器自身的音量（0..100）。音量归系统管时它只负责静音。
   double get _playerGain {
     if (_muted) {
@@ -3369,23 +3403,82 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _systemVolume = true;
       _volume = value;
     });
+    if (value > 0.01) {
+      _lastAudibleSystemVolume = value;
+    }
   }
 
   void _toggleMute() {
-    setState(() => _muted = !_muted);
+    // 桌面走全局音量记忆；iOS（_systemVolume）与移动端走下方各自分支，
+    // 三类平台互斥。
+    if (_isDesktopPlatform) {
+      _draggingVolumeSlider = false;
+      unawaited(toggleDesktopMute());
+      return;
+    }
+    final bool nextMuted = !_muted;
+    setState(() => _muted = nextMuted);
     _player?.setVolume(_playerGain);
+    if (!nextMuted && _systemVolume) {
+      unawaited(_restoreSilentSystemVolume());
+    }
   }
 
-  void _setVolume(double value) {
+  /// 音量归系统管时，静音只关播放器、不动系统音量；可系统音量本身也可能
+  /// 是 0（滑杆拖到底、实体键按到底），这时只恢复播放器照样没声。取消
+  /// 静音后把它抬回上一次听得见的值，没有就取一半。
+  Future<void> _restoreSilentSystemVolume() async {
+    // 实体键可能刚改过，以当前的系统音量为准。
+    await _syncSystemVolume();
+    if (!mounted || _muted || _volume > 0.01) {
+      return;
+    }
+    final double restored = _lastAudibleSystemVolume ?? _unmuteFallbackVolume;
+    setState(() => _volume = restored);
+    await SystemVolumeService.set(restored);
+  }
+
+  void _setVolume(double value, {bool rememberNonZero = true}) {
+    final double clamped = value.clamp(0.0, 1.0).toDouble();
+    final bool nextMuted = clamped <= kDesktopVolumeMuteThreshold;
     setState(() {
-      _volume = value;
-      _muted = value <= 0.01;
+      _volume = clamped;
+      _muted = nextMuted;
     });
     if (_systemVolume) {
-      unawaited(SystemVolumeService.set(value));
-      _player?.setVolume(_playerGain);
-    } else {
-      _player?.setVolume(_volume * 100);
+      unawaited(SystemVolumeService.set(clamped));
+    }
+    _player?.setVolume(_playerGain);
+    if (_isDesktopPlatform) {
+      unawaited(
+        saveDesktopAudioState(
+          volume: _volume,
+          muted: _muted,
+          rememberNonZero: rememberNonZero,
+        ),
+      );
+    }
+  }
+
+  void _onVolumeSlideStart(double _) {
+    _draggingVolumeSlider = true;
+  }
+
+  void _onVolumeSlideChanged(double value) {
+    _setVolume(value, rememberNonZero: !_draggingVolumeSlider);
+  }
+
+  void _onVolumeSlideEnd(double value) {
+    _draggingVolumeSlider = false;
+    final double clamped = value.clamp(0.0, 1.0).toDouble();
+    if (_isDesktopPlatform && clamped > kDesktopVolumeMuteThreshold) {
+      unawaited(
+        saveDesktopAudioState(
+          volume: clamped,
+          muted: false,
+          lastNonZeroVolume: clamped,
+        ),
+      );
     }
   }
 
@@ -6129,12 +6222,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                                               muted: _muted,
                                               volume: _volume,
                                               onToggleMute: _toggleMute,
-                                              onVolumeChanged: (double value) {
-                                                if (_muted) {
-                                                  _toggleMute();
-                                                }
-                                                _setVolume(value);
-                                              },
+                                              onVolumeChangeStart:
+                                                  _onVolumeSlideStart,
+                                              onVolumeChanged:
+                                                  _onVolumeSlideChanged,
+                                              onVolumeChangeEnd:
+                                                  _onVolumeSlideEnd,
                                               // 桌面音量条聚焦时 → 仍归长按
                                               // 判定管（issue #88）；电视保留
                                               // Slider 内建调值。
@@ -7069,7 +7162,9 @@ class _PlaybackProgress extends StatelessWidget {
     required this.muted,
     required this.volume,
     required this.onToggleMute,
+    this.onVolumeChangeStart,
     required this.onVolumeChanged,
+    this.onVolumeChangeEnd,
     this.onArrowRightHold,
     required this.speedLabel,
     required this.onSpeed,
@@ -7098,7 +7193,9 @@ class _PlaybackProgress extends StatelessWidget {
   final bool muted;
   final double volume;
   final VoidCallback onToggleMute;
+  final ValueChanged<double>? onVolumeChangeStart;
   final ValueChanged<double> onVolumeChanged;
+  final ValueChanged<double>? onVolumeChangeEnd;
 
   /// 桌面：音量条聚焦时长按 → 的点按/长按判定（[_PlayerScreenState
   /// ._handleArrowRight]）。传 null（电视端）保持 Slider 内建 ←/→ 调值。
@@ -7349,7 +7446,9 @@ class _PlaybackProgress extends StatelessWidget {
                                         0.0,
                                         1.0,
                                       ),
+                                      onChangeStart: onVolumeChangeStart,
                                       onChanged: onVolumeChanged,
+                                      onChangeEnd: onVolumeChangeEnd,
                                     ),
                                   ),
                                 ),

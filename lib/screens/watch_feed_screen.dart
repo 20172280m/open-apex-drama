@@ -10,6 +10,7 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
 import '../app_state/feed_prefs.dart';
+import '../app_state/playback_prefs.dart';
 import '../app_state/route_observer.dart';
 import '../data/mock_data.dart';
 import '../data/recommend_rotation.dart';
@@ -131,6 +132,7 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
   int _loadToken = 0;
   bool _loading = false;
   bool _muted = false;
+  bool _listeningDesktopAudio = false;
   bool _scheduledCurrent = false;
   bool _autoplayAllowed = false;
   int? _preloadingToken;
@@ -215,7 +217,7 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
 
   Future<void> _playCurrent(_FeedMedia media) => _queueAudio(() async {
     if (!_ownsAudio(media)) return;
-    await media.player.setVolume(_muted ? 0 : 100);
+    await media.player.setVolume(_effectivePlayerVolume);
     if (_ownsAudio(media)) {
       await media.player.play();
     }
@@ -240,6 +242,13 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
   double _wheelAccum = 0;
   bool _stepping = false;
 
+  bool get _effectiveMuted =>
+      _isDesktop ? desktopAudioNotifier.value.muted : _muted;
+
+  double get _effectivePlayerVolume => _isDesktop
+      ? desktopAudioNotifier.value.effectivePlayerVolume
+      : (_muted ? 0 : 100);
+
   /// 用 [defaultTargetPlatform] 而不是 [Platform.isWindows]：widget 测试里也能覆盖。
   bool get _isDesktop =>
       defaultTargetPlatform == TargetPlatform.windows ||
@@ -249,6 +258,10 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
   @override
   void initState() {
     super.initState();
+    if (_isDesktop) {
+      _listeningDesktopAudio = true;
+      desktopAudioNotifier.addListener(_onDesktopAudioChanged);
+    }
     WidgetsBinding.instance.addObserver(this);
     // 桌面端方向键整页切换。HardwareKeyboard 处理器先于焦点链，
     // PageView 自身不会再把 ↓ 当成一小段滚动。
@@ -257,6 +270,10 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
 
   @override
   void dispose() {
+    if (_listeningDesktopAudio) {
+      _listeningDesktopAudio = false;
+      desktopAudioNotifier.removeListener(_onDesktopAudioChanged);
+    }
     routeObserver.unsubscribe(this);
     WidgetsBinding.instance.removeObserver(this);
     for (final FocusNode node in _actionNodes.values) {
@@ -942,7 +959,7 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
       if (ready.player.state.playing) {
         await ready.player.pause();
       } else {
-        await ready.player.setVolume(_muted ? 0 : 100);
+        await ready.player.setVolume(_effectivePlayerVolume);
         if (_ownsAudio(ready)) await ready.player.play();
       }
     }));
@@ -1031,12 +1048,34 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
     );
   }
 
+  void _onDesktopAudioChanged() {
+    if (!mounted) {
+      return;
+    }
+    setState(() {});
+    final _FeedMedia? media = _current;
+    if (media == null) {
+      return;
+    }
+    unawaited(_queueAudio(() async {
+      if (_ownsAudio(media)) {
+        await media.player.setVolume(_effectivePlayerVolume);
+      }
+    }));
+  }
+
   void _toggleMute() {
+    if (_isDesktop) {
+      unawaited(toggleDesktopMute());
+      return;
+    }
     setState(() => _muted = !_muted);
     final _FeedMedia? media = _current;
     if (media == null) return;
     unawaited(_queueAudio(() async {
-      if (_ownsAudio(media)) await media.player.setVolume(_muted ? 0 : 100);
+      if (_ownsAudio(media)) {
+        await media.player.setVolume(_effectivePlayerVolume);
+      }
     }));
   }
 
@@ -1210,10 +1249,10 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
                           mainAxisSize: MainAxisSize.min,
                           children: <Widget>[
                             IconButton(
-                              tooltip: _muted ? '取消静音' : '静音',
+                              tooltip: _effectiveMuted ? '取消静音' : '静音',
                               onPressed: _toggleMute,
                               icon: Icon(
-                                _muted
+                                _effectiveMuted
                                     ? Icons.volume_off_rounded
                                     : Icons.volume_up_rounded,
                                 size: 21,
