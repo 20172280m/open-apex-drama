@@ -45,6 +45,13 @@ class _PlaybackSettingsScreenState extends State<PlaybackSettingsScreen> {
   @override
   Widget build(BuildContext context) {
     final double horizontal = horizontalFormPadding(context);
+    // 控制栏隐藏的分支判定与播放页的手机判定镜像（issue #181）：
+    // 手机（Android/iOS 且短边 <600）看手机档，其余（含平板、电视、
+    // 桌面与小窗）看桌面档；两行永远不同框，标题统一不带范围词。
+    final bool isMobileBranch =
+        (defaultTargetPlatform == TargetPlatform.android ||
+            defaultTargetPlatform == TargetPlatform.iOS) &&
+        MediaQuery.sizeOf(context).shortestSide < 600;
     return Scaffold(
       backgroundColor: context.colors.page,
       body: AmbientGlow(
@@ -131,6 +138,45 @@ class _PlaybackSettingsScreenState extends State<PlaybackSettingsScreen> {
                                 );
                               },
                         ),
+                      // 控制栏自动隐藏：按设备分支只展示一项（issue #181）。
+                      if (isMobileBranch)
+                        ValueListenableBuilder<int>(
+                          valueListenable: mobileControlsHideSecondsNotifier,
+                          builder:
+                              (
+                                BuildContext context,
+                                int seconds,
+                                Widget? child,
+                              ) {
+                                return SettingTile(
+                                  icon: Icons.timer_outlined,
+                                  title: '控制栏自动隐藏',
+                                  value: controlsHideLabel(seconds),
+                                  onTap: () =>
+                                      _pickMobileControlsHide(context, seconds),
+                                );
+                              },
+                        ),
+                      if (!isMobileBranch)
+                        ValueListenableBuilder<int>(
+                          valueListenable: desktopControlsHideSecondsNotifier,
+                          builder:
+                              (
+                                BuildContext context,
+                                int seconds,
+                                Widget? child,
+                              ) {
+                                return SettingTile(
+                                  icon: Icons.timer_outlined,
+                                  title: '控制栏自动隐藏',
+                                  value: controlsHideLabel(seconds),
+                                  onTap: () => _pickDesktopControlsHide(
+                                    context,
+                                    seconds,
+                                  ),
+                                );
+                              },
+                        ),
                       ValueListenableBuilder<bool>(
                         valueListenable: autoPlayNotifier,
                         builder:
@@ -155,6 +201,47 @@ class _PlaybackSettingsScreenState extends State<PlaybackSettingsScreen> {
                       ),
                     ],
                   ),
+                  // 控制栏隐藏的条件脚注（issue #181）：手机竖屏常显档时
+                  // 手机档不生效（横屏仍生效，不置灰该行）；桌面端说明
+                  // 小窗共用桌面档且移出小窗时立即隐藏。
+                  if (isMobileBranch)
+                    ValueListenableBuilder<PortraitControlsMode>(
+                      valueListenable: portraitControlsModeNotifier,
+                      builder:
+                          (
+                            BuildContext context,
+                            PortraitControlsMode mode,
+                            Widget? child,
+                          ) {
+                            if (mode != PortraitControlsMode.alwaysVisible) {
+                              return const SizedBox.shrink();
+                            }
+                            return Padding(
+                              padding: const EdgeInsets.fromLTRB(4, 8, 4, 0),
+                              child: Text(
+                                '竖屏控制栏为「常显」时，此设置不生效（横屏时仍生效）。',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  height: 1.5,
+                                  color: context.colors.textTertiary,
+                                ),
+                              ),
+                            );
+                          },
+                    ),
+                  if (!isMobileBranch &&
+                      (Platform.isWindows || Platform.isMacOS))
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(4, 8, 4, 0),
+                      child: Text(
+                        '桌面窗口与小窗共用此设置；鼠标移出小窗窗口时，控制层会立即隐藏。',
+                        style: TextStyle(
+                          fontSize: 11,
+                          height: 1.5,
+                          color: context.colors.textTertiary,
+                        ),
+                      ),
+                    ),
                   const SizedBox(height: 16),
                   // 下一集预加载只在桌面播放链路生效，移动端展示会误导。
                   if (Platform.isWindows) ...<Widget>[
@@ -393,6 +480,28 @@ class _PlaybackSettingsScreenState extends State<PlaybackSettingsScreen> {
       labelOf: (LandscapeVerticalGesture mode) => mode.label,
       onPick: (LandscapeVerticalGesture mode) =>
           saveLandscapeVerticalGesture(mode),
+    );
+  }
+
+  Future<void> _pickMobileControlsHide(BuildContext context, int current) {
+    return _pickOption<int>(
+      context,
+      title: '控制栏自动隐藏',
+      options: kControlsHideOptions,
+      selected: current,
+      labelOf: controlsHideLabel,
+      onPick: (int seconds) => saveMobileControlsHideSeconds(seconds),
+    );
+  }
+
+  Future<void> _pickDesktopControlsHide(BuildContext context, int current) {
+    return _pickOption<int>(
+      context,
+      title: '控制栏自动隐藏',
+      options: kControlsHideOptions,
+      selected: current,
+      labelOf: controlsHideLabel,
+      onPick: (int seconds) => saveDesktopControlsHideSeconds(seconds),
     );
   }
 
