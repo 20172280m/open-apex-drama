@@ -42,6 +42,7 @@ import '../services/dlna/cast_media.dart';
 import '../services/dlna/dlna_device.dart';
 import '../services/drama_share.dart';
 import '../services/screen_brightness_service.dart';
+import '../services/system_volume_service.dart';
 import '../providers/data_providers.dart';
 import '../providers/watch_providers.dart';
 import '../theme/app_colors.dart';
@@ -440,6 +441,17 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   static const MethodChannel _windowPinChannel =
       MethodChannel('apexduanju/window_pin');
   double _volume = 1.0;
+
+  /// iOS 上音量归系统管：[_volume] 镜像系统媒体音量（与实体音量键、控制
+  /// 中心同一个值），播放器自身保持满音量，只有静音仍由播放器负责。
+  /// 原生通道应答过才置真；通道不可用时保持为假，退回调播放器音量。
+  bool _systemVolume = false;
+
+  /// 上一次读到的、听得见的系统音量，见 [_restoreSilentSystemVolume]。只在
+  /// 对齐系统音量时记：一路拖到 0 会途经一串趋近 0 的值，在 [_setVolume]
+  /// 里记下来的就是几乎没声的音量。
+  double? _lastAudibleSystemVolume;
+  static const double _unmuteFallbackVolume = 0.5;
   Offset? _pointerStart;
   String? _error;
 
@@ -710,8 +722,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 暂停、按住/拖动、弹层打开等状态不隐藏，见 [_canAutoHideControls]。
   void _scheduleControlsHide() => _controlsHide.schedule();
 
-  void _showControls({bool autoHide = true}) =>
-      _controlsHide.show(autoHide: autoHide);
+  void _showControls({bool autoHide = true}) {
+    if (_systemVolume) {
+      // 底部音量条要显示当前的系统音量。
+      unawaited(_syncSystemVolume());
+    }
+    _controlsHide.show(autoHide: autoHide);
+  }
 
   void _hideControlsNow() => _controlsHide.hideNow();
 
@@ -1279,6 +1296,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   @override
   void initState() {
     super.initState();
+    unawaited(_syncSystemVolume());
     _history = ref.read(historyProvider.notifier);
     _lifecycle = AppLifecycleListener(
       onShow: () {
@@ -2119,7 +2137,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       }
 
       // 确保声音开启（部分设备/模拟器默认音量或静音状态会继承系统设置）。
-      await player.setVolume(_muted ? 0 : _volume * 100);
+      await player.setVolume(_playerGain);
       // 保持用户设置的倍速（切集 / 切清晰度不回落 1.0）。
       await player.setRate(_rate);
       if (resumeFrom > Duration.zero) {
@@ -3189,9 +3207,54 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
+  /// 播放器自身的音量（0..100）。音量归系统管时它只负责静音。
+  double get _playerGain {
+    if (_muted) {
+      return 0;
+    }
+    return _systemVolume ? 100 : _volume * 100;
+  }
+
+  /// 音量归系统管时，把 [_volume] 对齐到当前系统音量：实体音量键、控制
+  /// 中心随时会改它，展示或起拖之前都要重读。其他平台什么也不做。
+  Future<void> _syncSystemVolume() async {
+    if (!SystemVolumeService.supported) {
+      return;
+    }
+    final double? value = await SystemVolumeService.get();
+    if (!mounted || value == null) {
+      return;
+    }
+    setState(() {
+      _systemVolume = true;
+      _volume = value;
+    });
+    if (value > 0.01) {
+      _lastAudibleSystemVolume = value;
+    }
+  }
+
   void _toggleMute() {
-    setState(() => _muted = !_muted);
-    _player?.setVolume(_muted ? 0 : _volume * 100);
+    final bool nextMuted = !_muted;
+    setState(() => _muted = nextMuted);
+    _player?.setVolume(_playerGain);
+    if (!nextMuted && _systemVolume) {
+      unawaited(_restoreSilentSystemVolume());
+    }
+  }
+
+  /// 音量归系统管时，静音只关播放器、不动系统音量；可系统音量本身也可能
+  /// 是 0（滑杆拖到底、实体键按到底），这时只恢复播放器照样没声。取消
+  /// 静音后把它抬回上一次听得见的值，没有就取一半。
+  Future<void> _restoreSilentSystemVolume() async {
+    // 实体键可能刚改过，以当前的系统音量为准。
+    await _syncSystemVolume();
+    if (!mounted || _muted || _volume > 0.01) {
+      return;
+    }
+    final double restored = _lastAudibleSystemVolume ?? _unmuteFallbackVolume;
+    setState(() => _volume = restored);
+    await SystemVolumeService.set(restored);
   }
 
   void _setVolume(double value) {
@@ -3199,7 +3262,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _volume = value;
       _muted = value <= 0.01;
     });
-    _player?.setVolume(_volume * 100);
+    if (_systemVolume) {
+      unawaited(SystemVolumeService.set(value));
+      _player?.setVolume(_playerGain);
+    } else {
+      _player?.setVolume(_volume * 100);
+    }
   }
 
   /// 播放页底部弹层统一容器（选集 / 清晰度 / 倍速共用同款样式）。
@@ -3228,7 +3296,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   static const double _phoneSheetMaxWidth = 460;
 
   /// 移动端播放设置：右栏「设置」和长按中间共用同一入口。
-  void _showPlayerActions() {
+  Future<void> _showPlayerActions() async {
+    if (_systemVolume) {
+      // 滑杆要从当前系统音量起步。
+      await _syncSystemVolume();
+      if (!mounted) {
+        return;
+      }
+    }
     final (String label, bool done) = _downloadStateOf(_currentEpisodeId);
     showPlayerActionsSheet(
       context,
@@ -3236,13 +3311,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       onAutoPlayChanged: _setAutoPlay,
       volume: _muted ? 0 : _volume,
       muted: _muted,
-      onVolumeChanged: (double value) {
-        setState(() {
-          _volume = value;
-          _muted = value <= 0.01;
-        });
-        _player?.setVolume(_volume * 100);
-      },
+      onVolumeChanged: _setVolume,
       qualityLabel: _currentStream?.definition ?? '',
       onQuality: _showQualitySheet,
       onDanmakuSettings: () => showDanmakuSettings(context),
@@ -3847,6 +3916,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _adjustBrightness = adjustZoneIsBrightness(details.localPosition.dx, width);
     if (_adjustBrightness) {
       _beginAdjustBrightness();
+    } else if (_systemVolume) {
+      _beginAdjustSystemVolume();
     } else {
       _adjustStartValue = _muted ? 0 : _volume;
       _adjustStartReady = true;
@@ -3856,8 +3927,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   /// 亮度侧起点值：有缓存直接用；首次拖动先问原生要当前有效亮度，
   /// 位移在等待期间照常累积，值回来后按累积位移一次性应用。
+  ///
+  /// iOS 不用缓存：那里改的是整块屏的系统亮度，应用之外随时会变（控制
+  /// 中心、自动亮度，iPhone Duo 开合后还会换到另一块屏），从缓存起步会
+  /// 跳变。Android 改的是本窗口的覆盖值，只有自己会动。
   void _beginAdjustBrightness() {
-    final double? cached = _brightness;
+    final double? cached =
+        defaultTargetPlatform == TargetPlatform.iOS ? null : _brightness;
     if (cached != null) {
       _adjustStartValue = cached;
       _adjustStartReady = true;
@@ -3878,9 +3954,25 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     );
   }
 
+  /// 系统音量侧起点值：每次都问原生要（实体音量键随时会改），位移在
+  /// 等待期间照常累积，与亮度侧同一套流程。
+  void _beginAdjustSystemVolume() {
+    final int token = _adjustToken;
+    unawaited(
+      SystemVolumeService.get().then((double? value) {
+        if (!mounted || token != _adjustToken || !_adjustDragging) {
+          return;
+        }
+        _adjustStartValue = value ?? _volume;
+        _adjustStartReady = true;
+        _applyAdjust();
+      }),
+    );
+  }
+
   /// 把累积位移换算成新值并生效：音量复用 [_setVolume]，与底部滑杆、
-  /// 静音、设置 sheet 同一份状态，不另设系统音量（见 issue #175 讨论）；
-  /// 亮度走窗口级通道。
+  /// 静音、设置 sheet 同一份状态（iOS 上这份状态就是系统音量，其他平台
+  /// 是播放器自身的音量，见 issue #175 讨论）；亮度走窗口级通道。
   void _applyAdjust() {
     final double height = MediaQuery.sizeOf(context).height;
     final double value = adjustValue(
@@ -4503,7 +4595,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       expectPlaying: true,
       allowAutoPause: false,
     );
-    nextPlayer.setVolume(_muted ? 0 : _volume * 100);
+    nextPlayer.setVolume(_playerGain);
     nextPlayer.setRate(_rate);
     // Windows 在第零帧暂停开流，交接时 seek 会打断已经准备好的解码管线。
     if (!_isWindowsPlatform) unawaited(nextPlayer.seek(Duration.zero));
@@ -5585,12 +5677,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                                               muted: _muted,
                                               volume: _volume,
                                               onToggleMute: _toggleMute,
-                                              onVolumeChanged: (double value) {
-                                                if (_muted) {
-                                                  _toggleMute();
-                                                }
-                                                _setVolume(value);
-                                              },
+                                              // [_setVolume] 自己会按新值解除
+                                              // 或进入静音，不必先切静音开关。
+                                              onVolumeChanged: _setVolume,
                                               // 桌面音量条聚焦时 → 仍归长按
                                               // 判定管（issue #88）；电视保留
                                               // Slider 内建调值。
