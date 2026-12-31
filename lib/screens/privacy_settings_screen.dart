@@ -9,6 +9,7 @@ import '../widgets/page_header.dart';
 import '../widgets/page_layout.dart';
 import '../widgets/setting_tile.dart';
 import '../widgets/settings_group.dart';
+import 'privacy_policy_screen.dart';
 
 /// 打开隐私设置页。
 void openPrivacySettings(BuildContext context) {
@@ -89,6 +90,18 @@ class PrivacySettingsScreen extends StatelessWidget {
             padding: EdgeInsets.fromLTRB(horizontal, 10, horizontal, 28),
             children: <Widget>[
               _TelemetryCard(onResetId: () => _resetInstallId(context)),
+              const SizedBox(height: 16),
+              SettingsGroup(
+                children: <Widget>[
+                  SettingTile(
+                    icon: Icons.description_outlined,
+                    title: '隐私政策',
+                    value: '查看全文',
+                    showDivider: false,
+                    onTap: () => openPrivacyPolicy(context),
+                  ),
+                ],
+              ),
               const SizedBox(height: 16),
               const _PrivacyNoticeCard(),
               const SizedBox(height: 16),
@@ -183,7 +196,7 @@ class _PrivacyNoticeCard extends StatelessWidget {
           const SizedBox(height: 10),
           _bullet(
             colors,
-            '开启「匿名使用统计」后，仅上报匿名随机安装 ID、应用版本号、操作系统平台与基础启动/异常事件，用于了解版本分布与排查问题。',
+            '开启「匿名使用统计」后，仅上报匿名随机安装 ID、应用版本号、操作系统平台与基础启动事件，用于了解版本分布与排查问题。',
           ),
           const SizedBox(height: 8),
           _bullet(
