@@ -560,6 +560,46 @@ void main() {
         greaterThan(150),
       );
     });
+
+    testWidgets('有侧边栏时首页与分类宽度和海报比例不依赖列数策略', (
+      WidgetTester tester,
+    ) async {
+      addTearDown(tester.view.reset);
+      for (final Size window in <Size>[
+        const Size(1080, 720),
+        const Size(800, 600),
+        const Size(1000, 800),
+      ]) {
+        _resize(tester, window, insets: FakeViewPadding.zero);
+        await _pump(tester);
+        for (int pass = 0; pass < 2; pass++) {
+          if (pass == 1) {
+            await tester.tap(
+              find.byIcon(Icons.keyboard_double_arrow_left_rounded),
+            );
+            await tester.pumpAndSettle();
+          }
+          for (final (int index, String label, Finder page) in <(int, String, Finder)>[
+            (0, '首页', find.byType(HomeScreen)),
+            (1, '分类', find.byType(CategoryScreen)),
+          ]) {
+            final Finder navItem = find
+                .descendant(
+                  of: find.byType(AppSideNav),
+                  matching: find.byType(InkWell),
+                )
+                .at(index);
+            await tester.ensureVisible(navItem);
+            await tester.pumpAndSettle();
+            await tester.tap(navItem);
+            await _settle(tester);
+            _expectUnsquashedPage(tester, page, label: label, window: window);
+          }
+        }
+        await tester.pumpWidget(const SizedBox());
+        await tester.pump(const Duration(seconds: 1));
+      }
+    });
   });
 
   group('其它设备的榜单 / 最近更新入口', () {
@@ -612,6 +652,42 @@ void main() {
       }
     });
   });
+}
+
+void _expectUnsquashedPage(
+  WidgetTester tester,
+  Finder page, {
+  required String label,
+  required Size window,
+}) {
+  expect(page, findsOneWidget);
+  final double logicalWidth = MediaQuery.sizeOf(tester.element(page)).width;
+  final double physicalWidth = tester.getSize(page).width;
+  expect(
+    logicalWidth,
+    closeTo(physicalWidth, 0.01),
+    reason: '${window.width}x${window.height} $label 的 MediaQuery 宽度应等于实际排版宽度',
+  );
+
+  // 只约束海报不被横向压扁的比例区间，不限定网格具体列数。
+  final Finder posters = find.descendant(
+    of: page,
+    matching: find.descendant(
+      of: find.byType(DramaCard),
+      matching: find.byType(PosterArtwork),
+    ),
+  );
+  expect(posters, findsWidgets);
+  final int count = posters.evaluate().length;
+  for (int i = 0; i < count; i++) {
+    final Size poster = tester.getSize(posters.at(i));
+    if (poster.width == 0 || poster.height == 0) continue;
+    expect(
+      poster.width / poster.height,
+      inInclusiveRange(0.64, 0.82),
+      reason: '${window.width}x${window.height} $label 海报不应被压扁',
+    );
+  }
 }
 
 List<WatchSnapshot> _snapshots() => <WatchSnapshot>[
