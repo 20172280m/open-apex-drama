@@ -244,9 +244,10 @@ class _AppShellState extends ConsumerState<AppShell> {
           final DuoPose? pose = DuoPose.of(context);
           final bool wide =
               pose == null && constraints.maxWidth >= _wideLayoutBreakpoint;
-          // iPhone Duo 各姿态的导航都没有榜单 / 最近更新这两项（HIG：功能
-          // 不随姿态增减），首页入口改走 push；其它设备照旧切页签。
+          // 榜单 / 最近更新只在桌面侧边栏里是一级页签，首页入口据此切页签；
+          // iPhone Duo 与窄窗（底部导航无这两项）都改走 push，避免切进无返回键的隐藏 Tab。
           final bool duo = isIPhoneDuo(context);
+          final bool hasSideNavTabs = wide && !duo;
           // 有侧边栏时内容区按扣掉它之后的宽度排版（不扣的话各页按整窗宽度
           // 算列数，海报被压扁）。按收起 / 展开的目标宽度算：动画期间只有
           // 侧边栏自己在变，七页不必逐帧重建。
@@ -261,10 +262,10 @@ class _AppShellState extends ConsumerState<AppShell> {
             children: <Widget>[
               page(
                 HomeScreen(
-                  onOpenRankTab: duo ? null : () => _selectTab(_rankTab),
-                  onOpenUpdatesTab: duo
-                      ? null
-                      : () => _selectTab(_updatesTab),
+                  onOpenRankTab:
+                      hasSideNavTabs ? () => _selectTab(_rankTab) : null,
+                  onOpenUpdatesTab:
+                      hasSideNavTabs ? () => _selectTab(_updatesTab) : null,
                 ),
               ),
               page(const CategoryScreen()),
