@@ -55,6 +55,7 @@ import '../widgets/cast_device_sheet.dart';
 import '../widgets/danmaku_layer.dart';
 import '../widgets/danmaku_settings.dart';
 import '../widgets/duo_layout.dart';
+import '../widgets/fullscreen_clock.dart';
 import '../widgets/player_action_rail.dart';
 import '../widgets/episode_comments_sheet.dart';
 import '../widgets/player_actions_sheet.dart';
@@ -6910,6 +6911,42 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                             ),
                           ),
                         ),
+                      // 全屏北京时间（issue #202）：独立于自动隐藏的控制层，
+                      // 沉浸观看与控制层锁定态都常显，但不进小窗、非全屏不显示。
+                      // 位置避开 viewPadding（沉浸态 status bar 隐藏时 padding
+                      // 可能为 0，刘海/挖孔要看 viewPadding）：控制层展开时放在
+                      // 顶栏下方并左让右侧操作栏，收起时回到右上角。
+                      ValueListenableBuilder<bool>(
+                        valueListenable: fullscreenClockNotifier,
+                        builder: (BuildContext context, bool enabled, Widget? _) {
+                          if (!enabled || !_fullscreenIndicator || _miniPlayer) {
+                            return const SizedBox.shrink();
+                          }
+                          final EdgeInsets viewPad =
+                              MediaQuery.viewPaddingOf(context);
+                          final EdgeInsets pad = MediaQuery.paddingOf(context);
+                          final double safeTop = viewPad.top > pad.top
+                              ? viewPad.top
+                              : pad.top;
+                          final double safeRight = viewPad.right > pad.right
+                              ? viewPad.right
+                              : pad.right;
+                          return AnimatedPositioned(
+                            duration: const Duration(milliseconds: 160),
+                            curve: Curves.easeOutCubic,
+                            top: showControls ? safeTop + 52 : safeTop + 12,
+                            right: showControls
+                                ? safeRight + 72
+                                : safeRight + 16,
+                            child: IgnorePointer(
+                              child: FullscreenClockBadge(
+                                key: const Key('fullscreen-clock'),
+                                now: widget.environment.now,
+                              ),
+                            ),
+                          );
+                        },
+                      ),
                       if (_scrubbing)
                         _statusSlot(
                           layout,

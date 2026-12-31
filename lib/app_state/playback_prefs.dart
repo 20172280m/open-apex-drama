@@ -125,6 +125,10 @@ int controlsHideFromValue(int? seconds, int fallback) {
 final ValueNotifier<bool> surfaceTextureCompatNotifier =
     ValueNotifier<bool>(false);
 
+/// 全屏播放时右上角显示北京时间（issue #202），默认关闭。
+/// 仅本地偏好，不进 WebDAV 同步；当前只在 Android 设置页提供入口。
+final ValueNotifier<bool> fullscreenClockNotifier = ValueNotifier<bool>(false);
+
 /// 用户是否已经有过明确选择（手动切过开关）：决定探测能否自动开启。
 bool _surfaceTextureCompatConfigured = false;
 
@@ -140,6 +144,7 @@ const String _kDesktopLastNonZeroVolumeKey =
 const String _kLegacyWindowsVolumeKey = 'playback.windowsVolume.v1';
 const String _kLegacyWindowsMutedKey = 'playback.windowsMuted.v1';
 const String _kSurfaceCompatKey = 'playback.surfaceTextureCompat.v1';
+const String _kFullscreenClockKey = 'playback.fullscreenClock.v1';
 const String _kPortraitControlsKey = 'playback.portraitControls.v1';
 const String _kLandscapeGestureKey = 'playback.landscapeVerticalGesture.v1';
 const String _kMobileControlsHideKey = 'playback.controlsHide.mobile.v1';
@@ -285,6 +290,8 @@ Future<void> loadPlaybackPrefs() async {
     final double? rate = prefs.getDouble(_kRateKey);
     windowsPreloadEnabled = prefs.getBool(_windowsPreloadKey) ?? true;
     autoPlayNotifier.value = prefs.getBool(_kAutoPlayKey) ?? true;
+    fullscreenClockNotifier.value =
+        prefs.getBool(_kFullscreenClockKey) ?? false;
     preferredDefinitionNotifier.value =
         prefs.getString(_kDefinitionKey) ?? '';
     portraitControlsModeNotifier.value = portraitControlsModeFromName(
@@ -363,6 +370,7 @@ Future<void> loadPlaybackPrefs() async {
   } catch (_) {
     playbackRateNotifier.value = kDefaultPlaybackRate;
     autoPlayNotifier.value = true;
+    fullscreenClockNotifier.value = false;
     preferredDefinitionNotifier.value = '';
     portraitControlsModeNotifier.value = kDefaultPortraitControlsMode;
     landscapeVerticalGestureNotifier.value = kDefaultLandscapeVerticalGesture;
@@ -539,6 +547,17 @@ Future<void> saveAutoPlay(bool enabled) async {
   try {
     final SharedPreferences prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_kAutoPlayKey, enabled);
+  } catch (_) {
+    // 落盘失败不影响本次播放。
+  }
+}
+
+/// 记住全屏北京时间开关；落盘失败仍沿用本次选择。
+Future<void> saveFullscreenClock(bool enabled) async {
+  fullscreenClockNotifier.value = enabled;
+  try {
+    final SharedPreferences prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kFullscreenClockKey, enabled);
   } catch (_) {
     // 落盘失败不影响本次播放。
   }
