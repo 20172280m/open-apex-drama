@@ -5,6 +5,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:foldable/foldable.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
@@ -15,10 +16,12 @@ import '../data/mock_data.dart';
 import '../data/recommend_rotation.dart';
 import '../models/drama.dart';
 import '../models/playback.dart';
+import '../player/feed_stage_layout.dart';
 import '../player/player_environment.dart';
 import '../player/video_output.dart';
 import '../providers/data_providers.dart';
 import '../theme/app_colors.dart';
+import '../widgets/duo_layout.dart';
 import '../widgets/watch_feed_page.dart';
 import 'player_screen.dart';
 
@@ -109,6 +112,13 @@ class _FeedMedia {
 class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
     with RouteAware, WidgetsBindingObserver {
   static const HomeFeedKey _feedKey = HomeFeedKey('推荐');
+
+  static const TextStyle _headerTitleStyle = TextStyle(
+    fontSize: 18,
+    height: 1.2,
+    fontWeight: FontWeight.w800,
+    color: Colors.white,
+  );
 
   final PageController _controller = PageController();
   List<Drama> _feed = mockDramas;
@@ -1020,6 +1030,24 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
     );
   }
 
+  /// 本页当前的分区方式；只有 iPhone Duo 内屏会离开单页叠层，
+  /// 判据与播放页一致。
+  FeedStageLayout _stageLayout(BuildContext context) {
+    final Size window = MediaQuery.sizeOf(context);
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.iOS) {
+      return FeedStageLayout.single(window);
+    }
+    final bool folded =
+        DuoMediaQuery.statusOf(context) == HingeStatus.partiallyOpen;
+    final DuoPose? pose = DuoPose.of(context);
+    return FeedStageLayout.resolve(
+      window: window,
+      duo: folded || pose != null || DuoMediaQuery.isFoldableOf(context),
+      partiallyFolded: folded,
+      pose: pose,
+    );
+  }
+
   void _onDesktopAudioChanged() {
     if (!mounted) {
       return;
@@ -1128,6 +1156,7 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
       );
     }
     _scheduleEnsureCurrent();
+    final FeedStageLayout layout = _stageLayout(context);
 
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: const SystemUiOverlayStyle(
@@ -1171,31 +1200,47 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
                     onOpenFull: () => _openFull(drama),
                     actionFocusNode:
                         _actionNodes.putIfAbsent(page, () => FocusNode()),
+                    layout: layout,
                   );
                 },
               ),
             ),
+            // 标题栏不随翻页滚动。分窗格后它是信息窗格的第一行：标题与下方
+            // 文字左对齐，静音 / 换一批仍在右上、紧挨竖栏，和外屏上的相对
+            // 位置一致，也不会落在折痕上；立放时跟着信息一起到折痕以下。
             Positioned(
-              top: 0,
-              left: 0,
+              top: layout.paned ? layout.headerTop : 0,
+              left: layout.infoLeft,
               right: 0,
               child: SafeArea(
+                top: !layout.tabletop,
+                left: !layout.split,
                 bottom: false,
                 child: SizedBox(
-                  height: 44,
+                  height: FeedStageLayout.headerExtent,
                   child: Stack(
                     children: <Widget>[
-                      const Center(
-                        child: Text(
-                          '推荐',
-                          style: TextStyle(
-                            fontSize: 18,
-                            height: 1.2,
-                            fontWeight: FontWeight.w800,
-                            color: Colors.white,
+                      if (layout.paned)
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: Padding(
+                            padding: const EdgeInsets.only(
+                              left: FeedStageLayout.margin,
+                            ),
+                            child: Text(
+                              '推荐',
+                              textScaler: MediaQuery.textScalerOf(context).clamp(
+                                maxScaleFactor:
+                                    FeedStageLayout.maxPaneTextScale,
+                              ),
+                              style: _headerTitleStyle,
+                            ),
                           ),
+                        )
+                      else
+                        const Center(
+                          child: Text('推荐', style: _headerTitleStyle),
                         ),
-                      ),
                       Positioned(
                         right: 4,
                         top: 0,

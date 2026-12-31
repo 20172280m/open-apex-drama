@@ -5,9 +5,11 @@ import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
+import 'package:flutter/rendering.dart'
+    show RenderRepaintBoundary, SliverConstraints;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:foldable/foldable.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:window_manager/window_manager.dart';
@@ -25,9 +27,11 @@ import '../models/drama.dart';
 import '../models/playback.dart';
 import '../models/series_detail.dart';
 import '../player/episode_head_cache.dart';
+import '../player/orientation_policy.dart';
 import '../player/playback_health.dart';
 import '../player/playback_recovery.dart';
 import '../player/player_environment.dart';
+import '../player/player_stage_layout.dart';
 import '../player/screen_rotation.dart';
 import '../player/seamless_handoff.dart';
 import '../player/sleep_timer.dart';
@@ -51,10 +55,15 @@ import '../widgets/cast_control_sheet.dart';
 import '../widgets/cast_device_sheet.dart';
 import '../widgets/danmaku_layer.dart';
 import '../widgets/danmaku_settings.dart';
+import '../widgets/duo_layout.dart';
+import '../widgets/player_action_rail.dart';
 import '../widgets/episode_comments_sheet.dart';
 import '../widgets/player_actions_sheet.dart';
+import '../widgets/player_info_panel.dart';
+import '../widgets/player_rail_band.dart';
 import '../widgets/player_sheet_header.dart';
 import '../widgets/player_sleep_timer.dart';
+import '../widgets/player_stage.dart';
 import '../widgets/poster_artwork.dart';
 import '../widgets/super_resolution_sheet.dart';
 
@@ -566,6 +575,23 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 当前视频显示尺寸：把弹幕限制在画面内，竖屏手机不落到黑边/状态栏。
   int _videoWidth = 0;
   int _videoHeight = 0;
+
+  /// Duo 内屏横向的常驻信息面板（剧集信息 + 选集）是否展开。
+  bool _episodePanelOpen = true;
+
+  /// 面板里的简介是否展开。放在这里而不是面板内：进出全屏面板会离开树，
+  /// 回来时不该又收起来。
+  bool _synopsisExpanded = false;
+
+  /// 面板用的季列表：首次出现时请求一次，不能每次 build 新建 future。
+  late final Future<List<SeasonInfo>> _panelSeasons = _loadSeasons();
+
+  /// 上一次的窗口形态，用来识别折叠 / 展开（见 [_syncWindowPose]）。
+  bool? _wasLargeWindow;
+  bool _wasTabletop = false;
+
+  /// 当前这次竖向拖动已作废（见 [_voidActiveTouch]），下次按下时复位。
+  bool _dragVoided = false;
   StreamSubscription<VideoParams>? _videoParamsSub;
 
   /// 启动序号：每次 [_boot] 自增，异步返回后比对。重试连点 / 切集途中
@@ -798,6 +824,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   bool get _canAutoHideControls =>
       _controlsVisible &&
       !_portraitAlwaysVisible &&
+      !_stageLayout.tabletop &&
       _playing &&
       !_scrubbing &&
       _miniSeekPreview == null &&
@@ -899,31 +926,158 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 当前是否宽幅布局（全屏请求或窗口本身宽于高）。
   /// 不用 MediaQuery.orientationOf：折叠屏内屏可能不遵守声明方向而缩放应用，
   /// 方向与窗口形状对不上时应以形状为准（Apple 的 Duo 适配要求）。
+  ///
+  /// Duo 内屏不随全屏转向：全屏在那里只是沉浸 + 单画面，排版与手势仍跟
+  /// 窗口形状走，否则竖向窗口（内屏竖放、Split View 半屏）会套上横屏的
+  /// 整行控件而溢出。
   bool get _isWideLayout {
     final Size size = MediaQuery.sizeOf(context);
-    return _isFullscreen || size.width > size.height;
+    final bool rotatesForFullscreen =
+        !(_isDuo && OrientationPolicy.neverLocksOf(context));
+    return (_isFullscreen && rotatesForFullscreen) || size.width > size.height;
   }
 
   /// 全屏按钮图标/文案所依据的全屏态。
   ///
   /// 不能直接用 [_isWideLayout]：Windows 窗口本身就是横的宽窗，它恒为 true，
   /// 于是进/退全屏图标永远不变（桌面用户实际遇到的问题）。Windows 全屏是
-  /// 窗口级全屏，只认 [_isFullscreen]；其它平台的全屏靠强制横屏实现，
-  /// 物理旋转后同样是全屏态，沿用 [_isWideLayout]。
+  /// 窗口级全屏，只认 [_isFullscreen]；不锁方向的窗口（iPhone Duo 内屏）
+  /// 同理。其它平台的全屏靠强制横屏实现，物理旋转后同样是全屏态，
+  /// 沿用 [_isWideLayout]。
   bool get _fullscreenIndicator =>
-      _isWindowFullscreenPlatform ? _isFullscreen : _isWideLayout;
+      _isWindowFullscreenPlatform || OrientationPolicy.neverLocksOf(context)
+      ? _isFullscreen
+      : _isWideLayout;
 
-  /// 是否走移动端竖屏播放布局。
+  bool get _isIosPlatform =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
+
+  /// 是否运行在 iPhone Duo 上（见 [isIPhoneDuo]）。
+  bool get _isDuo => isIPhoneDuo(context);
+
+  /// 播放页当前的分区方式；只有 iPhone Duo 会离开单画面。
+  PlayerStageLayout get _stageLayout {
+    final Size window = MediaQuery.sizeOf(context);
+    if (!_isIosPlatform) {
+      return PlayerStageLayout(window: window);
+    }
+    final bool folded =
+        DuoMediaQuery.statusOf(context) == HingeStatus.partiallyOpen;
+    final DuoPose? pose = DuoPose.of(context);
+    return PlayerStageLayout.resolve(
+      window: window,
+      duo: _isDuo,
+      partiallyFolded: folded,
+      fullscreen: _isFullscreen,
+      panelOpen: _episodePanelOpen,
+      stripOnLeft: pose?.onLeft ?? false,
+      flatPanelFraction: PlayerStageLayout.infoPanelFraction,
+      foldRegions: <Rect>[
+        for (final ReservedRegion region in DuoMediaQuery.regionsOf(context))
+          if (region.kind == ReservedRegionKind.division) region.bounds,
+      ],
+    );
+  }
+
+  /// 画面是否用满整个画面窗格、不给竖栏留边：
+  /// - 全屏：沉浸内容铺满整窗（HIG），连竖栏底下；
+  /// - 开着信息面板：竖栏归面板那半边，画面窗格里本来就没有它。
+  /// 这两种情况操作栏都压在画面上（见 [_railInStrip]）。
+  bool _pictureFullBleed(PlayerStageLayout layout) =>
+      _isFullscreen || layout.split;
+
+  /// 操作栏是否放在竖栏里：有竖栏、没全屏、竖栏也没被面板盖住。其余
+  /// 情况一律压在画面上——全屏时竖栏里不画我们的东西。
+  bool _railInStrip(PlayerStageLayout layout) =>
+      DuoPose.of(context) != null && !_pictureFullBleed(layout);
+
+  /// 画面在画面窗格里的留边；iOS 之外恒为零。
+  ///
+  /// 立放时底部让到折痕以上。操作栏在竖栏里时让开竖栏：画面按安全宽度
+  /// 适配，不压在状态区和操作栏底下，深色底仍铺满整个窗格。
+  EdgeInsets _pictureInsets(PlayerStageLayout layout) {
+    final DuoPose? pose = _pictureFullBleed(layout)
+        ? null
+        : DuoPose.of(context);
+    return EdgeInsets.only(
+      left: pose != null && pose.onLeft ? pose.stripWidth : 0,
+      right: pose != null && !pose.onLeft ? pose.stripWidth : 0,
+      bottom: layout.videoBottom,
+    );
+  }
+
+  /// 画面可用的区域（画面窗格坐标），画面在其中等比居中。
+  Rect _pictureArea(PlayerStageLayout layout) =>
+      _pictureInsets(layout).deflateRect(Offset.zero & layout.stage);
+
+  /// 折叠 / 展开后的收尾，由 [didChangeDependencies] 驱动。
+  void _syncWindowPose() {
+    if (!_isIosPlatform) {
+      return;
+    }
+    final bool large = OrientationPolicy.neverLocksOf(context);
+    // 铰链状态先交给方向策略，之后的请求才按最新姿态判断。内屏期间的请求
+    // 它只记不发（全屏的横屏锁、退出全屏的竖屏锁），合回外屏时由它补发。
+    orientationPolicy.sync(
+      hinge: DuoMediaQuery.statusOf(context),
+      duo: _isDuo,
+    );
+    if (_wasLargeWindow == false && large) {
+      // 手指按在外屏上展开：画面换到了另一块屏，这次触摸不再算数。
+      _voidActiveTouch();
+    }
+    _wasLargeWindow = large;
+    final bool tabletop = _stageLayout.tabletop;
+    if (_wasTabletop && !tabletop) {
+      // 立放期间控件常显、没有计时；放平后恢复自动隐藏。
+      _scheduleControlsHide();
+    }
+    _wasTabletop = tabletop;
+  }
+
+  /// 作废仍按着的那次触摸：停掉临时倍速、收回半截滑动，并吞掉随后的
+  /// 松手——否则松手时会按展开前的位移切集。
+  void _voidActiveTouch() {
+    _stopHoldSpeed();
+    _pointerStart = null;
+    _dragVoided = true;
+    if (_adjustDragging) {
+      _adjustDragging = false;
+      _scheduleAdjustHide();
+    }
+    if (_swipeDy != 0 && !_swipeController.isAnimating) {
+      _swipeToken++;
+      _swipeDy = 0;
+      _swipeDirection = 0;
+    }
+  }
+
+  static const List<DeviceOrientation> _landscapeOrientations =
+      <DeviceOrientation>[
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ];
+
+  /// 窗口是否手机大小：只决定排版疏密（竖屏紧凑控制栏、胶囊右栏、下一集
+  /// 面板），不决定有哪些功能。
   ///
   /// 用 [defaultTargetPlatform] 而不是 [Platform.isWindows]：运行时桌面仍然
   /// 走原布局，widget 测试则能直接覆盖移动分支。macOS/Linux 桌面不在
   /// 发版范围，按桌面处理。
-  /// 平板（shortestSide ≥ 600）不按手机处理：与 Windows 端一致走桌面
-  /// 布局——底部完整控制行、下一集面板，不做胶囊右栏与上下滑手势。
-  bool get _isMobilePlatform =>
+  /// 平板（shortestSide ≥ 600）与 Windows 端一致走桌面布局——底部完整
+  /// 控制行、下一集面板。
+  bool get _isPhoneSizedWindow =>
       (defaultTargetPlatform == TargetPlatform.android ||
           defaultTargetPlatform == TargetPlatform.iOS) &&
       MediaQuery.sizeOf(context).shortestSide < 600;
+
+  /// 是否按手机的方式交互：上下滑、长按倍速、单双击语义、播放锁、播放
+  /// 设置入口、自动隐藏时长。
+  ///
+  /// 平板不算（没有上下滑手势，走桌面那套）。iPhone Duo 的内屏最短边
+  /// 669pt，按尺寸会被当成平板；但它和外屏是同一台手机，HIG 要求功能
+  /// 不随姿态增减，所以 Duo 不论哪块屏都算手机。
+  bool get _isMobilePlatform => _isPhoneSizedWindow || _isDuo;
 
   /// 真正的桌面端。
   ///
@@ -940,8 +1094,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   ///
   /// 不拦的话系统直接 pop：详情页先被横屏宽布局渲染一帧，随后系统旋转
   /// 动画 + 竖屏全量重排叠在页面转场上，表现就是「返回卡、闪一下平板样式」。
+  ///
+  /// 不锁方向的窗口（Duo 内屏）全屏时窗口没转过，无竖屏可等，直接 pop。
   bool get _backNeedsPortraitExit =>
-      _isMobilePlatform && !_isWindowFullscreenPlatform && !_miniPlayer && _isFullscreen;
+      _isMobilePlatform &&
+      !_isWindowFullscreenPlatform &&
+      !_miniPlayer &&
+      _isFullscreen &&
+      !OrientationPolicy.neverLocksOf(context);
 
   /// 返回前把方向与系统栏恢复成竖屏态，并等系统真正转回竖屏。
   ///
@@ -955,7 +1115,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         setState(() {});
       }
     }
-    SystemChrome.setPreferredOrientations(<DeviceOrientation>[
+    orientationPolicy.request(<DeviceOrientation>[
       DeviceOrientation.portraitUp,
     ]);
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
@@ -1212,7 +1372,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     if (touchControlsMode) {
-      if (!_playing) {
+      // 立放时控件不挡画面，单击不收起（双击仍切播放）。
+      if (!_playing || _stageLayout.tabletop) {
         _showControls(autoHide: false);
         return;
       }
@@ -1434,6 +1595,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _syncWindowPose();
     _route = ModalRoute.of(context);
     final current = _route?.isCurrent ?? true;
     if (_playerRouteCurrent != current) {
@@ -1818,7 +1980,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         // 窗口全屏态退出时恢复窗口与标题栏；dispose 不能 await，fire-and-forget。
         unawaited(_restoreWindowsWindow());
       } else {
-        SystemChrome.setPreferredOrientations(<DeviceOrientation>[
+        orientationPolicy.request(<DeviceOrientation>[
           DeviceOrientation.portraitUp,
         ]);
         SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
@@ -3500,17 +3662,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     if (fullscreen) {
-      SystemChrome.setPreferredOrientations(<DeviceOrientation>[
-        DeviceOrientation.landscapeLeft,
-        DeviceOrientation.landscapeRight,
-      ]);
+      orientationPolicy.request(_landscapeOrientations);
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
       // 进入全屏即开始计时，播放中 2 秒后收起控制层。
       _scheduleControlsHide();
     } else {
       // 退出全屏回到竖屏：取消计时并保证控制层可见。
       _showControls(autoHide: false);
-      SystemChrome.setPreferredOrientations(<DeviceOrientation>[
+      orientationPolicy.request(<DeviceOrientation>[
         DeviceOrientation.portraitUp,
       ]);
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
@@ -3696,6 +3855,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
       ),
+      // 立放时弹层落在下半屏（默认会选折痕以上，盖住画面）。
+      anchorPoint: _stageLayout.tabletop
+          ? const Offset(0, double.maxFinite)
+          : null,
       builder: builder,
     );
   }
@@ -3727,9 +3890,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       downloadDone: done,
       onDownload: done ? null : () => _downloadCurrentEpisode(),
       // 「竖屏控制栏」只在手机竖屏生效（issue #161），横屏打开弹层不展示。
-      showPortraitControls: _isMobilePlatform && !_isWideLayout,
+      // Duo 的姿态说变就变，两项在哪个姿态都列出，免得要先转屏才找得到。
+      showPortraitControls: _isMobilePlatform && (!_isWideLayout || _isDuo),
       // 「横屏上下滑动」与竖屏控制栏互补：只在手机横屏展示（issue #175）。
-      showLandscapeGesture: _isMobilePlatform && _isWideLayout,
+      showLandscapeGesture: _isMobilePlatform && (_isWideLayout || _isDuo),
     );
   }
 
@@ -3791,6 +3955,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   Future<void> _showEpisodes() async {
+    // 分栏布局里选集常驻在旁边的信息面板里，按钮改为展开 / 收起它。
+    if (_stageLayout.canSplit) {
+      setState(() => _episodePanelOpen = !_episodePanelOpen);
+      return;
+    }
     // 幂等：面板已在「准备中 / 打开中」就直接忽略，避免连点叠出多层弹窗。
     if (_episodesSheetOpen) {
       return;
@@ -3811,36 +3980,209 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               ref.read(playbackRepositoryProvider).episodes(seriesId),
         ),
       );
-      if (picked == null || !mounted) {
-        return;
-      }
-      if (picked.seriesId != _seriesId) {
-        // 换季 + 换集一起生效：找到对应季信息后整条重开。
-        // 面板能点到其他季，说明季列表早就回来了，这里不会真的等。
-        final List<SeasonInfo> seasons = await seasonsFuture;
-        if (!mounted) {
-          return;
-        }
-        for (final SeasonInfo season in seasons) {
-          if (season.seriesId == picked.seriesId) {
-            _switchSeason(season, episode: picked.number);
-            break;
-          }
-        }
-        return;
-      }
-      if (picked.number != _episode) {
-        if (_switchingQuality) {
-          return;
-        }
-        _persistProgress(force: true);
-        _disposePreload(recycle: true);
-        setState(() => _episode = picked.number);
-        _boot();
+      if (picked != null) {
+        await _applyEpisodePick(picked, seasonsFuture);
       }
     } finally {
       _episodesSheetOpen = false;
     }
+  }
+
+  /// 选集生效：弹层与常驻面板共用。
+  Future<void> _applyEpisodePick(
+    _EpisodePick picked,
+    Future<List<SeasonInfo>> seasonsFuture,
+  ) async {
+    if (!mounted) {
+      return;
+    }
+    if (picked.seriesId != _seriesId) {
+      // 换季 + 换集一起生效：找到对应季信息后整条重开。
+      // 面板能点到其他季，说明季列表早就回来了，这里不会真的等。
+      final List<SeasonInfo> seasons = await seasonsFuture;
+      if (!mounted) {
+        return;
+      }
+      for (final SeasonInfo season in seasons) {
+        if (season.seriesId == picked.seriesId) {
+          _switchSeason(season, episode: picked.number);
+          break;
+        }
+      }
+      return;
+    }
+    if (picked.number != _episode) {
+      if (_switchingQuality) {
+        return;
+      }
+      _persistProgress(force: true);
+      _disposePreload(recycle: true);
+      setState(() => _episode = picked.number);
+      _boot();
+    }
+  }
+
+  /// Duo 内屏横向的常驻信息面板：剧集信息在上、选集在下，一起滚动。
+  ///
+  /// 面板只在这一个姿态出现，里面没有独占的功能：选集在其它姿态走弹层，
+  /// 剧集信息在详情页。
+  ///
+  /// 面板一直铺到窗口外沿、盖住竖栏那一条，所以它自己让开竖栏顶部归
+  /// 系统的那个角，并在末尾垫出底部的高度（见 [duoStripCorner]）。
+  Widget _buildEpisodePanel(PlayerStageLayout layout) {
+    final DuoPose? pose = DuoPose.of(context);
+    final double bottomInset = MediaQuery.paddingOf(context).bottom;
+    final ({double top, double bottom}) corner = pose == null
+        ? (top: 0, bottom: bottomInset)
+        : duoStripCorner(
+            layout.window,
+            pose,
+            DuoMediaQuery.regionsOf(context),
+            bottomInset: bottomInset,
+          );
+    return _EpisodeSheet(
+      episodes: _episodes,
+      current: _episode,
+      seasonsFuture: _panelSeasons,
+      currentSeriesId: _seriesId,
+      loadEpisodes: (String seriesId) =>
+          ref.read(playbackRepositoryProvider).episodes(seriesId),
+      onPicked: (_EpisodePick picked) =>
+          unawaited(_applyEpisodePick(picked, _panelSeasons)),
+      bottomInset: corner.bottom,
+      header: PlayerInfoHeader(
+        drama: _activeDrama,
+        episodeCount: _episodeCount,
+        synopsisExpanded: _synopsisExpanded,
+        onToggleSynopsis: () =>
+            setState(() => _synopsisExpanded = !_synopsisExpanded),
+        onCollapse: () => setState(() => _episodePanelOpen = false),
+        panelOnLeft: layout.stripOnLeft,
+        cornerWidth: pose?.stripWidth ?? 0,
+        cornerHeight: corner.top,
+      ),
+    );
+  }
+
+  /// 页面主体的外框：iOS 恒定包 [PlayerStage]，折叠前后树形不变。
+  Widget _wrapStage(
+    PlayerStageLayout layout,
+    Widget child, {
+    required Widget? strip,
+  }) => _isIosPlatform
+      ? PlayerStage(
+          layout: layout,
+          panel: layout.split ? _buildEpisodePanel(layout) : null,
+          strip: strip,
+          child: child,
+        )
+      : child;
+
+  /// Duo 竖栏姿态下的操作栏：控件归竖栏（HIG），贴竖栏底部排。
+  ///
+  /// 贴底而不是居中：状态区在竖栏顶部，别的应用开着实时活动时会从 170pt
+  /// 长到 250pt，这个变化不一定传得到这边；贴底就与它的高度无关，也合
+  /// HIG 把底栏条目放在竖栏下段的顺序。
+  ///
+  /// 它在画面手势层之外，按住时要自己停掉自动隐藏计时。
+  ///
+  /// 只在 [_railInStrip] 时用；全屏、开着信息面板时操作栏压在画面上
+  /// （[_buildActionRail]）。
+  Widget _buildStripRail(DuoPose pose, {required bool compact}) {
+    void release(PointerEvent event) {
+      _activePointers.remove(event.pointer);
+      _scheduleControlsHide();
+    }
+
+    return DuoStrip(
+      pose: pose,
+      alignment: Alignment.bottomCenter,
+      child: Listener(
+        onPointerDown: (PointerDownEvent event) {
+          _activePointers.add(event.pointer);
+          _scheduleControlsHide();
+        },
+        onPointerUp: release,
+        onPointerCancel: release,
+        child: PlayerStripRail(
+          items: _railItems(compact: compact),
+          reserve: DuoStrip.growthOf(context, pose),
+        ),
+      ),
+    );
+  }
+
+  /// 画面层的外包：立放时只占折痕以上，竖栏姿态让开竖栏（见
+  /// [_pictureInsets]）。iOS 恒定包这一层，姿态怎么变树形都不变；其它
+  /// 平台直通——Android 的 PlatformView 多包一层会黑屏。
+  Widget _videoSlot(PlayerStageLayout layout, Widget child) => _isIosPlatform
+      ? Padding(padding: _pictureInsets(layout), child: child)
+      : child;
+
+  /// 控制层的骨架：顶栏在上、底部控制列在下、锁角标浮在左上。
+  ///
+  /// 其它平台是原来的三层叠放，互不相干。iOS 改成上下排：
+  /// - [rail]（立放时的横排操作栏）接在顶栏正下方，位置跟着顶栏的实际
+  ///   高度走，系统字号放大也压不到；
+  /// - 底部控制列只占剩下的高度，放不下时先露出上面的进度与按钮、其余可
+  ///   滚动，不再溢出。放得下时滚动区不认拖动，竖滑切集不受影响；
+  /// - [side]（Duo 横向压在画面上的竖排操作栏）靠右，中心尽量落在距骨架
+  ///   底边 [sideCenter] 处（画面窗格的正中），摆不下就夹在顶栏与底部
+  ///   控制列之间，见 [PlayerRailBand]。
+  /// iOS 恒定用这一种骨架，折叠前后顶栏与进度条都不重建。
+  Widget _controlsFrame({
+    required Widget top,
+    required Widget? rail,
+    required Widget? lock,
+    required Widget bottom,
+    Widget? side,
+    double sideCenter = 0,
+  }) {
+    if (!_isIosPlatform) {
+      return Stack(
+        children: <Widget>[
+          Align(alignment: Alignment.topCenter, child: top),
+          ?lock,
+          Align(alignment: Alignment.bottomCenter, child: bottom),
+        ],
+      );
+    }
+    return Stack(
+      children: <Widget>[
+        Column(
+          children: <Widget>[
+            top,
+            if (rail != null)
+              Padding(padding: const EdgeInsets.only(top: 20), child: rail),
+            Expanded(
+              child: PlayerRailBand(
+                side: side,
+                sideCenter: sideCenter,
+                bottom: SingleChildScrollView(
+                  physics: const ClampingScrollPhysics(),
+                  child: bottom,
+                ),
+              ),
+            ),
+          ],
+        ),
+        ?lock,
+      ],
+    );
+  }
+
+  /// 切集过渡封面的外包：立放时裁在画面那半屏里，不滑过折痕、不垫到
+  /// 下半屏的控件底下。其余情况直通。
+  Widget _swipeSlot(PlayerStageLayout layout, Widget child) =>
+      layout.tabletop ? ClipRect(child: child) : child;
+
+  /// 画面中央的提示：与画面用同一块区域，保持同心，也就让开了 Duo 的
+  /// 竖栏与折痕。
+  Widget _statusSlot(PlayerStageLayout layout, Widget child) {
+    if (!layout.tabletop && DuoPose.of(context) == null) {
+      return child;
+    }
+    return Padding(padding: _pictureInsets(layout), child: child);
   }
 
   /// 取多季列表；播放页可能是从追剧/历史直接进来的，缓存未命中时补拉一次。
@@ -4403,10 +4745,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       landscapeVerticalGestureNotifier.value ==
           LandscapeVerticalGesture.brightnessVolume;
 
+  /// 跟手切集的行程：画面区域的高度。立放时画面只占折痕以上，过渡封面
+  /// 也只在那半屏里滑；其余情况就是窗口高度。
+  double get _swipeExtent => _stageLayout.videoArea.height;
+
   void _onVerticalDragStart(DragStartDetails details) {
     if (!_isMobilePlatform) {
       return;
     }
+    _dragVoided = false;
     // 作废上一次未完成的提交/回弹，避免旧动画在松手后继续改集号。
     _swipeToken++;
     _swipeController.stop();
@@ -4420,7 +4767,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _adjustDragging = true;
     _adjustStartReady = false;
     _adjustDy = 0;
-    final double width = MediaQuery.sizeOf(context).width;
+    // 按画面窗格的宽度分左右：分栏时窗格只占窗口的一部分，按整窗算右半
+    // 永远滑不到音量。分栏时画面用满窗格，中线就是画面的正中。
+    final double width = _stageLayout.stage.width;
     _adjustBrightness = adjustZoneIsBrightness(details.localPosition.dx, width);
     if (_adjustBrightness) {
       _beginAdjustBrightness();
@@ -4500,7 +4849,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   void _onVerticalDragUpdate(DragUpdateDetails details) {
-    if (!_isMobilePlatform) {
+    if (!_isMobilePlatform || _dragVoided) {
       return;
     }
     if (_adjustDragging) {
@@ -4510,7 +4859,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       }
       return;
     }
-    final double height = MediaQuery.sizeOf(context).height;
+    final double height = _swipeExtent;
     final double next = (_swipeDy + details.delta.dy).clamp(-height, height);
     if (next == _swipeDy) {
       return;
@@ -4545,7 +4894,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   void _onVerticalDragEnd(DragEndDetails details) {
-    if (!_isMobilePlatform) {
+    if (!_isMobilePlatform || _dragVoided) {
       return;
     }
     if (_adjustDragging) {
@@ -4553,7 +4902,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _scheduleAdjustHide();
       return;
     }
-    final double height = MediaQuery.sizeOf(context).height;
+    final double height = _swipeExtent;
     final int direction = swipeCommitDirection(
       dy: _swipeDy,
       velocity: details.velocity.pixelsPerSecond.dy,
@@ -4575,7 +4924,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   Future<void> _commitSwipe(int direction) async {
     final int token = ++_swipeToken;
-    final double height = MediaQuery.sizeOf(context).height;
+    final double height = _swipeExtent;
     await _animateSwipe(-direction * height);
     if (!mounted || token != _swipeToken) {
       return;
@@ -6452,28 +6801,20 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 收藏与详情页 / 追剧页共用同一 store，状态天然联动。
   /// 手机端将高频的倍速 / 选集移到右侧，并隐藏分享；
   /// 移动端右栏收成毛玻璃胶囊工具条（自动隐藏后随控制层一起淡出）。
-  Widget _buildActionRail({required bool compact}) {
-    final Widget rail = _ActionRail(
-      onFavorite: _toggleFavorite,
-      onShare: () {
-        // 分享面板关闭后重新计时，保证控制层不会被面板挡着时超时隐藏。
-        DramaShare.share(context, _activeDrama.title).then((_) {
-          if (mounted) {
-            _scheduleControlsHide();
-          }
-        });
-      },
-      favorited: ref.watch(isFavoriteProvider(_seriesId)),
-      compact: compact,
+  ///
+  /// [fitHeight]：高度不够时自己收拢（见 [PlayerActionRail.fitHeight]），
+  /// 交给 [_controlsFrame] 摆在顶栏与底部控制列之间时用。
+  Widget _buildActionRail({
+    required bool compact,
+    Axis axis = Axis.vertical,
+    bool fitHeight = false,
+  }) {
+    final Widget rail = PlayerActionRail(
+      items: _railItems(compact: compact),
+      axis: axis,
+      fitHeight: fitHeight,
       // 常显时栏体长期在屏，图标略缩小减少遮挡（issue #161 后续）。
       iconSize: _portraitAlwaysVisible ? 23 : 27,
-      speedLabel: _speedLabel,
-      onSpeed: _showSpeedSheet,
-      danmakuOn: _danmakuOn,
-      onToggleDanmaku: _toggleDanmaku,
-      onDanmakuSettings: () => showDanmakuSettings(context),
-      onComments: _showCommentsSheet,
-      onMore: _showPlayerActions,
     );
     // 竖屏胶囊容器：半透明深底 + 细描边，让按钮组在画面上是一个
     // 悬浮工具条而不是散落的大字按钮；横屏（compact=false）保持原样。
@@ -6491,6 +6832,89 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         child: rail,
       ),
     );
+  }
+
+  /// 操作栏的条目，靠前的优先保留（见 [PlayerStripRail]）。
+  ///
+  /// [compact]（手机竖屏）：倍速已上移顶栏；选集改由底部选集条承担（带集数
+  /// 信息、更靠拇指），只保留弹幕 / 设置 / 收藏。
+  ///
+  /// iPhone Duo 上各姿态同一组、同一顺序（HIG：功能不随姿态增减，控件
+  /// 相对位置不变）：设置一律开「播放设置」（弹幕设置在它里面），分享
+  /// 一律保留，放不下时由竖栏收进「更多」。
+  ///
+  /// 评论：手机竖屏紧跟弹幕开关，其余平台排在设置之后。Duo 上排在收藏
+  /// 之后——外屏横向的竖栏只放得下四格，末尾两项进「更多」；收藏是带状态
+  /// 的开关，留在外面，评论与分享都是点开一层面板，收进菜单不丢信息。
+  List<PlayerRailItem> _railItems({required bool compact}) {
+    final bool favorited = ref.watch(isFavoriteProvider(_seriesId));
+    final bool duo = _isDuo;
+    final List<PlayerRailItem> items = <PlayerRailItem>[
+      PlayerRailItem(
+        icon: _danmakuOn
+            ? Icons.subtitles_rounded
+            : Icons.subtitles_off_rounded,
+        label: _danmakuOn ? '弹幕开' : '弹幕关',
+        onTap: _toggleDanmaku,
+      ),
+      if (compact || duo)
+        // 稳定打开清晰度 / 弹幕设置 / 自动播放 / 音量。
+        PlayerRailItem(
+          icon: Icons.tune_rounded,
+          label: '设置',
+          tooltip: '播放设置',
+          onTap: _showPlayerActions,
+          gapBefore: 10,
+        )
+      else
+        // 开关旁边紧邻设置入口：桌面端开浮动面板。
+        PlayerRailItem(
+          icon: Icons.tune_rounded,
+          label: '弹幕设置',
+          onTap: () => showDanmakuSettings(context),
+          gapBefore: 10,
+        ),
+      PlayerRailItem(
+        icon: favorited ? Icons.star_rounded : Icons.star_border_rounded,
+        label: favorited ? '已收藏' : '收藏',
+        onTap: _toggleFavorite,
+        iconColor: favorited ? const Color(0xFFFFC94D) : null,
+        gapBefore: compact || duo ? 18 : 16,
+      ),
+      if (!compact || duo)
+        PlayerRailItem(
+          icon: Icons.forward_rounded,
+          label: '分享',
+          onTap: () {
+            // 分享面板关闭后重新计时，保证控制层不会被面板挡着时超时隐藏。
+            DramaShare.share(context, _activeDrama.title).then((_) {
+              if (mounted) {
+                _scheduleControlsHide();
+              }
+            });
+          },
+          gapBefore: 20,
+        ),
+    ];
+    items.insert(
+      duo
+          ? 3
+          : compact
+          ? 1
+          : 2,
+      PlayerRailItem(
+        icon: Icons.chat_bubble_outline_rounded,
+        label: '评论',
+        tooltip: '查看评论',
+        onTap: _showCommentsSheet,
+        gapBefore: duo
+            ? 18
+            : compact
+            ? 10
+            : 16,
+      ),
+    );
+    return items;
   }
 
   /// 收藏切换：带上当前集与播放进度，收藏列表可显示「看到第 N 集」。
@@ -6554,8 +6978,19 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     // 锚点把操作栏顶到画面上半部；折叠屏内屏方向与形状不一致时同理。
     final bool isWide = _isWideLayout;
     // 移动端竖屏：底部只留进度 + 全屏，传输按钮交给点按/滑动。
-    final bool compactControls = !isWide && _isMobilePlatform;
+    // 只看窗口大小：Duo 内屏竖向够宽，沿用完整控制行。
+    final bool compactControls = !isWide && _isPhoneSizedWindow;
+    final PlayerStageLayout layout = _stageLayout;
+    final DuoPose? pose = DuoPose.of(context);
+    // 操作栏放哪：竖栏里，还是压在画面上。
+    final bool railInStrip = _railInStrip(layout);
+    // iPhone Duo 上压在画面上时让开右侧安全区（全屏时是右侧的竖栏，操作栏
+    // 停在竖栏以内）；分栏时画面窗格里没有水平安全区。其它设备位置不动。
+    final double railInset = layout.split || !_isDuo
+        ? 0
+        : MediaQuery.paddingOf(context).right;
     final double screenHeight = MediaQuery.sizeOf(context).height;
+    final double swipeExtent = layout.videoArea.height;
     // 锁定态：除锁角标外全部手势禁用（识别器直接不注册，最干净）。
     final bool locked = _controlsLocked;
     final bool windowsLocked = _isWindowsPlatform && locked;
@@ -6599,11 +7034,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     // 横屏片源 + 竖屏播放：画面下方会留出黑边，在黑边右侧放一个「全屏」
     // 快捷入口（抖音式）。只对真横屏片源生效；画面本来就竖着铺满时没有
     // 黑边可放，也就没有这个入口。黑边太浅（<40）时不放，避免压到进度条。
+    final Rect pictureArea = _pictureArea(layout);
     final Rect fullscreenHintVideoRect = danmakuVideoRect(
-      area: MediaQuery.sizeOf(context),
+      area: pictureArea.size,
       videoWidth: _videoWidth,
       videoHeight: _videoHeight,
-    );
+    ).shift(pictureArea.topLeft);
     final bool showFullscreenHint =
         compactControls &&
         !locked &&
@@ -6619,8 +7055,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         !locked &&
         !_autoAdvanceTransition &&
         (_controlsVisible ||
+            layout.tabletop ||
             (_portraitAlwaysVisible && !_controlsLocked) ||
             (_miniPlayer && (_loading || _error != null)));
+    final bool showRail = showControls && !_miniPlayer && !windowsLocked;
+    // Duo 横向、操作栏压在画面上：交给控制层骨架去摆。外屏横向全屏只有
+    // 466pt 高，系统字号一大，居中摆会压到顶栏或进度条。
+    final bool railInFrame =
+        showRail && !railInStrip && !layout.tabletop && _isDuo && isWide;
     final bool hideCursor = _desktopFullscreen &&
         _playerRouteCurrent &&
         _playing &&
@@ -6668,6 +7110,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           ),
           child: Scaffold(
             backgroundColor: AppTokens.playerBackground,
+            // 键盘只会出现在播放页之上的对话框里（投屏「手动添加」）。Duo
+            // 上页面不跟着键盘缩：立放时下半屏本来就只够放控件，一缩就
+            // 溢出，画面也会跟着跳。其它设备沿用默认。
+            resizeToAvoidBottomInset: _isDuo ? false : null,
             // 手势方案：
             // - 点击按 PointerEvent 来源分流（[_handleScreenTapUp]）：
             //   鼠标维持桌面语义，单击立即切播放；触摸/触控笔复用移动横屏
@@ -6679,7 +7125,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             //   避免被子级滚动/滑块等识别器抢走；
             // - 长按左/右半屏持续快退/快进，左右滑拖动进度（竞技场里按住不动
             //   → 长press 胜出，先滑动 → drag 胜出，与上/下滑切集天然互斥）。
-            body: MouseRegion(
+            body: _wrapStage(
+              layout,
+              strip: showRail && pose != null && railInStrip
+                  ? _buildStripRail(pose, compact: compactControls)
+                  : null,
+              MouseRegion(
               onEnter: _onMouseEnter,
               onHover: _onMouseHover,
               onExit: _onMouseExit,
@@ -6728,8 +7179,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                 onHorizontalDragUpdate: locked || _miniPlayer
                     ? null
                     : (DragUpdateDetails details) {
-                        final Size size = MediaQuery.sizeOf(context);
-                        _updateScrub(details.delta.dx, size.width);
+                        _updateScrub(details.delta.dx, layout.stage.width);
                       },
                 onHorizontalDragEnd: locked || _miniPlayer
                     ? null
@@ -6828,7 +7278,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                       // 移动端横屏只让过渡封面滑动、当前画面不动：横屏画面
                       // 占满全屏，整体平移时 mediacodec_embed 的黑块会先于
                       // 封面露出来，表现成「一碰就黑」。
-                      if (_swipeDy == 0 || _isMobilePlatform) ...<Widget>[
+                      // iOS 恒走这一支：滑动途中展开内屏时画面不必重新挂载。
+                      if (_swipeDy == 0 ||
+                          _isMobilePlatform ||
+                          _isIosPlatform) ...<Widget>[
                         // 下一集预加载画面：先藏在当前画面后面，纹理持续
                         // 出帧；切集时把它提升为主画面，直接换 key 显示。
                         // 安卓手机同样挂载预加载纹理：不挂载时第二路帧可能
@@ -6857,20 +7310,26 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                         if (_controller == null ||
                             (_currentStream == null &&
                                 (_loading || _error != null)))
-                          PosterArtwork(
-                            drama: drama,
-                            variant: PosterVariant.full,
+                          _videoSlot(
+                            layout,
+                            PosterArtwork(
+                              drama: drama,
+                              variant: PosterVariant.full,
+                            ),
                           )
                         else
-                          RepaintBoundary(
-                            key: _videoLayerBoundaryKey,
-                            child: IgnorePointer(
-                              child: Center(
-                                child: Video(
-                                  key: _mainVideoKey,
-                                  controller: _controller!,
-                                  controls: NoVideoControls,
-                                  fit: BoxFit.contain,
+                          _videoSlot(
+                            layout,
+                            RepaintBoundary(
+                              key: _videoLayerBoundaryKey,
+                              child: IgnorePointer(
+                                child: Center(
+                                  child: Video(
+                                    key: _mainVideoKey,
+                                    controller: _controller!,
+                                    controls: NoVideoControls,
+                                    fit: BoxFit.contain,
+                                  ),
                                 ),
                               ),
                             ),
@@ -6878,10 +7337,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                         if (_danmakuOn && _danmakuCues.isNotEmpty)
                           Positioned.fromRect(
                             rect: danmakuVideoRect(
-                              area: MediaQuery.sizeOf(context),
+                              area: pictureArea.size,
                               videoWidth: _videoWidth,
                               videoHeight: _videoHeight,
-                            ),
+                            ).shift(pictureArea.topLeft),
                             child: ValueListenableBuilder<DanmakuSettings>(
                               valueListenable: danmakuSettingsNotifier,
                               builder:
@@ -6915,24 +7374,38 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                       // 上滑（下一集）不再挂第二路 Video：Android 的
                       // mediacodec_embed 抢占视频输出会导致有声无画。
                       // 过渡期间用封面，松手后由 _boot 走缓存重开。
+                      // 与画面用同一块区域：不进 Duo 的竖栏，立放时只在画面
+                      // 那半屏里滑（见 [_swipeSlot]）。
                       if (_swipeDirection > 0 && !_miniPlayer)
                         Positioned.fill(
-                          child: Transform.translate(
-                            offset: Offset(0, screenHeight + _swipeDy),
-                            child: PosterArtwork(
-                              drama: _activeDrama,
-                              variant: PosterVariant.full,
+                          left: pictureArea.left,
+                          right: layout.stage.width - pictureArea.right,
+                          bottom: layout.videoBottom,
+                          child: _swipeSlot(
+                            layout,
+                            Transform.translate(
+                              offset: Offset(0, swipeExtent + _swipeDy),
+                              child: PosterArtwork(
+                                drama: _activeDrama,
+                                variant: PosterVariant.full,
+                              ),
                             ),
                           ),
                         ),
                       // 下滑（上一集）同样用封面从顶部进入。
                       if (_swipeDirection < 0 && !_miniPlayer)
                         Positioned.fill(
-                          child: Transform.translate(
-                            offset: Offset(0, -screenHeight + _swipeDy),
-                            child: PosterArtwork(
-                              drama: _activeDrama,
-                              variant: PosterVariant.full,
+                          left: pictureArea.left,
+                          right: layout.stage.width - pictureArea.right,
+                          bottom: layout.videoBottom,
+                          child: _swipeSlot(
+                            layout,
+                            Transform.translate(
+                              offset: Offset(0, -swipeExtent + _swipeDy),
+                              child: PosterArtwork(
+                                drama: _activeDrama,
+                                variant: PosterVariant.full,
+                              ),
                             ),
                           ),
                         ),
@@ -6947,6 +7420,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                       // 手机竖屏的连播走整页上滑动画，不叠这层。
                       if (_freezeFrame != null && !_isMobilePlatform)
                         Positioned.fill(
+                          bottom: layout.videoBottom,
                           child: ColoredBox(
                             color: AppTokens.playerBackground,
                             child: RawImage(
@@ -6958,9 +7432,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                       // 连播过渡期间不显示加载圈：片尾到下一集起播之间只该
                       // 保留画面，不该出现"正在加载一集"的观感。
                       if (_loading && !_autoAdvanceTransition)
-                        const _CenteredStatus(loading: true),
+                        _statusSlot(
+                          layout,
+                          const _CenteredStatus(loading: true),
+                        ),
                       if (_error != null)
-                        _CenteredStatus(message: _error!, onRetry: _boot),
+                        _statusSlot(
+                          layout,
+                          _CenteredStatus(message: _error!, onRetry: _boot),
+                        ),
                       // 后台编译提示：非阻塞、不拦截点击，避开顶栏控制区。
                       if (_srCompilingShader != null &&
                           !_loading &&
@@ -7004,27 +7484,45 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                           child: miniPlayerControls ?? DecoratedBox(
                             // 遮罩只压顶栏/底栏两段，中间画面不压暗
                             // （issue #139；常量见 docs/prototypes/player-scrim-compare.html）。
-                            decoration: const BoxDecoration(
-                              gradient: LinearGradient(
-                                begin: Alignment.topCenter,
-                                end: Alignment.bottomCenter,
-                                colors: <Color>[
-                                  Color(0xA6000000),
-                                  Color(0x00000000),
-                                  Color(0x00000000),
-                                  Color(0xD9000000),
-                                ],
-                                stops: <double>[0, 0.16, 0.84, 1],
-                              ),
-                            ),
+                            // 立放时控件不在画面上，不需要遮罩。
+                            decoration: layout.tabletop
+                                ? const BoxDecoration()
+                                : const BoxDecoration(
+                                    gradient: LinearGradient(
+                                      begin: Alignment.topCenter,
+                                      end: Alignment.bottomCenter,
+                                      colors: <Color>[
+                                        Color(0xA6000000),
+                                        Color(0x00000000),
+                                        Color(0x00000000),
+                                        Color(0xD9000000),
+                                      ],
+                                      stops: <double>[0, 0.16, 0.84, 1],
+                                    ),
+                                  ),
                             // 用 top/bottom 对齐而不是 Column+Spacer：
                             // Spacer 会铺满中间区域并吞掉点击，导致下层手势层收不到事件。
+                            // （iOS 的排法见 [_controlsFrame]，中间同样不拦点击。）
                             child: SafeArea(
-                              child: Stack(
-                                children: <Widget>[
-                                  Align(
-                                    alignment: Alignment.topCenter,
-                                    child: _PlayerTopBar(
+                              minimum: EdgeInsets.only(top: layout.controlsTop),
+                              child: _controlsFrame(
+                                // 立放时半屏放不下竖排操作栏，横排接在
+                                // 顶栏下面。
+                                rail: showRail && !railInStrip && layout.tabletop
+                                    ? _buildActionRail(
+                                        compact: false,
+                                        axis: Axis.horizontal,
+                                      )
+                                    : null,
+                                side: railInFrame
+                                    ? _buildActionRail(
+                                        compact: false,
+                                        fitHeight: true,
+                                      )
+                                    : null,
+                                sideCenter: layout.stage.height / 2 -
+                                    MediaQuery.paddingOf(context).bottom,
+                                top: _PlayerTopBar(
                                       drama: drama,
                                       episodeNumber: _episode,
                                       qualityLabel:
@@ -7051,10 +7549,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                                           ? '下载本集'
                                           : _downloadLabelNow,
                                     ),
-                                  ),
                                   // 播放锁与 Windows 缓存开关放在顶栏下方。
-                                  if (_lockAvailable)
-                                    Align(
+                                  lock: !_lockAvailable
+                                    ? null
+                                    : Align(
                                       alignment: Alignment.topLeft,
                                       child: Padding(
                                         padding: const EdgeInsets.only(
@@ -7084,9 +7582,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                                         ),
                                       ),
                                     ),
-                                  Align(
-                                    alignment: Alignment.bottomCenter,
-                                    child: Column(
+                                  bottom: Column(
                                       mainAxisSize: MainAxisSize.min,
                                       children: <Widget>[
                                         if (_player != null)
@@ -7219,7 +7715,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                                           ),
                                         // 桌面端保留原「下一集」面板；移动端
                                         // 竖屏已改成上下滑切集，不再展示。
-                                        if (!isWide && !_isMobilePlatform) ...<
+                                        if (!isWide && !_isPhoneSizedWindow) ...<
                                           Widget
                                         >[
                                           const SizedBox(height: 10),
@@ -7240,8 +7736,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                                         ],
                                       ],
                                     ),
-                                  ),
-                                ],
                               ),
                             ),
                           ),
@@ -7253,8 +7747,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                       if (showFullscreenHint)
                         Positioned(
                           top: fullscreenHintVideoRect.bottom + 4,
-                          left: 0,
-                          right: 0,
+                          left: pictureArea.left,
+                          right: layout.stage.width - pictureArea.right,
                           child: Center(
                             child: _PortraitFullscreenHint(
                               key: const Key('portrait-fullscreen-hint'),
@@ -7263,7 +7757,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                           ),
                         ),
                       // 移动端暂停反馈：中心半透明灰白播放图标（抖音式）。
-                      IgnorePointer(
+                      // 与加载圈同样对准画面中心，立放时不落在折痕上。
+                      _statusSlot(
+                        layout,
+                        IgnorePointer(
                         child: AnimatedOpacity(
                           opacity: shouldShowPausedIndicator(
                                 mobile: _isMobilePlatform,
@@ -7290,13 +7787,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                             ),
                           ),
                         ),
+                        ),
                       ),
                       // 长按 2x 提示贴顶部居中（不挡画面）；
                       // 左右滑调进度仍用中央指示器。
                       // 时间接位置流实时刷新：桌面长按动辄几十秒，
                       // 用 build 时的快照会一直停在长按起点（issue #88）。
                       if (_holdSpeedActive)
-                        Align(
+                        _statusSlot(
+                          layout,
+                          Align(
                           alignment: Alignment.topCenter,
                           child: Padding(
                             padding: const EdgeInsets.only(top: 104),
@@ -7307,6 +7807,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                                   _SeekIndicator(data: _seekIndicatorData()),
                             ),
                           ),
+                          ),
                         ),
                       // 锁定角标独立于遮罩，桌面端与移动端统一随用户活动显示，
                       // 按 5 秒超时自动隐藏；与控制层无关地放在最上层，保证
@@ -7315,6 +7816,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                         Align(
                           alignment: Alignment.topLeft,
                           child: SafeArea(
+                            minimum: EdgeInsets.only(top: layout.controlsTop),
                             child: Padding(
                               padding: const EdgeInsets.only(left: 8, top: 52),
                               child: _GlassSquareButton(
@@ -7326,16 +7828,22 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                           ),
                         ),
                       if (_scrubbing)
-                        Center(
-                          child: _SeekIndicator(data: _seekIndicatorData()),
+                        _statusSlot(
+                          layout,
+                          Center(
+                            child: _SeekIndicator(data: _seekIndicatorData()),
+                          ),
                         ),
                       // 横屏亮度/音量调节 HUD（issue #175）：拖动中与松手后
                       // 短暂停留，图标 + 百分比 + 横向进度条。
                       if (_adjustShownValue != null)
-                        Center(
-                          child: _AdjustHud(
-                            brightness: _adjustBrightness,
-                            value: _adjustShownValue!,
+                        _statusSlot(
+                          layout,
+                          Center(
+                            child: _AdjustHud(
+                              brightness: _adjustBrightness,
+                              value: _adjustShownValue!,
+                            ),
                           ),
                         ),
                       // 操作栏：竖屏右侧垂直居中（手机端只放弹幕 / 设置 /
@@ -7344,28 +7852,33 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                       // 例外：竖屏常显档（issue #161 后续）——控制层不消失，
                       // 居中会长期挡画面中心，改锚到右下角贴底对齐（抖音式），
                       // 并缩小图标；其余档位保持居中。
-                      if (showControls && !_miniPlayer && !windowsLocked) ...<
-                        Widget
-                      >[
+                      // Duo：没全屏也没开面板的竖栏姿态改放进竖栏，见
+                      // [_buildStripRail]；立放时横排，接在顶栏下面；横向
+                      // 压在画面上时由 [_controlsFrame] 摆（同样右侧、上下
+                      // 居中，窗口矮时夹在顶栏与底部控制列之间）。
+                      if (showRail &&
+                          !railInStrip &&
+                          !railInFrame &&
+                          !layout.tabletop) ...<Widget>[
                         if (isWide)
                           Positioned(
-                            right: 10,
+                            right: 10 + railInset,
                             top: 0,
                             bottom: 0,
                             child: Center(
                               child: _buildActionRail(compact: false),
                             ),
                           )
-                        else if (_portraitAlwaysVisible)
+                        else if (_portraitAlwaysVisible && compactControls)
                           Positioned(
-                            right: 12,
+                            right: 12 + railInset,
                             // 避开底部进度行与选集条（安全区内约 100~110 高）。
                             bottom: 120,
                             child: _buildActionRail(compact: compactControls),
                           )
                         else
                           Positioned(
-                            right: 12,
+                            right: 12 + railInset,
                             top: 0,
                             bottom: 0,
                             child: Center(
@@ -7381,6 +7894,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                   ),
                 ),
               ),
+            ),
             ),
           ),
         ),
@@ -7697,6 +8211,7 @@ class _GlassSquareButton extends StatelessWidget {
     required this.tooltip,
     required this.onPressed,
     this.iconColor,
+    this.width,
   });
 
   final IconData icon;
@@ -7706,9 +8221,13 @@ class _GlassSquareButton extends StatelessWidget {
   final VoidCallback? onPressed;
   final Color? iconColor;
 
+  /// 横向占的宽度；null 为自然宽度（触屏上是 48pt 的点按区）。底部控制行
+  /// 放不下时据此挤紧，见 [_PlaybackProgress]。
+  final double? width;
+
   @override
   Widget build(BuildContext context) {
-    return IconButton(
+    final Widget button = IconButton(
       tooltip: tooltip,
       onPressed: onPressed,
       icon: Icon(
@@ -7719,6 +8238,7 @@ class _GlassSquareButton extends StatelessWidget {
       padding: EdgeInsets.zero,
       constraints: const BoxConstraints.tightFor(width: 36, height: 36),
     );
+    return width == null ? button : SizedBox(width: width, child: button);
   }
 }
 
@@ -8112,8 +8632,67 @@ class _PlaybackProgress extends StatelessWidget {
   /// 竖屏底部选集条要显示的当前集与总集数（0 = 未知）。
   final int episodeNumber;
   final int episodeTotal;
+
+  /// 音量条窄到这个宽度以下就不值得留了。
+  static const double _minVolumeSlider = 40;
+
+  /// 图标键挤紧时每个最少占的宽度：按键本身的大小，再窄就叠在一起了。
+  /// 眼下最窄的一处（Duo 外屏竖着全屏，安全宽度 382）算出来是 43 上下，
+  /// 在设计规范对密集工具栏的下限 40 之上；窗格再窄才会接着往下收。
+  static const double _minButtonPitch = 36;
+
+  /// 传输键与音量之间的间隔。
+  static const double _volumeGap = 6;
+
+  /// 控制行怎么排才放得下：[slider] 留不留音量条，[pitch] 每个图标键占
+  /// 多宽（null = 自然宽度）。
+  ///
+  /// 窄窗格（Duo 内屏半折、外屏竖着全屏，只有三四百点宽）放不下整行：
+  /// 先收起音量条（静音键还在，音量在竖滑手势和「播放设置」里），再把
+  /// 图标键的横向点按区从 48 往下收（见 [_minButtonPitch]），高度不变。
+  /// 按键一个不少、顺序不变——折起与展平之间控件不增不减（HIG）。
+  ///
+  /// 只在触屏平台收：那里每个图标键占满 48pt 点按区，宽度算得准。桌面的
+  /// 点按区随主题收紧，窗口也宽，维持原样。
+  ({bool slider, double? pitch}) _fit(BuildContext context, double width) {
+    if (compact ||
+        Theme.of(context).materialTapTargetSize !=
+            MaterialTapTargetSize.padded) {
+      return (slider: true, pitch: null);
+    }
+    // 上一集 / 播放 / 下一集 / 静音 / 清晰度 / 选集 / 全屏（外加超分）可以
+    // 挤紧；旋转、小窗、老板键是外面建好传进来的，按自然宽度算。
+    final int own = 7 + (onSuperResolution == null ? 0 : 1);
+    final int passed =
+        (rotateButton == null ? 0 : 1) +
+        (miniPlayerButton == null ? 0 : 1) +
+        (bossKeyButton == null ? 0 : 1);
+    final double room =
+        width -
+        _volumeGap -
+        _RailTextAction.widthOf(context, speedLabel) -
+        passed * kMinInteractiveDimension;
+    final double natural = own * kMinInteractiveDimension;
+    if (room >= natural) {
+      return (slider: room - natural >= _minVolumeSlider, pitch: null);
+    }
+    final double pitch = room / own;
+    return (
+      slider: false,
+      pitch: pitch < _minButtonPitch ? _minButtonPitch : pitch,
+    );
+  }
+
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (BuildContext context, BoxConstraints box) =>
+        _buildContent(context, _fit(context, box.maxWidth)),
+  );
+
+  Widget _buildContent(
+    BuildContext context,
+    ({bool slider, double? pitch}) fit,
+  ) {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
@@ -8189,6 +8768,7 @@ class _PlaybackProgress extends StatelessWidget {
                         // 已上移到顶栏，底部只留时间与进度条。
                         if (!compact) ...<Widget>[
                           _GlassSquareButton(
+                            width: fit.pitch,
                             icon: Icons.skip_previous_rounded,
                             tooltip: '上一集',
                             onPressed: onPrevious,
@@ -8206,6 +8786,8 @@ class _PlaybackProgress extends StatelessWidget {
                                   return Semantics(
                                     button: true,
                                     label: playing ? '暂停' : '播放',
+                                    child: SizedBox(
+                                    width: fit.pitch,
                                     child: IconButton(
                                       tooltip: playing ? '暂停' : '播放',
                                       focusNode: playFocusNode,
@@ -8224,22 +8806,28 @@ class _PlaybackProgress extends StatelessWidget {
                                             height: 34,
                                           ),
                                     ),
+                                    ),
                                   );
                                 },
                           ),
                           _GlassSquareButton(
+                            width: fit.pitch,
                             icon: Icons.skip_next_rounded,
                             tooltip: '下一集',
                             onPressed: onNext,
                           ),
-                          const SizedBox(width: 6),
+                          const SizedBox(width: _volumeGap),
                           _GlassSquareButton(
+                            width: fit.pitch,
                             icon: muted
                                 ? Icons.volume_off_rounded
                                 : Icons.volume_up_rounded,
                             tooltip: muted ? '取消静音' : '静音',
                             onPressed: onToggleMute,
                           ),
+                          if (!fit.slider)
+                            const Spacer()
+                          else
                           Expanded(
                             child: Align(
                               alignment: Alignment.centerLeft,
@@ -8279,6 +8867,7 @@ class _PlaybackProgress extends StatelessWidget {
                           ),
                           if (onSuperResolution != null)
                             _GlassSquareButton(
+                              width: fit.pitch,
                               icon: Icons.auto_awesome_rounded,
                               tooltip: '超分辨率',
                               iconColor: superResolutionSelected
@@ -8291,11 +8880,13 @@ class _PlaybackProgress extends StatelessWidget {
                             onTap: onSpeed,
                           ),
                           _GlassSquareButton(
+                            width: fit.pitch,
                             icon: Icons.high_quality_rounded,
                             tooltip: '清晰度',
                             onPressed: onShowQuality,
                           ),
                           _GlassSquareButton(
+                            width: fit.pitch,
                             icon: Icons.list_rounded,
                             tooltip: '选集',
                             onPressed: onOpenEpisodes,
@@ -8304,6 +8895,7 @@ class _PlaybackProgress extends StatelessWidget {
                           ?miniPlayerButton,
                           ?bossKeyButton,
                           _GlassSquareButton(
+                            width: fit.pitch,
                             icon: isFullscreen
                                 ? Icons.fullscreen_exit_rounded
                                 : Icons.fullscreen_rounded,
@@ -8463,6 +9055,31 @@ class _RailTextAction extends StatelessWidget {
   final String label;
   final VoidCallback onTap;
 
+  static const TextStyle _style = TextStyle(
+    fontSize: 12.5,
+    height: 1.2,
+    fontWeight: FontWeight.w600,
+  );
+
+  static TextScaler _scalerOf(BuildContext context) =>
+      MediaQuery.textScalerOf(context).clamp(maxScaleFactor: 1.3);
+
+  /// 这个按钮排出来的宽度（含两侧留白），控制行据此判断放不放得下。
+  static double widthOf(BuildContext context, String label) {
+    final TextPainter painter = TextPainter(
+      text: TextSpan(
+        text: label,
+        style: DefaultTextStyle.of(context).style.merge(_style),
+      ),
+      maxLines: 1,
+      textDirection: Directionality.of(context),
+      textScaler: _scalerOf(context),
+    )..layout();
+    final double width = painter.width;
+    painter.dispose();
+    return width + 20;
+  }
+
   @override
   Widget build(BuildContext context) {
     return Padding(
@@ -8474,15 +9091,8 @@ class _RailTextAction extends StatelessWidget {
           padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
           child: Text(
             label,
-            textScaler: MediaQuery.textScalerOf(context).clamp(
-              maxScaleFactor: 1.3,
-            ),
-            style: TextStyle(
-              fontSize: 12.5,
-              height: 1.2,
-              fontWeight: FontWeight.w600,
-              color: Colors.white.withValues(alpha: 0.90),
-            ),
+            textScaler: _scalerOf(context),
+            style: _style.copyWith(color: Colors.white.withValues(alpha: 0.90)),
           ),
         ),
       ),
@@ -8591,191 +9201,6 @@ class _ProgressBarState extends State<_ProgressBar> {
         },
       ),
     );
-  }
-}
-
-class _ActionRail extends StatelessWidget {
-  const _ActionRail({
-    required this.onFavorite,
-    required this.onShare,
-    required this.speedLabel,
-    required this.onSpeed,
-    required this.danmakuOn,
-    required this.onToggleDanmaku,
-    required this.onDanmakuSettings,
-    required this.onComments,
-    required this.onMore,
-    this.favorited = false,
-    this.compact = false,
-    this.iconSize = 27,
-  });
-
-  final VoidCallback onFavorite;
-  final VoidCallback onShare;
-  final String speedLabel;
-  final VoidCallback onSpeed;
-  final bool danmakuOn;
-  final VoidCallback onToggleDanmaku;
-  final VoidCallback onDanmakuSettings;
-  final VoidCallback onComments;
-
-  /// 移动端右栏的「播放设置」入口：稳定打开清晰度/弹幕设置/自动播放/音量。
-  final VoidCallback onMore;
-  final bool favorited;
-  final bool compact;
-
-  /// 图标尺寸：竖屏常显档传 23，其余 27（见 [_PlayerScreenState._buildActionRail]）。
-  final double iconSize;
-
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: <Widget>[
-        if (compact) ...<Widget>[
-          // 倍速已上移顶栏；选集改由底部选集条承担（带集数信息、更靠拇指），
-          // 胶囊只保留弹幕 / 设置 / 收藏。
-          _RailAction(
-            icon: danmakuOn
-                ? Icons.subtitles_rounded
-                : Icons.subtitles_off_rounded,
-            label: danmakuOn ? '弹幕开' : '弹幕关',
-            onTap: onToggleDanmaku,
-            iconSize: iconSize,
-          ),
-          const SizedBox(height: 10),
-          _RailAction(
-            icon: Icons.chat_bubble_outline_rounded,
-            label: '评论',
-            tooltip: '查看评论',
-            onTap: onComments,
-            iconSize: iconSize,
-          ),
-          const SizedBox(height: 10),
-          _RailAction(
-            icon: Icons.tune_rounded,
-            label: '设置',
-            tooltip: '播放设置',
-            onTap: onMore,
-            iconSize: iconSize,
-          ),
-          const SizedBox(height: 18),
-          _RailAction(
-            icon: favorited ? Icons.star_rounded : Icons.star_border_rounded,
-            label: favorited ? '已收藏' : '收藏',
-            onTap: onFavorite,
-            iconColor: favorited ? const Color(0xFFFFC94D) : null,
-            iconSize: iconSize,
-          ),
-        ] else ...<Widget>[
-          _RailAction(
-            icon: danmakuOn
-                ? Icons.subtitles_rounded
-                : Icons.subtitles_off_rounded,
-            label: danmakuOn ? '弹幕开' : '弹幕关',
-            onTap: onToggleDanmaku,
-          ),
-          const SizedBox(height: 10),
-          // 开关旁边紧邻设置入口：桌面端开浮动面板。
-          _RailAction(
-            icon: Icons.tune_rounded,
-            label: '弹幕设置',
-            onTap: onDanmakuSettings,
-          ),
-          const SizedBox(height: 16),
-          _RailAction(
-            icon: Icons.chat_bubble_outline_rounded,
-            label: '评论',
-            tooltip: '查看评论',
-            onTap: onComments,
-          ),
-          const SizedBox(height: 16),
-          _RailAction(
-            icon: favorited ? Icons.star_rounded : Icons.star_border_rounded,
-            label: favorited ? '已收藏' : '收藏',
-            onTap: onFavorite,
-            iconColor: favorited ? const Color(0xFFFFC94D) : null,
-          ),
-          const SizedBox(height: 20),
-          _RailAction(
-            icon: Icons.forward_rounded,
-            label: '分享',
-            onTap: onShare,
-          ),
-        ],
-      ],
-    );
-  }
-}
-
-class _RailAction extends StatelessWidget {
-  const _RailAction({
-    required this.icon,
-    required this.label,
-    required this.onTap,
-    this.iconColor,
-    this.tooltip,
-    this.iconSize = 27,
-  });
-
-  final IconData icon;
-  final String label;
-  final VoidCallback onTap;
-
-  /// 图标尺寸（竖屏常显档缩小，见 [_ActionRail.iconSize]）。
-  final double iconSize;
-
-  /// 覆盖图标颜色（如收藏选中态的金色）；不传用默认白色。
-  final Color? iconColor;
-
-  /// 可选 tooltip；右栏「播放设置」用它给测试和辅助功能一个稳定入口。
-  final String? tooltip;
-
-  @override
-  Widget build(BuildContext context) {
-    final Widget action = Semantics(
-      button: true,
-      label: label,
-      child: InkResponse(
-        onTap: onTap,
-        radius: 26,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Icon(
-              icon,
-              size: iconSize,
-              color: iconColor ?? Colors.white.withValues(alpha: 0.94),
-              shadows: <Shadow>[
-                Shadow(
-                  color: Colors.black.withValues(alpha: 0.35),
-                  blurRadius: 8,
-                ),
-              ],
-            ),
-            const SizedBox(height: 4),
-            Text(
-              label,
-              style: TextStyle(
-                fontSize: 10.5,
-                height: 1.2,
-                color: Colors.white.withValues(alpha: 0.86),
-                shadows: <Shadow>[
-                  Shadow(
-                    color: Colors.black.withValues(alpha: 0.45),
-                    blurRadius: 6,
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-    if (tooltip == null) {
-      return action;
-    }
-    return Tooltip(message: tooltip!, child: action);
   }
 }
 
@@ -8967,7 +9392,20 @@ class _EpisodeSheet extends StatefulWidget {
     required this.seasonsFuture,
     required this.currentSeriesId,
     required this.loadEpisodes,
+    this.onPicked,
+    this.header,
+    this.bottomInset = 0,
   });
+
+  /// 非 null 表示常驻面板：选中后回调而不是 pop，并跟随播放页的当前集。
+  final ValueChanged<_EpisodePick>? onPicked;
+
+  /// 常驻面板顶部的剧集信息，和选集排成一列一起滚动；弹层不用。
+  final Widget? header;
+
+  /// 常驻面板的内容滚到窗口底边，末尾要垫出的高度（主屏幕指示条等）；
+  /// 弹层在安全区内，不用。
+  final double bottomInset;
 
   /// 当前播放季的分集（首屏直接复用，不重复请求）；为空表示还没拉回来。
   final List<EpisodeInfo> episodes;
@@ -9000,6 +9438,15 @@ class _EpisodeSheetState extends State<_EpisodeSheet> {
   /// 是否需要在下一次布局后把网格滚到当前集（首次打开 / 换季拉回数据）。
   bool _scrollToCurrentPending = false;
 
+  /// 最近一次布局时网格的宽度，以及网格前面内容的高度——常驻面板里网格
+  /// 只是整列中的一段，前面还有剧集信息；弹层里网格自己滚，为 0。
+  double _gridWidth = 0;
+  double _gridLeading = 0;
+
+  /// 视口底部被主屏幕指示条占去的高度：常驻面板的内容滚到窗口底边，
+  /// 压在那一段里的行不算「在眼前」。弹层在安全区内，为 0。
+  double _gridBottomInset = 0;
+
   @override
   void initState() {
     super.initState();
@@ -9010,7 +9457,42 @@ class _EpisodeSheetState extends State<_EpisodeSheet> {
       _loading = true; // initState 里直接赋值即可，无需 setState
       unawaited(_fetchEpisodes(_seriesId));
     }
-    _scrollToCurrentPending = true;
+    // 弹层一打开就定位到当前集。常驻面板不抢：它先给人看的是顶部的
+    // 剧集信息，当前集的跟随见 [didUpdateWidget]。
+    _scrollToCurrentPending = widget.onPicked == null;
+  }
+
+  @override
+  void didUpdateWidget(_EpisodeSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.onPicked == null) {
+      return; // 弹层是一次性的，不跟随播放页。
+    }
+    // 只有原来的当前集就在眼前，才跟着新的当前集滚：人已经滚去读简介
+    // 或翻别的集时，自动连播不把面板拽走。
+    final bool following =
+        _seriesId == oldWidget.currentSeriesId &&
+        _rowVisible(_rowOf(oldWidget.current));
+    final bool seasonChanged =
+        widget.currentSeriesId != oldWidget.currentSeriesId;
+    if (seasonChanged && widget.currentSeriesId != _seriesId) {
+      _seriesId = widget.currentSeriesId;
+      _episodes = const <EpisodeInfo>[];
+      _error = null;
+      _loading = true;
+      if (widget.episodes.isEmpty) {
+        unawaited(_fetchEpisodes(_seriesId));
+      }
+    }
+    if (_seriesId == widget.currentSeriesId && widget.episodes.isNotEmpty) {
+      _seasonToken++; // 播放页已有数据，作废自己还在路上的请求。
+      _episodes = widget.episodes;
+      _error = null;
+      _loading = false;
+    }
+    if (seasonChanged || widget.current != oldWidget.current) {
+      _scrollToCurrentPending = following;
+    }
   }
 
   @override
@@ -9056,8 +9538,8 @@ class _EpisodeSheetState extends State<_EpisodeSheet> {
         _episodes = list;
         _loading = false;
         _error = list.isEmpty ? '该季暂未开播，敬请期待' : null;
-        // 数据到位后布局会变，下一帧再定位当前集。
-        _scrollToCurrentPending = true;
+        // 数据到位后布局会变，下一帧再定位当前集（常驻面板不抢，同上）。
+        _scrollToCurrentPending = widget.onPicked == null;
       });
     } on ApiException catch (error) {
       if (!mounted || token != _seasonToken) {
@@ -9080,90 +9562,77 @@ class _EpisodeSheetState extends State<_EpisodeSheet> {
     return 0;
   }
 
-  /// 把网格滚到当前集所在行并尽量居中；面板刚开时视口还没量好， clamp 兜底。
-  void _scrollToCurrent(BuildContext gridContext, int row) {
-    if (!_gridController.hasClients || row < 0) {
-      return;
+  /// 格子列数随宽度收紧：桌面宽弹层 10 列、中等 7 列、手机 5 列，避免
+  /// 百集面板被巨格撑爆。
+  static int _columnsFor(double width) =>
+      width >= 560 ? 10 : (width >= 380 ? 7 : 5);
+
+  /// 某一集所在的行（按最近一次布局的列数）。
+  int _rowOf(int number) => _indexOfNumber(number) ~/ _columnsFor(_gridWidth);
+
+  /// 第 [row] 行在滚动内容里的起止位置；网格还没排过版时返回 null。
+  ({double top, double bottom})? _rowSpan(int row) {
+    if (row < 0 || _gridWidth <= 0) {
+      return null;
     }
-    final RenderBox? grid = gridContext.findRenderObject() as RenderBox?;
-    final double? width = grid?.size.width;
-    if (width == null || width <= 0) {
-      return;
-    }
-    final int columns = width >= 560 ? 10 : (width >= 380 ? 7 : 5);
-    final double cellWidth = (width - 32 - (columns - 1) * 7) / columns;
+    final int columns = _columnsFor(_gridWidth);
+    final double cellWidth = (_gridWidth - 32 - (columns - 1) * 7) / columns;
     final double cellHeight = cellWidth / 1.6;
-    final double rowPitch = cellHeight + 7;
-    final double viewport = _gridController.position.viewportDimension;
-    final double target = row * rowPitch - (viewport - cellHeight) / 2;
-    _gridController.jumpTo(
-      target.clamp(0.0, _gridController.position.maxScrollExtent),
-    );
+    final double top = _gridLeading + row * (cellHeight + 7);
+    return (top: top, bottom: top + cellHeight);
+  }
+
+  /// 第 [row] 行此刻是否完整地在视口里。
+  bool _rowVisible(int row) {
+    final ({double top, double bottom})? span = _rowSpan(row);
+    if (span == null || !_gridController.hasClients) {
+      return false;
+    }
+    final ScrollPosition position = _gridController.position;
+    return span.top >= position.pixels &&
+        span.bottom <=
+            position.pixels + position.viewportDimension - _gridBottomInset;
+  }
+
+  /// 把网格滚到当前集所在行并尽量居中；面板刚开时视口还没量好， clamp 兜底。
+  void _scrollToCurrent(int row) {
+    final ({double top, double bottom})? span = _rowSpan(row);
+    if (!mounted || span == null || !_gridController.hasClients) {
+      return;
+    }
+    // 常驻面板里点的集本来就在眼前，再居中只会让列表跳一下。
+    if (widget.onPicked != null && _rowVisible(row)) {
+      return;
+    }
+    final ScrollPosition position = _gridController.position;
+    final double viewport = position.viewportDimension - _gridBottomInset;
+    final double target = span.top - (viewport - (span.bottom - span.top)) / 2;
+    _gridController.jumpTo(target.clamp(0.0, position.maxScrollExtent));
   }
 
   @override
   Widget build(BuildContext context) {
-    final double maxHeight = MediaQuery.sizeOf(context).height * 0.62;
+    final bool docked = widget.onPicked != null;
     final bool sameSeason = _seriesId == widget.currentSeriesId;
     final String subtitle = _loading
         ? '加载中'
         : _episodes.isEmpty
         ? '暂无分集'
         : '共${_episodes.length}集';
+    if (docked) {
+      return _buildDocked(sameSeason, subtitle);
+    }
     return SafeArea(
       top: false,
       child: ConstrainedBox(
-        constraints: BoxConstraints(maxHeight: maxHeight),
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.sizeOf(context).height * 0.62,
+        ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
             PlayerSheetHeader(title: '选集', subtitle: subtitle),
-            if (_seasons.length > 1)
-              SizedBox(
-                height: 40,
-                child: ListView.separated(
-                  scrollDirection: Axis.horizontal,
-                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                  itemCount: _seasons.length,
-                  separatorBuilder: (BuildContext _, int _) =>
-                      const SizedBox(width: 8),
-                  itemBuilder: (BuildContext context, int index) {
-                    final SeasonInfo season = _seasons[index];
-                    final bool selected = season.seriesId == _seriesId;
-                    return Material(
-                      color: selected
-                          ? AppTokens.immersiveAccent
-                          : Colors.white.withValues(alpha: 0.08),
-                      borderRadius: BorderRadius.circular(8),
-                      clipBehavior: Clip.antiAlias,
-                      child: InkWell(
-                        // 只切换列表，不换播放画面；选集后再一起切。
-                        onTap: () => _selectSeason(season),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 12),
-                          child: Center(
-                            child: Text(
-                              season.index > 0
-                                  ? '第${season.index}季'
-                                  : season.title,
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                height: 1.1,
-                                fontWeight: selected
-                                    ? FontWeight.w700
-                                    : FontWeight.w500,
-                                color: selected
-                                    ? Colors.white
-                                    : Colors.white.withValues(alpha: 0.78),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    );
-                  },
-                ),
-              ),
+            if (_seasons.length > 1) _buildSeasonRow(),
             Flexible(child: _buildBody(context, sameSeason)),
           ],
         ),
@@ -9171,85 +9640,198 @@ class _EpisodeSheetState extends State<_EpisodeSheet> {
     );
   }
 
-  Widget _buildBody(BuildContext context, bool sameSeason) {
-    if (_loading) {
-      return _hint('正在加载分集…');
-    }
-    if (_error != null) {
-      return _hint(_error!);
-    }
-    if (_episodes.isEmpty) {
-      return _hint('分集还在加载，请稍候…');
-    }
-    return LayoutBuilder(
-      builder: (BuildContext context, BoxConstraints box) {
-        // 格子尺寸随弹层宽度收紧：桌面宽弹层 10 列、
-        // 中等 7 列、手机 5 列，避免百集面板被巨格撑爆。
-        final double width = box.maxWidth;
-        final int columns = width >= 560 ? 10 : (width >= 380 ? 7 : 5);
-        // 当前集所在行：打开面板时把网格滚过去，省得百集剧翻半天。
-        final int currentRow = sameSeason && widget.current > 0
-            ? _indexOfNumber(widget.current) ~/ columns
-            : -1;
-        if (_scrollToCurrentPending) {
-          _scrollToCurrentPending = false;
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            _scrollToCurrent(context, currentRow);
-          });
-        }
-        return GridView.builder(
-          controller: _gridController,
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 18),
-          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: columns,
-            mainAxisSpacing: 7,
-            crossAxisSpacing: 7,
-            childAspectRatio: 1.6,
+  /// 常驻面板：剧集信息、选集标题、季行、分集网格排成一列，整列一起滚
+  /// （网格是其中一段 sliver，仍按需构建）。
+  ///
+  /// 带 [PageStorageKey]：进出全屏面板会离开树，回来时接着原来的位置。
+  /// 内容一直滚到窗口底边，末尾垫出主屏幕指示条的高度。
+  Widget _buildDocked(bool sameSeason, String subtitle) {
+    final Widget? header = widget.header;
+    final String? hint = _bodyHint;
+    _gridBottomInset = widget.bottomInset;
+    return CustomScrollView(
+      key: const PageStorageKey<String>('player-info-panel'),
+      controller: _gridController,
+      slivers: <Widget>[
+        if (header != null) SliverToBoxAdapter(child: header),
+        SliverToBoxAdapter(
+          child: PlayerPanelHeader(title: '选集', subtitle: subtitle),
+        ),
+        if (_seasons.length > 1) SliverToBoxAdapter(child: _buildSeasonRow()),
+        if (hint != null)
+          SliverToBoxAdapter(child: _hint(hint))
+        else
+          SliverLayoutBuilder(
+            builder: (BuildContext context, SliverConstraints box) {
+              final int columns = _columnsFor(box.crossAxisExtent);
+              _gridWidth = box.crossAxisExtent;
+              _gridLeading = box.precedingScrollExtent;
+              _scheduleScrollToCurrent(columns, sameSeason);
+              return SliverPadding(
+                padding: _gridPadding,
+                sliver: SliverGrid.builder(
+                  gridDelegate: _gridDelegate(columns),
+                  itemCount: _episodes.length,
+                  itemBuilder: (BuildContext context, int index) =>
+                      _buildCell(context, index, sameSeason),
+                ),
+              );
+            },
           ),
-          itemCount: _episodes.length,
-          itemBuilder: (BuildContext context, int index) {
-            final EpisodeInfo episode = _episodes[index];
-            final bool selected =
-                sameSeason && episode.number == widget.current;
-            // 服务端禁止播放的分集不可选，避免点了才失败。
-            final bool enabled = episode.playable;
-            return Material(
-              color: !enabled
-                  ? Colors.white.withValues(alpha: 0.04)
-                  : selected
-                  ? AppTokens.immersiveAccent
-                  : Colors.white.withValues(alpha: 0.08),
-              borderRadius: BorderRadius.circular(7),
-              clipBehavior: Clip.antiAlias,
-              child: InkWell(
-                onTap: enabled
-                    ? () => Navigator.of(context).pop(
-                        _EpisodePick(
-                          seriesId: _seriesId,
-                          number: episode.number,
-                        ),
-                      )
-                    : null,
+        SliverToBoxAdapter(child: SizedBox(height: _gridBottomInset)),
+      ],
+    );
+  }
+
+  /// 季行：只切换下面列出哪一季的分集。
+  Widget _buildSeasonRow() {
+    return SizedBox(
+      height: 40,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+        itemCount: _seasons.length,
+        separatorBuilder: (BuildContext _, int _) =>
+            const SizedBox(width: 8),
+        itemBuilder: (BuildContext context, int index) {
+          final SeasonInfo season = _seasons[index];
+          final bool selected = season.seriesId == _seriesId;
+          return Material(
+            color: selected
+                ? AppTokens.immersiveAccent
+                : Colors.white.withValues(alpha: 0.08),
+            borderRadius: BorderRadius.circular(8),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              // 只切换列表，不换播放画面；选集后再一起切。
+              onTap: () => _selectSeason(season),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
                 child: Center(
                   child: Text(
-                    '${episode.number}',
+                    season.index > 0
+                        ? '第${season.index}季'
+                        : season.title,
                     style: TextStyle(
                       fontSize: 12.5,
                       height: 1.1,
-                      fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                      color: !enabled
-                          ? Colors.white.withValues(alpha: 0.30)
-                          : selected
+                      fontWeight: selected
+                          ? FontWeight.w700
+                          : FontWeight.w500,
+                      color: selected
                           ? Colors.white
                           : Colors.white.withValues(alpha: 0.78),
                     ),
                   ),
                 ),
               ),
-            );
-          },
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  /// 分集还列不出来时的说明；列得出来返回 null。
+  String? get _bodyHint => _loading
+      ? '正在加载分集…'
+      : _error ?? (_episodes.isEmpty ? '分集还在加载，请稍候…' : null);
+
+  static const EdgeInsets _gridPadding = EdgeInsets.fromLTRB(16, 0, 16, 18);
+
+  static SliverGridDelegate _gridDelegate(int columns) =>
+      SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: columns,
+        mainAxisSpacing: 7,
+        crossAxisSpacing: 7,
+        childAspectRatio: 1.6,
+      );
+
+  /// 需要定位时（弹层首次打开 / 换季拉回数据，常驻面板跟随当前集），等
+  /// 这一帧排完把当前集所在行滚到眼前，省得百集剧翻半天。
+  void _scheduleScrollToCurrent(int columns, bool sameSeason) {
+    if (!_scrollToCurrentPending) {
+      return;
+    }
+    _scrollToCurrentPending = false;
+    final int row = sameSeason && widget.current > 0
+        ? _indexOfNumber(widget.current) ~/ columns
+        : -1;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _scrollToCurrent(row);
+    });
+  }
+
+  Widget _buildBody(BuildContext context, bool sameSeason) {
+    final String? hint = _bodyHint;
+    if (hint != null) {
+      return _hint(hint);
+    }
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints box) {
+        final int columns = _columnsFor(box.maxWidth);
+        _gridWidth = box.maxWidth;
+        _gridLeading = 0;
+        _scheduleScrollToCurrent(columns, sameSeason);
+        return GridView.builder(
+          controller: _gridController,
+          padding: _gridPadding,
+          gridDelegate: _gridDelegate(columns),
+          itemCount: _episodes.length,
+          itemBuilder: (BuildContext context, int index) =>
+              _buildCell(context, index, sameSeason),
         );
       },
+    );
+  }
+
+  /// 一格分集。弹层的网格与常驻面板的整列共用。
+  Widget _buildCell(BuildContext context, int index, bool sameSeason) {
+    final EpisodeInfo episode = _episodes[index];
+    final bool selected =
+        sameSeason && episode.number == widget.current;
+    // 服务端禁止播放的分集不可选，避免点了才失败。
+    final bool enabled = episode.playable;
+    return Material(
+      color: !enabled
+          ? Colors.white.withValues(alpha: 0.04)
+          : selected
+          ? AppTokens.immersiveAccent
+          : Colors.white.withValues(alpha: 0.08),
+      borderRadius: BorderRadius.circular(7),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: enabled
+            ? () {
+                final _EpisodePick pick = _EpisodePick(
+                  seriesId: _seriesId,
+                  number: episode.number,
+                );
+                final ValueChanged<_EpisodePick>? onPicked =
+                    widget.onPicked;
+                if (onPicked != null) {
+                  onPicked(pick);
+                } else {
+                  Navigator.of(context).pop(pick);
+                }
+              }
+            : null,
+        child: Center(
+          child: Text(
+            '${episode.number}',
+            style: TextStyle(
+              fontSize: 12.5,
+              height: 1.1,
+              fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+              color: !enabled
+                  ? Colors.white.withValues(alpha: 0.30)
+                  : selected
+                  ? Colors.white
+                  : Colors.white.withValues(alpha: 0.78),
+            ),
+          ),
+        ),
+      ),
     );
   }
 

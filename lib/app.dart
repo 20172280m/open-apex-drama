@@ -5,6 +5,7 @@ import 'package:foldable/foldable.dart';
 
 import 'app_state/appearance.dart';
 import 'app_state/route_observer.dart';
+import 'player/orientation_policy.dart';
 import 'player/screen_rotation.dart';
 import 'screens/app_shell.dart';
 import 'theme/app_theme.dart';
@@ -39,9 +40,13 @@ class ApexApp extends StatelessWidget {
         // 旋转画面包在最外层（含 Navigator）：根导航器的弹层要一起转。
         // 折痕桥接同理必须在 builder 内：挂 MaterialApp 外面时框架自建的
         // MediaQuery 会按 view.displayFeatures 覆盖掉桥接发布的值。
+        // 方向锁策略也挂这里：播放页关掉后展开内屏，遗留的锁仍要放开。
+        // 它要读铰链状态，必须在折痕桥接之下。
         builder: (BuildContext context, Widget? child) => FoldableScope(
-          child: ScreenRotationScope(
-            child: FocusRingOverlay(child: child ?? const SizedBox.shrink()),
+          child: OrientationPolicyScope(
+            child: ScreenRotationScope(
+              child: FocusRingOverlay(child: child ?? const SizedBox.shrink()),
+            ),
           ),
         ),
         home: const AppShell(),

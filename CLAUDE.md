@@ -187,7 +187,13 @@ Android / Windows / macOS 默认展示入口（`player_screen` 顶栏 cast 按�
 
 - 颜色一律走 `lib/theme/app_colors.dart` 的语义令牌（`ThemeExtension`），用
   `context.colors` / `context.isDark` 取值，**不要写死颜色**。
-- `screens/app_shell.dart` 是壳：宽 ≥ 720 用左侧导航栏，否则底部导航；`IndexedStack` 保活五个主 Tab。
+- `screens/app_shell.dart` 是壳，三种导航形态：宽 ≥ 720 用左侧导航栏，否则底部导航；iPhone Duo 的
+  竖栏姿态（外屏、内屏横向）不看宽度，标签栏竖排进状态栏那一侧（`widgets/duo_tab_bar.dart`）。
+  `IndexedStack` 保活各主 Tab，三种形态互相切换不丢状态。
+- iPhone Duo 适配的公共层在 `widgets/duo_layout.dart`（姿态判定、竖栏让位、内容区扣安全区）与
+  `widgets/duo_fold.dart`（半折时双栏对齐折痕），依据 Apple HIG「Designing for iPhone Duo」。新页面
+  按内容区宽度排版、用 `AdaptivePage` 包页面主体，**不要按机型或方向分支，也不要写死屏幕尺寸**；
+  同一功能在外屏、内屏、半折各姿态下都要能用。iOS 包必须用 iOS 27.1+ SDK 构建，CI 会校验。
 - 文案中文，标识符英文；平台在文字与注释中统称「水果」，不直接点名。
 - 下载（`services/download/`、`providers/download_providers.dart`）已接入真实能力，会员页仍是 UI 壳 /
   Mock 展示。成品落在 `<root>/ApexDrama/downloads/<seriesId>/<episodeId>.mp4`，两个 ID 都来自
