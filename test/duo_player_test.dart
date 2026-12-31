@@ -673,7 +673,7 @@ void main() {
     });
   });
 
-  testWidgets('普通 iPhone 横屏：操作栏留在画面右侧，位置与原来一样', (WidgetTester tester) async {
+  testWidgets('普通 iPhone 横屏：操作栏卡片留在画面右侧，位置与原来一样', (WidgetTester tester) async {
     await pumpPlayer(tester, const Size(874, 402), strip: false);
     const FakeViewPadding notch = FakeViewPadding(left: 177, right: 177);
     tester.view.padding = notch;
@@ -681,7 +681,15 @@ void main() {
     await tester.pump();
     expect(find.byType(PlayerStripRail), findsNothing);
     // 两侧对称的安全区不是竖栏姿态：只有 iPhone Duo 才让开，这里不动。
-    expect(tester.getRect(find.byType(PlayerActionRail)).right, 874 - 10);
+    // 卡片外缘仍贴 right: 10；内层按钮列右缘另含卡片内边距 9（描边不占布局）。
+    final Rect cardRect = tester.getRect(
+      find.ancestor(
+        of: find.byType(PlayerActionRail),
+        matching: find.byType(BackdropFilter),
+      ),
+    );
+    expect(cardRect.right, closeTo(874 - 10, 0.5));
+    expect(tester.getRect(find.byType(PlayerActionRail)).right, closeTo(874 - 19, 0.5));
     await close(tester);
   });
 

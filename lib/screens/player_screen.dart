@@ -5915,10 +5915,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     );
   }
 
-  /// 收藏 / 分享操作栏（竖屏与横屏全屏共用一份）。
+  /// 右侧操作栏。
   /// 收藏与详情页 / 追剧页共用同一 store，状态天然联动。
-  /// 手机端将高频的倍速 / 选集移到右侧，并隐藏分享；
-  /// 移动端右栏收成毛玻璃胶囊工具条（自动隐藏后随控制层一起淡出）。
+  /// 手机竖屏收成薄雾胶囊（弹幕 / 评论 / 设置 / 收藏）；宽屏非 Duo
+  /// （桌面三端、平板、手机横屏）收成柔焦薄雾圆角卡片，且不含分享；
+  /// Duo 按 HIG 保留分享，裸排交给竖栏或 [_controlsFrame] 摆放。
   ///
   /// [fitHeight]：高度不够时自己收拢（见 [PlayerActionRail.fitHeight]），
   /// 交给 [_controlsFrame] 摆在顶栏与底部控制列之间时用。
@@ -5927,15 +5928,53 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     Axis axis = Axis.vertical,
     bool fitHeight = false,
   }) {
+    final bool mistCard = !compact && !_isDuo;
     final Widget rail = PlayerActionRail(
       items: _railItems(compact: compact),
       axis: axis,
       fitHeight: fitHeight,
-      // 常显时栏体长期在屏，图标略缩小减少遮挡（issue #161 后续）。
-      iconSize: _portraitAlwaysVisible ? 23 : 27,
+      // 常显时栏体长期在屏，图标略缩小减少遮挡（issue #161 后续）；
+      // 宽屏柔焦卡片内用 25pt（Stash #215 确认原型 B）。
+      iconSize: _portraitAlwaysVisible ? 23 : mistCard ? 25 : 27,
     );
+    if (mistCard) {
+      // 方案 B 柔焦薄雾卡片：blur 14 + 深底 44% + 圆角 26 + 16% 白描边；
+      // 阴影放在 ClipRRect 外层，避免外阴影被圆角裁掉。
+      return Container(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(26),
+          boxShadow: const <BoxShadow>[
+            BoxShadow(
+              color: Color(0x47000000),
+              blurRadius: 28,
+              offset: Offset(0, 8),
+            ),
+          ],
+        ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(26),
+          child: BackdropFilter(
+            filter: ui.ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: const Color(0x7018181E),
+                borderRadius: BorderRadius.circular(26),
+                border: Border.all(color: const Color(0x29FFFFFF)),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 9,
+                  vertical: 12,
+                ),
+                child: rail,
+              ),
+            ),
+          ),
+        ),
+      );
+    }
     // 竖屏胶囊容器：半透明深底 + 细描边，让按钮组在画面上是一个
-    // 悬浮工具条而不是散落的大字按钮；横屏（compact=false）保持原样。
+    // 悬浮工具条而不是散落的大字按钮。
     if (!compact) {
       return rail;
     }
@@ -5954,8 +5993,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   /// 操作栏的条目，靠前的优先保留（见 [PlayerStripRail]）。
   ///
-  /// [compact]（手机竖屏）：倍速已上移顶栏；选集改由底部选集条承担（带集数
-  /// 信息、更靠拇指），只保留弹幕 / 设置 / 收藏。
+  /// [compact]（手机竖屏）：只保留弹幕 / 评论 / 设置 / 收藏。
+  /// 宽屏非 Duo（桌面三端、平板、手机横屏）：弹幕 / 弹幕设置 / 评论 / 收藏，
+  /// 不含分享（分享仍可从详情页进入），卡片内间距统一 15（Stash #215 原型 B）。
   ///
   /// iPhone Duo 上各姿态同一组、同一顺序（HIG：功能不随姿态增减，控件
   /// 相对位置不变）：设置一律开「播放设置」（弹幕设置在它里面），分享
@@ -5990,16 +6030,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           icon: Icons.tune_rounded,
           label: '弹幕设置',
           onTap: () => showDanmakuSettings(context),
-          gapBefore: 10,
+          gapBefore: 15,
         ),
       PlayerRailItem(
         icon: favorited ? Icons.star_rounded : Icons.star_border_rounded,
         label: favorited ? '已收藏' : '收藏',
         onTap: _toggleFavorite,
         iconColor: favorited ? const Color(0xFFFFC94D) : null,
-        gapBefore: compact || duo ? 18 : 16,
+        gapBefore: compact || duo ? 18 : 15,
       ),
-      if (!compact || duo)
+      if (duo)
         PlayerRailItem(
           icon: Icons.forward_rounded,
           label: '分享',
@@ -6029,7 +6069,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             ? 18
             : compact
             ? 10
-            : 16,
+            : 15,
       ),
     );
     return items;
@@ -7040,8 +7080,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                             top: 0,
                             bottom: 0,
                             child: Center(
-                              // 桌面端即使窗口偏窄也保持原操作栏
-                              // （收藏 / 分享），不换成手机版布局。
+                              // 桌面端即使窗口偏窄也保持宽屏操作栏
+                              // （弹幕 / 弹幕设置 / 评论 / 收藏卡片），
+                              // 不换成手机竖屏版布局。
                               child: _buildActionRail(
                                 compact: compactControls,
                               ),

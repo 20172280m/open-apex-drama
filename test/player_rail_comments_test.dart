@@ -61,21 +61,54 @@ void main() {
       '${item.label} ${item.gapBefore.toInt()}',
   ];
 
-  testWidgets('手机竖屏：弹幕 / 评论 / 设置 / 收藏', (WidgetTester tester) async {
+  testWidgets('手机竖屏：弹幕 / 评论 / 设置 / 收藏，保持原薄雾胶囊不叠模糊层', (
+    WidgetTester tester,
+  ) async {
     await pumpPlayer(tester, const Size(400, 800));
     expect(rail(tester), <String>['弹幕开 0', '评论 10', '设置 10', '收藏 18']);
+    expect(find.text('分享'), findsNothing);
+    expect(
+      find.ancestor(
+        of: find.byType(PlayerActionRail),
+        matching: find.byType(BackdropFilter),
+      ),
+      findsNothing,
+    );
     await close(tester);
   });
 
-  testWidgets('宽屏：弹幕 / 弹幕设置 / 评论 / 收藏 / 分享', (WidgetTester tester) async {
+  testWidgets('宽屏非 Duo：弹幕 / 弹幕设置 / 评论 / 收藏 收进柔焦薄雾卡片，去掉分享', (
+    WidgetTester tester,
+  ) async {
     await pumpPlayer(tester, const Size(1280, 720));
     expect(rail(tester), <String>[
       '弹幕开 0',
-      '弹幕设置 10',
-      '评论 16',
-      '收藏 16',
-      '分享 20',
+      '弹幕设置 15',
+      '评论 15',
+      '收藏 15',
     ]);
+    expect(find.text('分享'), findsNothing);
+    expect(
+      find.ancestor(
+        of: find.byType(PlayerActionRail),
+        matching: find.byType(BackdropFilter),
+      ),
+      findsOneWidget,
+    );
+    await close(tester);
+  });
+
+  testWidgets('手机横屏全屏（宽屏非 Duo）同样去掉分享并套柔焦卡片', (
+    WidgetTester tester,
+  ) async {
+    await pumpPlayer(tester, const Size(800, 400));
+    expect(rail(tester), <String>[
+      '弹幕开 0',
+      '弹幕设置 15',
+      '评论 15',
+      '收藏 15',
+    ]);
+    expect(find.text('分享'), findsNothing);
     await close(tester);
   });
 
