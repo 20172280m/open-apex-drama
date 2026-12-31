@@ -1915,8 +1915,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _maybeSchedulePreRoll(player, position);
     });
     _bufferingSub = player.stream.buffering.listen((bool buffering) {
-      if (buffering && !_handoffCommitting && !_preRollIgnited) {
-        _preRollScheduler.cancel();
+      if (buffering) {
+        if (!_handoffCommitting && !_preRollIgnited) {
+          _preRollScheduler.cancel();
+          _resetSilenceOnPreload();
+        }
+      } else {
+        _maybeArmPreloadAudioSilence(player, player.state.position);
       }
     });
     // 弹幕层与播放状态同步：暂停即冻结，恢复后按真实进度继续。
@@ -3362,6 +3367,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           _miniPlayer = true;
           _miniPointerOutside = false;
         });
+        // 同步宽高比等待期间若有 position 推送重启了预加载，置态后兜底清理。
+        _disposePreloadPool();
       }
       await _miniPlayerChannel.invokeMethod<void>(
         entering ? 'enter' : 'exit',
@@ -4371,6 +4378,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _swipeToken++;
     _swipeController.stop();
     if (!_landscapeAdjustActive) {
+      _cancelSeamlessHandoff(disposePreloadIfIgnited: true);
       _adjustDragging = false;
       return;
     }
@@ -5049,8 +5057,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
     _preloading = true;
     final int generation = _preloadGeneration;
-    bool superseded() => !mounted || generation != _preloadGeneration ||
-        !_seamlessPreloadEnabled || _episode != next - 1;
+    bool superseded() =>
+        !mounted ||
+        generation != _preloadGeneration ||
+        !_seamlessPreloadEnabled ||
+        _miniPlayer ||
+        _cast != null ||
+        _switchingQuality ||
+        _episode != next - 1;
     Player? player;
     PlayerProbe? probe;
     PreloadSuperResolutionState? preappliedSr;
@@ -5317,6 +5331,19 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           if (superseded()) {
             return;
           }
+          if (!warmed && player.state.position > kDesktopWarmupZeroTolerance) {
+            try {
+              await fastPause(player);
+              await fastSeek(player, Duration.zero);
+              await Future<void>.delayed(const Duration(milliseconds: 120));
+            } catch (_) {}
+            if (superseded()) {
+              return;
+            }
+            if (player.state.position > kDesktopWarmupZeroTolerance) {
+              throw StateError('预加载预热回零失败');
+            }
+          }
           silenceActive = warmed && keepSilenceNow;
         } else {
           try {
@@ -5490,6 +5517,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         !_miniPlayer &&
         !_scrubbing &&
         !_holdSpeedActive &&
+        _swipeDirection == 0 &&
+        _swipeDy == 0 &&
+        !_swipeController.isAnimating &&
         _cast == null &&
         player.state.playing &&
         !player.state.buffering &&
@@ -5516,6 +5546,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _miniPlayer ||
         _scrubbing ||
         _holdSpeedActive ||
+        _swipeDirection != 0 ||
+        _swipeDy != 0 ||
+        _swipeController.isAnimating ||
         _cast != null ||
         !_playing) {
       return;
@@ -5828,6 +5861,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _lastFrame = null;
     _freezeFrame?.dispose();
     _freezeFrame = null;
+    if (_swipeDirection != 0 || _swipeDy != 0 || _swipeController.isAnimating) {
+      ++_swipeToken;
+      _swipeController.stop();
+    }
     setState(() {
       _mainVideoKey = promotedKey;
       _player = nextPlayer;
@@ -5844,8 +5881,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _openedEpisode = nextEpisode;
       _autoAdvanceTransition = false;
       _playing = true;
+      _swipeDy = 0;
+      _swipeDirection = 0;
     });
+    _switchKeepsControlsHidden = false;
+    _pendingControlsReveal?.cancel();
+    _pendingControlsReveal = null;
     _hideControlsNow();
+    if (_controlsLocked) {
+      _scheduleUnlockHide();
+    }
     if (hadSilence) {
       _scheduleMainSilenceReset(nextPlayer);
     }
@@ -5892,6 +5937,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         },
       );
     }
+    final Future<void>? oldSrPending =
+        recycleOld && _superResolutionSupported
+            ? _srRuntime.waitPendingTasks()
+            : null;
     _attachSuperResolution(
       nextPlayer,
       nextController,
@@ -5928,6 +5977,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         audioSilenceActive: oldHadSilence,
         stopDelay: const Duration(milliseconds: 200),
         staleHead: staleHead,
+        pendingCleanup: oldSrPending,
       );
     } else if (oldPlayer != null) {
       Future<void>.delayed(const Duration(milliseconds: 300), () async {

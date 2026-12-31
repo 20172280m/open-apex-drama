@@ -329,20 +329,25 @@ Future<bool> warmUpDesktopPreloadPlayer({
       advanced.complete(ok);
     }
 
-    advSub = player.stream.position.listen((Duration pos) {
-      if (isCancelled()) {
-        finishAdvance(false);
-      } else if (pos >= goal) {
+    final bool didAdvance;
+    try {
+      advSub = player.stream.position.listen((Duration pos) {
+        if (isCancelled()) {
+          finishAdvance(false);
+        } else if (pos >= goal) {
+          finishAdvance(true);
+        }
+      });
+      advTimer = Timer(stepTimeout, () => finishAdvance(false));
+
+      await fastPlay(player);
+      if (player.state.position >= goal) {
         finishAdvance(true);
       }
-    });
-    advTimer = Timer(stepTimeout, () => finishAdvance(false));
-
-    await fastPlay(player);
-    if (player.state.position >= goal) {
-      finishAdvance(true);
+      didAdvance = await advanced.future;
+    } finally {
+      finishAdvance(false);
     }
-    final bool didAdvance = await advanced.future;
     if (isCancelled()) {
       await abortSilently();
       return false;
@@ -389,11 +394,15 @@ Future<bool> warmUpDesktopPreloadPlayer({
         }
       }
 
-      posSub = player.stream.position.listen((_) => check());
-      bufSub = player.stream.buffering.listen((_) => check());
-      settleTimer = Timer(stepTimeout, () => finishSettle(false));
-      check();
-      await settled.future;
+      try {
+        posSub = player.stream.position.listen((_) => check());
+        bufSub = player.stream.buffering.listen((_) => check());
+        settleTimer = Timer(stepTimeout, () => finishSettle(false));
+        check();
+        await settled.future;
+      } finally {
+        finishSettle(false);
+      }
     }
 
     if (isCancelled()) {

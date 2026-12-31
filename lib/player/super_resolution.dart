@@ -1234,6 +1234,14 @@ class SuperResolutionRuntime {
     } catch (_) {}
   }
 
+  /// 等待当前主串行队列中已排队的超分任务（如旧主播放器的 `_scheduleFallback`
+  /// 或 `_cleanMpv`）落完，供 Ping-Pong 复用池在把旧主播放器开放复用前排空，
+  /// 避免迟到的旧清理与下一集 `prewarmPreloadPlayer` 并发竞态。
+  Future<void> waitPendingTasks() {
+    final Future<void> snapshot = _queue;
+    return snapshot.catchError((Object _) {});
+  }
+
   Future<void> _cleanupFailedPreloadState({
     required SuperResolutionMpvBridge bridge,
     required VideoController? controller,

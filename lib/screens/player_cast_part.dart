@@ -44,8 +44,8 @@ extension _PlayerScreenCast on _PlayerScreenState {
           _srRuntime.isPausedForBackgroundCompile(player);
       _castLocalWasPlaying =
           (player?.state.playing ?? false) || pausedForCompile;
-      // 预加载的下一集在投屏期间用不上，留着还会被切集快路径提升成主画面。
-      _disposePreload();
+      // 预加载的下一集与常驻待机槽在投屏期间用不上，留着还会被切集快路径提升成主画面。
+      _disposePreloadPool();
       _clearPrefetch();
     }
     // 先取消后台编译并暂停本地播放，避免手机 / 电脑和电视同时出声，
@@ -62,6 +62,7 @@ extension _PlayerScreenCast on _PlayerScreenState {
       return;
     }
     _cast = controller;
+    _disposePreloadPool();
     _rebuildForCast();
     final CastQueue queue = CastQueue(
       episodeCount: _episodeCount > 0 ? _episodeCount : _episode,

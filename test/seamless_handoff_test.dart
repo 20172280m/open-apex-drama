@@ -724,6 +724,39 @@ void main() {
       );
       await player.dispose();
     });
+
+    testWidgets('warmUpDesktopPreloadPlayer 在 fastPlay 抛错时立即释放定时器与监听并复位 audio-stream-silence', (
+      WidgetTester tester,
+    ) async {
+      final _ThrowingPlayFakePlatformPlayer fake =
+          _ThrowingPlayFakePlatformPlayer();
+      final Player player = Player(platformPlayer: fake);
+      await player.open(Media('https://example.com/ep2.mp4'), play: false);
+      final List<(String, String)> props = <(String, String)>[];
+
+      final bool warmed = await warmUpDesktopPreloadPlayer(
+        player: player,
+        isCancelled: () => false,
+        stepTimeout: const Duration(seconds: 5),
+        setProperty: (Player _, String key, String value) async {
+          props.add((key, value));
+        },
+      );
+      await tester.pump();
+
+      expect(warmed, isFalse);
+      expect(
+        fake.hasPositionListener,
+        isFalse,
+        reason: 'fastPlay 抛错后必须立刻取消 position 订阅，不得等到超时',
+      );
+      expect(
+        props.where(((String, String) p) => p.$1 == 'audio-stream-silence').last,
+        ('audio-stream-silence', 'no'),
+        reason: 'fastPlay 抛错后必须复位 audio-stream-silence',
+      );
+      await player.dispose();
+    });
   });
 
   group('fast* 无锁辅助指令', () {
@@ -1889,6 +1922,105 @@ void main() {
         await preloadPlayer.dispose();
       });
     });
+
+    test('waitPendingTasks 排空旧主播放器在途 _scheduleFallback 后再复用槽位，避免抹掉新集超分', () async {
+      await runWindows(() async {
+        final _TestBridge oldBridge = _TestBridge();
+        final _TestBridge newBridge = _TestBridge();
+        final _LogFakePlatformPlayer oldFake = _LogFakePlatformPlayer();
+        final FakePlatformPlayer newFake = FakePlatformPlayer();
+        final Player oldPlayer = Player(platformPlayer: oldFake);
+        final Player newPlayer = Player(platformPlayer: newFake);
+        final Completer<void> markerGate = Completer<void>();
+
+        final SuperResolutionRuntime runtime = SuperResolutionRuntime(
+          bridgeFactory: (Player p) =>
+              identical(p, oldPlayer) ? oldBridge : newBridge,
+          shaderPreparer: (_) async => r'C:\shaders',
+          shaderCacheDirProvider: () async => 'C:/cache',
+          shaderCacheWarmMarkerRemover: (
+            String cacheDir,
+            SuperResolutionMode mode,
+            SuperResolutionTier tier,
+            List<String> names,
+            String dir, {
+            int? width,
+            int? height,
+            String? hwdec,
+          }) async {
+            if (!markerGate.isCompleted) {
+              await markerGate.future;
+            }
+          },
+          textureSizeSetter: (_, _, _) async {},
+          precompileBackend: _UnusedPrecompileBackend(),
+        );
+
+        oldFake.emitVideoSize(1280, 720);
+        runtime.attachPlayer(
+          oldPlayer,
+          null,
+          mode: SuperResolutionMode.anime4k,
+          tier: SuperResolutionTier.performance,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        final PreloadSuperResolutionState? preapplied = await runtime
+            .prewarmPreloadPlayer(
+              player: newPlayer,
+              videoController: null,
+              mode: SuperResolutionMode.anime4k,
+              tier: SuperResolutionTier.performance,
+            );
+        expect(preapplied, isNotNull);
+
+        // 旧主播放器触发运行期错误，清理卡在删缓存标记阶段。
+        oldFake.emitLog(
+          prefix: 'vo/gpu',
+          level: 'error',
+          text: 'D3DCompile failed for user_shader',
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+
+        // 切集提升前快照旧主队列，随后热接管新主播放器。
+        bool drained = false;
+        final Future<void> oldPending = runtime
+            .waitPendingTasks()
+            .then((_) => drained = true);
+        runtime.attachPlayer(
+          newPlayer,
+          null,
+          mode: SuperResolutionMode.anime4k,
+          tier: SuperResolutionTier.performance,
+          expectPlaying: true,
+          allowAutoPause: false,
+          preapplied: preapplied,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 15));
+        expect(drained, isFalse, reason: '旧主清理未完成前待机槽不得提前放行复用');
+
+        // 放行旧清理并排空后再复用 oldPlayer 预挂载下一集，新着色器不会被旧任务清空。
+        markerGate.complete();
+        await oldPending;
+        expect(drained, isTrue);
+        expect(oldBridge.props['glsl-shaders'], isEmpty);
+
+        final PreloadSuperResolutionState? reusedSr = await runtime
+            .prewarmPreloadPlayer(
+              player: oldPlayer,
+              videoController: null,
+              mode: SuperResolutionMode.anime4k,
+              tier: SuperResolutionTier.performance,
+            );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(reusedSr, isNotNull);
+        expect(oldBridge.props['glsl-shaders'], contains('Anime4K'));
+
+        runtime.dispose();
+        await oldPlayer.dispose();
+        await newPlayer.dispose();
+      });
+    });
   });
 }
 
@@ -1930,5 +2062,14 @@ class _LogFakePlatformPlayer extends FakePlatformPlayer {
     if (!logController.isClosed) {
       logController.add(PlayerLog(prefix: prefix, level: level, text: text));
     }
+  }
+}
+
+class _ThrowingPlayFakePlatformPlayer extends FakePlatformPlayer {
+  bool get hasPositionListener => positionController.hasListener;
+
+  @override
+  Future<void> play() async {
+    throw StateError('play failed');
   }
 }
