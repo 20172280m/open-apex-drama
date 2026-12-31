@@ -560,9 +560,8 @@ class _HeroCarousel extends StatelessWidget {
   /// 分栏时由外层定高（与右栏对齐）；为空按自身宽度算。
   final double? height;
 
-  /// 移动端维持 1.30 竖版比例；桌面同比例但限高 380：更宽的窗口不再线性
-  /// 撑高（1.30 在 900+ 宽会撑出 700px）。iPhone Duo 另外不超过窗高的
-  /// 55%：横向窗口矮，首屏才露得出推荐列表。
+  /// 维持 1.30 竖版比例但限高 380：更宽的窗口不再线性撑高（1.30 在 900+
+  /// 宽会撑出 700px）。iPhone Duo 横向窗口矮，再限到窗高的 55%，首屏才露得出推荐列表。
   static double heightFor(BuildContext context, double width) {
     final double natural = width / 1.30;
     if (_HomeScreenState._isDesktop) {
@@ -570,7 +569,7 @@ class _HeroCarousel extends StatelessWidget {
     }
     return isIPhoneDuo(context)
         ? math.min(natural, MediaQuery.sizeOf(context).height * 0.55)
-        : natural;
+        : math.min(natural, 380);
   }
 
   @override
