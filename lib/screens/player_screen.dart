@@ -260,6 +260,32 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   StreamSubscription<bool>? _playingSub;
   StreamSubscription<PlayerLog>? _logSub;
 
+  /// CENC seek 兜底：fatal 日志合并后，从已知进度重新开流。
+  ///
+  /// 不重建单条外挂音轨：FFmpeg 对带初始 moov 的 CENC 分片 seek 后
+  /// 加密索引会错位，重建音轨仍会命中同一缺陷，而且新音轨从 0 追到
+  /// 当前进度会先无声再变速。整路重新 open 再 seek 到目标位置可同时
+  /// 恢复主视频与外挂音轨，并保持音画同点起播。
+  static const Duration _cencRecoverDebounce = Duration(milliseconds: 120);
+  static const Duration _cencRecoverWindow = Duration(seconds: 10);
+  static const Duration _cencRecoverEndMargin = Duration(seconds: 3);
+  static const Duration _cencRecoverSamePosition = Duration(seconds: 1);
+  static const Duration _cencSeekTargetTolerance = Duration(seconds: 2);
+  static const Duration _cencSeekTargetTimeout = Duration(seconds: 4);
+  Timer? _cencRecoverTimer;
+  int _cencRecoverGeneration = 0;
+  bool _cencRecoverInFlight = false;
+  bool _cencPlayIntent = true;
+  bool _cencRecoverBlocked = false;
+  bool _cencBlockedNotified = false;
+  DateTime? _lastDemuxerFatalAt;
+  Duration _lastKnownPosition = Duration.zero;
+  Duration? _pendingSeekTarget;
+  DateTime? _pendingSeekTargetAt;
+  DateTime? _lastCencRecoverAt;
+  Duration? _lastCencRecoverPosition;
+  int? _lastCencRecoverEpisode;
+
   /// 复用预取地址开流时的一次性错误监听：地址过期时丢弃缓存重试一次。
   StreamSubscription<String>? _cachedOpenErrorSub;
 
@@ -1650,6 +1676,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _probe = bundle.probe;
     _openedSeriesId = null;
     _openedEpisode = null;
+    _clearCencRecoverGuard();
+    _lastKnownPosition = Duration.zero;
+    _pendingSeekTarget = null;
+    _pendingSeekTargetAt = null;
     _listenCompleted(player);
     _observeProgress(player);
     _listenPlayerLog(player);
@@ -1711,12 +1741,200 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 音轨/解码诊断：mpv 的报错只在日志里，静默失败时表现为「有画面没声音」。
   void _listenPlayerLog(Player player) {
     unawaited(_logSub?.cancel());
+    _resetCencRecoverState();
     _logSub = player.stream.log.listen((PlayerLog event) {
-      if (event.level.contains('error')) {
+      if (!identical(player, _player)) return;
+      final bool isError =
+          event.level.contains('error') || event.level.contains('fatal');
+      if (isError) {
         debugPrint('[player-audio][${event.level}] ${event.text}');
         _maybeFallbackDecode(event.text);
+        if (isCencDemuxerFatalError(event.text) ||
+            isCencEncryptionInfoError(event.text)) {
+          if (_cencRecoverInFlight) return;
+          if (!_loading && !_switchingQuality) {
+            _cencPlayIntent = player.state.playing;
+          }
+          _lastDemuxerFatalAt = widget.environment.now();
+          _rememberCencPosition(player);
+          _scheduleCencRecover(player);
+        }
       }
     });
+  }
+
+  void _resetCencRecoverState() {
+    _cencRecoverGeneration++;
+    _cencRecoverTimer?.cancel();
+    _cencRecoverTimer = null;
+    _cencRecoverInFlight = false;
+    _cencPlayIntent = true;
+    _cencRecoverBlocked = false;
+    _cencBlockedNotified = false;
+    _lastDemuxerFatalAt = null;
+  }
+
+  void _clearCencRecoverGuard() {
+    _lastCencRecoverAt = null;
+    _lastCencRecoverPosition = null;
+    _lastCencRecoverEpisode = null;
+    _cencRecoverBlocked = false;
+    _cencBlockedNotified = false;
+  }
+
+  void _notifyCencRecoverBlocked() {
+    if (_cencBlockedNotified) return;
+    _cencBlockedNotified = true;
+    _showPlayerSnackBar('该位置连续异常，请拖动进度条重试');
+  }
+
+  void _retryCencAfterGuard(Player player) {
+    if (!_canRecoverCenc(player)) {
+      player.playOrPause();
+      return;
+    }
+    final Duration position = _cencResumePosition(player);
+    final Duration total = player.state.duration;
+    if (total > Duration.zero && position >= total - _cencRecoverEndMargin) {
+      player.playOrPause();
+      return;
+    }
+    _cencPlayIntent = true;
+    _clearCencRecoverGuard();
+    _startCencRecover(position, widget.environment.now(), playWhenReady: true);
+  }
+
+  void _noteCencObservedPosition(Duration position) {
+    if (_loading || _switchingQuality) return;
+    final Duration? target = _pendingSeekTarget;
+    if (target != null) {
+      final DateTime? targetAt = _pendingSeekTargetAt;
+      final bool expired = targetAt != null &&
+          widget.environment.now().difference(targetAt) >=
+              _cencSeekTargetTimeout;
+      if (!expired &&
+          (position - target).abs() > _cencSeekTargetTolerance) {
+        return; // 忽略 seek 前的旧进度事件；超时后接受实际落点
+      }
+      _pendingSeekTarget = null;
+      _pendingSeekTargetAt = null;
+    }
+    _lastKnownPosition = position;
+  }
+
+  void _rememberCencPosition(Player player) {
+    if (!identical(player, _player)) return;
+    if (_loading || _switchingQuality || _pendingSeekTarget != null) return;
+    final Duration current = player.state.position;
+    if (current > Duration.zero) {
+      _lastKnownPosition = current;
+    }
+  }
+
+  Duration _cencResumePosition(Player player) {
+    _rememberCencPosition(player);
+    return _lastKnownPosition;
+  }
+
+  /// 只在当前播放器已打开当前集、且本集有独立音轨时重新开流；
+  /// 用 `_openedEpisode` 代替 `_loading`，避免续播/切档 seek 期间的报错被丢掉。
+  bool _canRecoverCenc(Player player) {
+    if (!mounted || _disposing || _cast != null || _error != null) {
+      return false;
+    }
+    if (!identical(player, _player) || _openedEpisode != _episode) {
+      return false;
+    }
+    final PlaybackBundle? bundle = _bundle;
+    return bundle != null && bundle.hasAudioTrack;
+  }
+
+  bool _shouldRecoverCencAt(Duration position, DateTime now) {
+    final DateTime? lastAt = _lastCencRecoverAt;
+    final Duration? lastPosition = _lastCencRecoverPosition;
+    if (_lastCencRecoverEpisode == _episode &&
+        lastAt != null &&
+        lastPosition != null &&
+        (position - lastPosition).abs() <= _cencRecoverSamePosition &&
+        now.difference(lastAt) < _cencRecoverWindow) {
+      return false; // 同一位置短时间反复失败，不再循环重开
+    }
+    return true;
+  }
+
+  void _scheduleCencRecover(Player player) {
+    if (!_canRecoverCenc(player) || _cencRecoverInFlight) return;
+    if (_cencRecoverTimer != null) return;
+    final int generation = _cencRecoverGeneration;
+    _cencRecoverTimer = Timer(_cencRecoverDebounce, () {
+      _cencRecoverTimer = null;
+      if (generation != _cencRecoverGeneration) return;
+      if (_loading || _switchingQuality) {
+        _scheduleCencRecover(player);
+        return;
+      }
+      _performCencRecover(player);
+    });
+  }
+
+  void _performCencRecover(Player player) {
+    if (!_canRecoverCenc(player) || _cencRecoverInFlight) return;
+    final Duration position = _cencResumePosition(player);
+    final Duration total = player.state.duration;
+    if (total > Duration.zero && position >= total - _cencRecoverEndMargin) {
+      return; // 接近片尾，按自然播完处理
+    }
+    final DateTime now = widget.environment.now();
+    if (!_shouldRecoverCencAt(position, now)) {
+      _notifyCencRecoverBlocked();
+      return;
+    }
+    _startCencRecover(
+      position,
+      now,
+      playWhenReady: _cencPlayIntent,
+    );
+  }
+
+  void _startCencRecover(
+    Duration position,
+    DateTime now, {
+    bool fromCompleted = false,
+    bool playWhenReady = true,
+  }) {
+    final PlaybackBundle? bundle = _bundle;
+    final StreamInfo? stream = _currentStream;
+    if (bundle == null || stream == null) return;
+    _lastCencRecoverEpisode = _episode;
+    _lastCencRecoverPosition = position;
+    _lastCencRecoverAt = now;
+    _lastDemuxerFatalAt = null;
+    _cencRecoverBlocked = false;
+    _cencBlockedNotified = false;
+    _cencRecoverGeneration++;
+    _cencRecoverTimer?.cancel();
+    _cencRecoverTimer = null;
+    _cencRecoverInFlight = true;
+    debugPrint(
+      fromCompleted
+          ? '[player] CENC seek 异常导致主视频流提前结束，从 ${position.inSeconds}s 重新开流'
+          : '[player] CENC seek 异常，从 ${position.inSeconds}s 重新开流',
+    );
+    _probe?.note('player_recovery', <String, Object>{
+      'action': 'cenc_reopen',
+      'episode': _resolvedEpisodeId,
+    });
+    unawaited(
+      _boot(
+        stream: stream,
+        resumeFrom: position,
+        playWhenReady: playWhenReady,
+        directRetryBundle: bundle,
+        fromCencRecovery: true,
+      ).whenComplete(() {
+        _cencRecoverInFlight = false;
+      }),
+    );
   }
 
   /// mediacodec_embed 硬解起不来时退回软解码。
@@ -1897,6 +2115,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _playingSub?.cancel();
     _logSub?.cancel();
     _logSub = null;
+    _resetCencRecoverState();
     _cachedOpenErrorSub?.cancel();
     _videoParamsSub?.cancel();
     _danmakuPlaying.dispose();
@@ -1922,9 +2141,43 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _completedSub = player.stream.completed.listen((bool done) {
       // 开流中 / 切档中不重复响应，避免 completed 连发时连跳两集。
       if (done && mounted && !_loading && !_switchingQuality) {
+        if (_maybeRecoverFromCencCompletion(player)) return;
         _onStreamCompleted();
       }
     });
+  }
+
+  /// CENC seek 异常会让主视频 demuxer 提前 EOF，mpv 发出 completed；
+  /// 这不是自然播完，不能按片尾连播/暂停处理，要从最后进度重新开流。
+  bool _maybeRecoverFromCencCompletion(Player player) {
+    if (_switchingQuality || !_canRecoverCenc(player)) {
+      return false;
+    }
+    final DateTime now = widget.environment.now();
+    final DateTime? fatalAt = _lastDemuxerFatalAt;
+    if (fatalAt == null || now.difference(fatalAt) > _cencRecoverWindow) {
+      return false;
+    }
+    final Duration resume = _cencResumePosition(player);
+    final Duration total = player.state.duration;
+    if (total > Duration.zero && resume >= total - _cencRecoverEndMargin) {
+      return false; // 接近片尾，按自然播完处理
+    }
+    if (_cencRecoverInFlight) {
+      return true;
+    }
+    if (!_shouldRecoverCencAt(resume, now)) {
+      _cencRecoverBlocked = true;
+      _notifyCencRecoverBlocked();
+      return true; // 确认是 CENC/fatal 导致的提前 EOF，不能按自然播完处理
+    }
+    _startCencRecover(
+      resume,
+      now,
+      fromCompleted: true,
+      playWhenReady: _cencPlayIntent,
+    );
+    return true;
   }
 
   /// 监听 position 流做节流写入（每 5 秒一次），并捕获暂停节点。
@@ -1935,7 +2188,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _playingSub?.cancel();
     _danmakuClock.value = player.state.position;
     _positionSub = player.stream.position.listen((Duration position) {
+      if (!identical(player, _player)) return;
       _danmakuClock.value = position;
+      if (position > Duration.zero || _pendingSeekTarget == Duration.zero) {
+        _noteCencObservedPosition(position);
+      }
       _maybeClearRecoveredError(player, position);
       _persistProgress();
       _maybeCaptureLastFrame(position);
@@ -2103,10 +2360,19 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     bool androidAutoAdvance = false,
     PlaybackBundle? directRetryBundle,
     String? forcedUrl,
+    bool fromCencRecovery = false,
   }) async {
     final Player? player = _player;
     if (player == null) {
       return;
+    }
+    _lastKnownPosition = resumeFrom;
+    _pendingSeekTarget = resumeFrom > Duration.zero ? resumeFrom : null;
+    _pendingSeekTargetAt = resumeFrom > Duration.zero
+        ? widget.environment.now()
+        : null;
+    if (!fromCencRecovery) {
+      _clearCencRecoverGuard();
     }
     final bool reusingPlayer = _openedEpisode != null;
     if (_superResolutionSupported && reusingPlayer) {
@@ -2142,7 +2408,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     try {
       final PlaybackRepository repo = ref.read(playbackRepositoryProvider);
       List<EpisodeInfo> episodes;
-      if (androidAutoAdvance && _episodeByNumber(_episode)?.playable == true) {
+      if (fromCencRecovery && _episodes.isNotEmpty) {
+        episodes = _episodes;
+      } else if (androidAutoAdvance && _episodeByNumber(_episode)?.playable == true) {
         episodes = _episodes;
       } else {
         try {
@@ -2215,6 +2483,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         return; // 页面已退出或已被更新的启动取代：不再 open，避免覆盖现场。
       }
       _bundle = bundle;
+      if (fromCencRecovery) {
+        _lastDemuxerFatalAt = null;
+        _cencRecoverGeneration++;
+        _cencRecoverTimer?.cancel();
+        _cencRecoverTimer = null;
+      } else {
+        _resetCencRecoverState();
+      }
       final StreamInfo chosen = _pickStream(bundle, stream);
       final String playUrl = forcedUrl ?? chosen.url;
       final Uri? cachedUri = directRetryBundle == null &&
@@ -2331,6 +2607,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       }
       if (superseded()) return;
       await _configureWindowsAudio(player);
+      await applyExternalAudioTrack(player, bundle);
       if (superseded()) return;
       // play:false —— 不能让 open 自己起播。
       //
@@ -2374,32 +2651,42 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             ? total
             : resumeFrom;
         if (target > Duration.zero) {
+          _lastKnownPosition = target;
+          _pendingSeekTarget = target;
+          _pendingSeekTargetAt = widget.environment.now();
           await player.seek(target);
         }
       }
       // seek / 倍速设置等待期间可能已经切集，旧请求不能再改变新流的播停态。
       if (superseded()) return;
-      if (!playWhenReady) {
+      bool currentPlayIntent() =>
+          fromCencRecovery ? _cencPlayIntent : playWhenReady;
+      final bool shouldPlay = currentPlayIntent();
+      if (!shouldPlay) {
         await player.pause();
         if (superseded()) return;
       }
       if (_superResolutionSupported && reusingPlayer) {
         await _srRuntime.onStreamChanged(
           player,
-          expectPlaying: playWhenReady,
+          expectPlaying: shouldPlay,
           allowAutoPause: !_autoAdvanceTransition,
         );
         if (superseded()) return;
       }
       // 位置就位之后才决定播还是停，避免"先播一瞬再跳"。
-      if (playWhenReady) {
+      final bool finalShouldPlay = currentPlayIntent();
+      if (finalShouldPlay) {
         if (_superResolutionSupported) {
           await _srRuntime.playUnlessBackgroundCompilePaused(player);
         } else {
           await player.play();
         }
+      } else if (shouldPlay) {
+        await player.pause();
       }
       if (superseded()) return;
+      _cencPlayIntent = finalShouldPlay;
       _currentStream = chosen;
       _preferredDefinition = chosen.definition;
       _probe?.note('player_opened', <String, Object>{
@@ -4152,6 +4439,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (player == null) {
       return;
     }
+    if (_cencRecoverInFlight) {
+      _cencPlayIntent = !_cencPlayIntent;
+      return;
+    }
+    if (_cencRecoverBlocked && player.state.completed) {
+      _retryCencAfterGuard(player);
+      return;
+    }
     if (_superResolutionSupported) {
       // 后台编译自动暂停期间点播放：立即按当前模式继续播放，放弃自动恢复。
       if (_srRuntime.isPausedForBackgroundCompile(player)) {
@@ -4332,6 +4627,23 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     });
   }
 
+  /// 用户主动 seek：记录目标位置并清掉上一轮 CENC 恢复守卫。
+  ///
+  /// CENC 分片 seek 失败时 position 可能不更新或归零，恢复链必须以
+  /// 这里记录的目标位置为准，不能依赖 player.state.position。已经记录的
+  /// fatal 日志和待执行的恢复定时器保留，让恢复落在新的目标位置；恢复
+  /// 开流期间则忽略 seek，避免对正在重开的播放器发命令。
+  void _seekWithCencTracking(Player player, Duration target) {
+    if (identical(player, _player)) {
+      if (_loading && _cencRecoverInFlight) return;
+      _lastKnownPosition = target;
+      _pendingSeekTarget = target;
+      _pendingSeekTargetAt = widget.environment.now();
+      _clearCencRecoverGuard();
+    }
+    unawaited(player.seek(target));
+  }
+
   void _seekToFraction(double fraction) {
     if (_cast != null) {
       return;
@@ -4344,7 +4656,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (total == Duration.zero) {
       return;
     }
-    player.seek(total * fraction.clamp(0.0, 1.0));
+    _seekWithCencTracking(player, total * fraction.clamp(0.0, 1.0));
   }
 
   /// 长按开始：临时切到 [_activeHoldRate] 倍速，松手恢复用户原倍速。
@@ -4928,6 +5240,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         'user-agent',
         kCdnUserAgent,
       );
+      await applyExternalAudioTrack(player, bundle);
       if (_isWindowsPlatform) {
         await _configureWindowsAudio(player);
         await player.open(Media(chosen.url), play: false);
@@ -5054,6 +5367,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _autoAdvanceTimeout?.cancel();
     _autoAdvanceTimeout = null;
     _persistProgress(force: true);
+    _bootToken++;
+    _clearCencRecoverGuard();
+    _lastKnownPosition = Duration.zero;
+    _pendingSeekTarget = null;
+    _pendingSeekTargetAt = null;
     final Player? oldPlayer = _player;
     _cachedOpenErrorSub?.cancel();
     _cachedOpenErrorSub = null;
@@ -5356,7 +5674,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (target > total) {
       target = total;
     }
-    player.seek(target);
+    _seekWithCencTracking(player, target);
     if (mounted) {
       setState(() {}); // 刷新中央指示器的时间。
     }
@@ -5401,7 +5719,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _scrubbing = false;
     final Player? player = _player;
     if (player != null && player.state.duration > Duration.zero) {
-      player.seek(_scrubTarget);
+      _seekWithCencTracking(player, _scrubTarget);
       _persistProgress(force: true);
     }
     // 拖动结束后重新计时，让控制层回到自动隐藏节奏。

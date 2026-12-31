@@ -9,6 +9,7 @@ import '../data/repository/repositories.dart';
 import '../models/catalog.dart';
 import '../models/drama.dart';
 import '../models/playback.dart';
+import '../player/player_environment.dart';
 import '../player/video_output.dart';
 import '../providers/data_providers.dart';
 import '../theme/app_colors.dart';
@@ -275,6 +276,14 @@ class _SdkDebugScreenState extends ConsumerState<SdkDebugScreen> {
           .setProperty('user-agent', kCdnUserAgent);
     } catch (error) {
       _log('设置 UA 失败: $error');
+    }
+
+    if (bundle != null) {
+      try {
+        await applyExternalAudioTrack(player, bundle);
+      } catch (error) {
+        _log('设置独立音轨失败: $error');
+      }
     }
 
     await player.open(Media(stream.url));
