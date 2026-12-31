@@ -5485,6 +5485,44 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               ),
             ),
           ),
+          // 左右两侧切集：避开顶部返回键与底部进度条，只在中间窄带内占
+          // 36pt 边条，中间空白区域仍留给小窗拖动（下层 GestureDetector）。
+          Positioned(
+            left: 4,
+            top: 42,
+            bottom: 50,
+            child: Center(
+              child: DecoratedBox(
+                decoration: const BoxDecoration(
+                  color: Colors.black54,
+                  shape: BoxShape.circle,
+                ),
+                child: _GlassSquareButton(
+                  icon: Icons.skip_previous_rounded,
+                  tooltip: '上一集',
+                  onPressed: _playPrevious,
+                ),
+              ),
+            ),
+          ),
+          Positioned(
+            right: 4,
+            top: 42,
+            bottom: 50,
+            child: Center(
+              child: DecoratedBox(
+                decoration: const BoxDecoration(
+                  color: Colors.black54,
+                  shape: BoxShape.circle,
+                ),
+                child: _GlassSquareButton(
+                  icon: Icons.skip_next_rounded,
+                  tooltip: '下一集',
+                  onPressed: _playNext,
+                ),
+              ),
+            ),
+          ),
           Positioned(
             left: 10,
             right: 10,

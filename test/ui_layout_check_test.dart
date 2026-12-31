@@ -874,7 +874,7 @@ void main() {
     expect(calls.first.method, 'setAspectRatio');
     expect(calls.first.arguments, 720 / 1280);
     expect(calls.where((call) => call.method == 'enter').single.arguments, isTrue);
-    await tester.dragFrom(const Offset(14, 65), const Offset(40, 10));
+    await tester.dragFrom(const Offset(14, 20), const Offset(40, 10));
     expect(
       calls.map((call) => call.method),
       <String>['setAspectRatio', 'enter', 'drag'],
@@ -1009,7 +1009,7 @@ void main() {
     expect(find.byTooltip('返回播放窗口'), findsOneWidget);
     expect(tester.takeException(), isNull);
 
-    await tester.dragFrom(const Offset(14, 65), const Offset(40, 10));
+    await tester.dragFrom(const Offset(14, 20), const Offset(40, 10));
     await tester.pump();
     expect(calls.last.method, 'drag');
 
