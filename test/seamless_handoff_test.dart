@@ -596,6 +596,7 @@ void main() {
       final Player player = Player(platformPlayer: fake);
       await player.open(Media('https://example.com/ep2.mp4'), play: false);
       final List<(String, String)> props = <(String, String)>[];
+      final List<List<String>> cmds = <List<String>>[];
 
       final Future<bool> warmFuture = warmUpDesktopPreloadPlayer(
         player: player,
@@ -603,11 +604,15 @@ void main() {
         setProperty: (Player _, String key, String value) async {
           props.add((key, value));
         },
+        command: (Player _, List<String> args) async {
+          cmds.add(List<String>.of(args));
+        },
       );
 
       await tester.pump();
       expect(props, contains(('hr-seek', 'yes')));
       expect(props, contains(('audio-stream-silence', 'yes')));
+      expect(cmds, contains(equals(<String>['ao-reload'])));
       expect(fake.calls, contains('play'));
 
       // 模拟拉热阶段推进 150ms（超过 120ms 目标）。
@@ -634,6 +639,7 @@ void main() {
       final Player player = Player(platformPlayer: fake);
       await player.open(Media('https://example.com/ep2.mp4'), play: false);
       final List<(String, String)> props = <(String, String)>[];
+      final List<List<String>> cmds = <List<String>>[];
 
       final Future<bool> warmFuture = warmUpDesktopPreloadPlayer(
         player: player,
@@ -641,6 +647,9 @@ void main() {
         keepAudioSilence: false,
         setProperty: (Player _, String key, String value) async {
           props.add((key, value));
+        },
+        command: (Player _, List<String> args) async {
+          cmds.add(List<String>.of(args));
         },
       );
 
@@ -651,11 +660,15 @@ void main() {
 
       final bool warmed = await warmFuture;
       expect(warmed, isTrue);
+      final List<(String, String)> silenceWrites = props
+          .where(((String, String) p) => p.$1 == 'audio-stream-silence')
+          .toList();
       expect(
-        props.where(((String, String) p) => p.$1 == 'audio-stream-silence').last,
-        ('audio-stream-silence', 'no'),
-        reason: '提前预加载远离片尾时，预热完成回零后必须关闭 audio-stream-silence 释放音频会话',
+        silenceWrites,
+        const <(String, String)>[('audio-stream-silence', 'no')],
+        reason: '提前预加载远离片尾时不得开启 audio-stream-silence=yes，避免 AO 锁死在静音保活态',
       );
+      expect(cmds, contains(equals(<String>['ao-reload'])));
       await player.dispose();
     });
 
@@ -666,6 +679,7 @@ void main() {
       final Player player = Player(platformPlayer: fake);
       await player.open(Media('https://example.com/ep2.mp4'), play: false);
       final List<(String, String)> props = <(String, String)>[];
+      final List<List<String>> cmds = <List<String>>[];
       bool cancelled = false;
 
       final Future<bool> warmFuture = warmUpDesktopPreloadPlayer(
@@ -673,6 +687,9 @@ void main() {
         isCancelled: () => cancelled,
         setProperty: (Player _, String key, String value) async {
           props.add((key, value));
+        },
+        command: (Player _, List<String> args) async {
+          cmds.add(List<String>.of(args));
         },
       );
 
@@ -689,6 +706,11 @@ void main() {
         props.last,
         ('audio-stream-silence', 'no'),
         reason: '取消预热后必须关掉 audio-stream-silence 避免残留音频会话',
+      );
+      expect(
+        cmds.where((List<String> c) => c.length == 1 && c[0] == 'ao-reload').length,
+        2,
+        reason: '开启与取消复位均须触发 ao-reload 让 libmpv 真正更新 AO_INIT_STREAM_SILENCE',
       );
       await player.dispose();
     });
@@ -2218,6 +2240,318 @@ void main() {
       );
     });
   });
+
+  group('PR #218 审查缺陷回归用例', () {
+    Future<void> runWindows(Future<void> Function() body) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+      try {
+        await body();
+      } finally {
+        debugDefaultTargetPlatformOverride = null;
+      }
+    }
+
+    test('shouldWarmUpDesktopPreload 跳过外挂音轨与加密 DASH 分片流，避免预热回零触发 CENC seek 异常', () {
+      expect(
+        shouldWarmUpDesktopPreload(
+          hasAudioTrack: false,
+          hasContentKey: false,
+          isDash: false,
+        ),
+        isTrue,
+      );
+      expect(
+        shouldWarmUpDesktopPreload(
+          hasAudioTrack: false,
+          hasContentKey: true,
+          isDash: false,
+        ),
+        isTrue,
+        reason: '单文件加密 MP4 无分片索引错位风险，允许主动预热',
+      );
+      expect(
+        shouldWarmUpDesktopPreload(
+          hasAudioTrack: true,
+          hasContentKey: false,
+          isDash: false,
+        ),
+        isFalse,
+      );
+      expect(
+        shouldWarmUpDesktopPreload(
+          hasAudioTrack: true,
+          hasContentKey: true,
+          isDash: true,
+        ),
+        isFalse,
+      );
+      expect(
+        shouldWarmUpDesktopPreload(
+          hasAudioTrack: false,
+          hasContentKey: true,
+          isDash: true,
+        ),
+        isFalse,
+      );
+      expect(
+        shouldWarmUpDesktopPreload(
+          hasAudioTrack: false,
+          hasContentKey: false,
+          isDash: false,
+          enabled: false,
+        ),
+        isFalse,
+      );
+    });
+
+    test('fastSetAudioStreamSilence 按 reloadAudio 决定是否补发 ao-reload', () async {
+      final FakePlatformPlayer fake = FakePlatformPlayer();
+      final Player player = Player(platformPlayer: fake);
+      final List<String> events = <String>[];
+
+      await fastSetAudioStreamSilence(
+        player,
+        true,
+        reloadAudio: true,
+        setProperty: (Player _, String key, String value) async {
+          events.add('prop:$key=$value');
+        },
+        command: (Player _, List<String> args) async {
+          events.add('cmd:${args.join(' ')}');
+        },
+      );
+      await fastSetAudioStreamSilence(
+        player,
+        false,
+        reloadAudio: false,
+        setProperty: (Player _, String key, String value) async {
+          events.add('prop:$key=$value');
+        },
+        command: (Player _, List<String> args) async {
+          events.add('cmd:${args.join(' ')}');
+        },
+      );
+
+      expect(events, const <String>[
+        'prop:audio-stream-silence=yes',
+        'cmd:ao-reload',
+        'prop:audio-stream-silence=no',
+      ]);
+      await player.dispose();
+    });
+
+    test('buildDemuxerLavfOptions 明文复用保留 media_kit 默认参数，加密流附加 decryption_key', () async {
+      final FakePlatformPlayer fake = FakePlatformPlayer();
+      final Player player = Player(platformPlayer: fake);
+
+      final String clearOpts = buildDemuxerLavfOptions(player);
+      expect(clearOpts, contains('seg_max_retry=5'));
+      expect(clearOpts, contains('strict=experimental'));
+      expect(clearOpts, contains('allowed_extensions=ALL'));
+      expect(clearOpts, contains('protocol_whitelist=['));
+      expect(clearOpts, isNot(contains('decryption_key=')));
+
+      final String encryptedOpts = buildDemuxerLavfOptions(
+        player,
+        decryptionKeyHex: '00112233445566778899aabbccddeeff',
+      );
+      expect(encryptedOpts, contains('seg_max_retry=5'));
+      expect(encryptedOpts, contains('allowed_extensions=ALL'));
+      expect(
+        encryptedOpts,
+        endsWith(',decryption_key=00112233445566778899aabbccddeeff'),
+      );
+      await player.dispose();
+    });
+
+    test('verifyPreloadSuperResolution 硬件 VPP 校验期间收到致命日志时先排空在途清理再返回 false', () async {
+      await runWindows(() async {
+        final Completer<void> getVfEntered = Completer<void>();
+        final Completer<void> getVfRelease = Completer<void>();
+        final Completer<void> cleanupGate = Completer<void>();
+        int removeVfCalls = 0;
+
+        final _VerifyRaceBridge bridge = _VerifyRaceBridge(
+          onGetProperty: (String prop) async {
+            if (prop == 'vf' && !getVfEntered.isCompleted) {
+              getVfEntered.complete();
+              await getVfRelease.future;
+            }
+          },
+          onCommand: (List<String> args) async {
+            if (args.length >= 4 && args[1] == 'vf' && args[2] == 'remove') {
+              removeVfCalls++;
+              if (removeVfCalls >= 2 && !cleanupGate.isCompleted) {
+                await cleanupGate.future;
+              }
+            }
+          },
+        );
+        final _LogFakePlatformPlayer fake = _LogFakePlatformPlayer();
+        final Player player = Player(platformPlayer: fake);
+
+        final SuperResolutionRuntime runtime = SuperResolutionRuntime(
+          bridgeFactory: (_) => bridge,
+          textureSizeSetter: (_, _, _) async {},
+          precompileBackend: _UnusedPrecompileBackend(),
+        );
+
+        // prewarmPreloadPlayer 内部先清一次 vf（removeVfCalls=1），再追加 d3d11vpp
+        // 并校验一次 getProperty('vf')，所以重置门控使测试只拦截 verify 阶段。
+        bridge.interceptGetVf = false;
+        final PreloadSuperResolutionState? preapplied = await runtime
+            .prewarmPreloadPlayer(
+              player: player,
+              videoController: null,
+              mode: SuperResolutionMode.rtxVsr,
+              tier: SuperResolutionTier.performance,
+            );
+        expect(preapplied, isNotNull);
+        expect(removeVfCalls, 1);
+
+        bridge.interceptGetVf = true;
+        bool verifyDone = false;
+        final Future<bool> verifyFuture = runtime
+            .verifyPreloadSuperResolution(
+              player: player,
+              videoController: null,
+              state: preapplied!,
+            )
+            .then((bool ok) {
+              verifyDone = true;
+              return ok;
+            });
+
+        await getVfEntered.future;
+        // 模拟 getProperty('vf') 挂起期间日志流收到 d3d11vpp 致命报错，启动在途清理。
+        fake.emitLog(
+          prefix: 'vf',
+          level: 'error',
+          text: 'Disabling filter apex_sr.00 because it has failed.',
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        expect(preapplied.failed, isTrue);
+
+        // 放行 getProperty('vf')，但清理仍卡在 cleanupGate：verify 不得提前返回。
+        getVfRelease.complete();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(
+          verifyDone,
+          isFalse,
+          reason: 'verifyPreloadSuperResolution 必须等待在途 _cleanupInFlight 完成',
+        );
+        expect(
+          removeVfCalls,
+          2,
+          reason: '存在在途清理时不得重复触发第二路 _cleanPreloadMpv',
+        );
+
+        cleanupGate.complete();
+        expect(await verifyFuture, isFalse);
+        expect(verifyDone, isTrue);
+        expect(removeVfCalls, 2);
+
+        runtime.dispose();
+        await player.dispose();
+      });
+    });
+
+    test('shouldInvalidateInFlightPreloadSuperResolution 在后台编译回退或代次变化时作废不匹配预挂', () async {
+      await runWindows(() async {
+        final _TestBridge bridge = _TestBridge();
+        final FakePlatformPlayer fake = FakePlatformPlayer();
+        final Player player = Player(platformPlayer: fake);
+
+        final SuperResolutionRuntime runtime = SuperResolutionRuntime(
+          bridgeFactory: (_) => bridge,
+          shaderPreparer: (_) async => r'C:\shaders',
+          shaderCacheDirProvider: () async => 'C:/cache',
+          shaderCacheWarmChecker: (
+            String cacheDir,
+            SuperResolutionMode mode,
+            SuperResolutionTier tier,
+            List<String> names,
+            String dir, {
+            int? width,
+            int? height,
+            String? hwdec,
+          }) async => true,
+          textureSizeSetter: (_, _, _) async {},
+          precompileBackend: _UnusedPrecompileBackend(),
+        );
+
+        final PreloadSuperResolutionState? preappliedArtCnn = await runtime
+            .prewarmPreloadPlayer(
+              player: player,
+              videoController: null,
+              mode: SuperResolutionMode.artCnn,
+              tier: SuperResolutionTier.quality,
+            );
+        expect(preappliedArtCnn, isNotNull);
+
+        // 后台编译失败回退至 Anime4K：即便未推进 epoch，也必须作废不匹配的 ArtCNN 预挂。
+        expect(
+          shouldInvalidateInFlightPreloadSuperResolution(
+            currentMode: SuperResolutionMode.anime4k,
+            currentTier: SuperResolutionTier.performance,
+            backgroundCompileMode: false,
+            resetEpochChanged: false,
+            preloadState: preappliedArtCnn!,
+          ),
+          isTrue,
+        );
+        // 若先失败回退（推进 epoch）再切到另一档 ArtCNN：resetEpochChanged=true 必须作废旧预挂。
+        expect(
+          shouldInvalidateInFlightPreloadSuperResolution(
+            currentMode: SuperResolutionMode.artCnn,
+            currentTier: SuperResolutionTier.performance,
+            backgroundCompileMode: true,
+            resetEpochChanged: true,
+            preloadState: preappliedArtCnn,
+          ),
+          isTrue,
+        );
+        // 未推进 epoch 且仍在后台编译模式：允许保留已有预挂作为编译期基线。
+        expect(
+          shouldInvalidateInFlightPreloadSuperResolution(
+            currentMode: SuperResolutionMode.artCnn,
+            currentTier: SuperResolutionTier.quality,
+            backgroundCompileMode: true,
+            resetEpochChanged: false,
+            preloadState: preappliedArtCnn,
+          ),
+          isFalse,
+        );
+
+        runtime.dispose();
+        await player.dispose();
+      });
+    });
+  });
+}
+
+class _VerifyRaceBridge extends _TestBridge {
+  _VerifyRaceBridge({this.onGetProperty, this.onCommand});
+
+  final Future<void> Function(String property)? onGetProperty;
+  final Future<void> Function(List<String> args)? onCommand;
+  bool interceptGetVf = false;
+
+  @override
+  Future<String> getProperty(String property) async {
+    if (interceptGetVf && onGetProperty != null) {
+      await onGetProperty!(property);
+    }
+    return super.getProperty(property);
+  }
+
+  @override
+  Future<void> command(List<String> args) async {
+    if (onCommand != null) {
+      await onCommand!(args);
+    }
+    await super.command(args);
+  }
 }
 
 class _GatedTestBridge extends _TestBridge {

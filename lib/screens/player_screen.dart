@@ -382,9 +382,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 预加载直接复用其 `VideoOutput` 与 D3D11 上下文，彻底消除单渲染线程阻塞。
   _StandbyPlayerSlot? _standbySlot;
 
-  /// 提升为主播放器后延迟关闭 `audio-stream-silence` 的计时器与目标实例。
+  /// 提升为主播放器后延迟关闭 `audio-stream-silence` 的计时器、目标实例，以及
+  /// 已改回 `no` 但仍在播音、待下次暂停时再 `ao-reload` 释放会话的主播放器。
   Timer? _silenceResetTimer;
   Player? _silenceResetPlayer;
+  Player? _mainSilencePendingReloadPlayer;
 
   /// 本次交接耗时计时（从微抢跑点火或片尾提升起算到切屏落地）。
   Stopwatch? _handoffWatch;
@@ -1265,7 +1267,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           (_miniPlayer && _miniPointerOutside)) {
         return;
       }
-      // 确认不是自动连播而是用户在片尾手动暂停：补落一次当前进度。
+      // 确认不是自动连播而是用户在片尾手动暂停：补落一次当前进度并释放静音流。
+      _resetSilenceOnPreload();
+      _flushPendingMainSilenceReload(_player);
       _persistProgressSafe();
       _showControls(autoHide: false);
     });
@@ -1675,7 +1679,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _appHidden = true;
         _cancelSeamlessHandoff(disposePreloadIfIgnited: true);
         _resetSilenceOnPreload();
-        _resetSilenceOnMain(_silenceResetPlayer);
+        _resetSilenceOnMain(_silenceResetPlayer ?? _mainSilencePendingReloadPlayer);
         _cancelNextHead();
         unawaited(_flushDeferredProgress());
         _persistProgressSafe();
@@ -1762,15 +1766,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     _setSuperResolutionSelection(mode, tier);
-    if (mode == SuperResolutionMode.off) {
-      _clearPreloadSuperResolutionIfNeeded();
-    } else if (_preloadSrState != null &&
-        !_preloadSrState!.matches(mode, tier)) {
-      _clearPreloadSuperResolutionIfNeeded(
-        targetMode: mode,
-        targetTier: tier,
-      );
-    }
+    _clearPreloadSuperResolutionIfNeeded(
+      targetMode: mode == SuperResolutionMode.off ? null : mode,
+      targetTier: mode == SuperResolutionMode.off ? null : tier,
+    );
     _showPlayerSnackBar(message);
   }
 
@@ -2111,6 +2110,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     try {
       await _completedSub?.cancel();
       _completedSub = null;
+      _cancelCachedOpenErrorSub();
       _releaseProbe();
       if (_superResolutionSupported) {
         _srRuntime.cancelBackgroundCompile();
@@ -2361,14 +2361,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _playingSub = player.stream.playing.listen((bool playing) {
       _danmakuPlaying.value = playing;
       if (!playing) {
-        if (!_handoffCommitting && !_preRollIgnited) {
-          _preRollScheduler.cancel();
-          if (!_autoAdvanceTransition) {
-            _resetSilenceOnPreload();
-          }
-        }
-        // 片尾自动连播引起的暂停交由切集流程统一合批落盘，避免在切集当帧
-        // 与 `_promotePreload` 连续触发多次主线程同步写盘。
+        // 片尾自动连播引起的暂停交由切集流程统一合批落盘，且不得在 EOF
+        // `playing(false)` 先于 `completed(true)` 到达时提前拆掉预加载静音流。
         final bool suppressPausePersist =
             _autoAdvanceTransition ||
             shouldSuppressPauseControls(
@@ -2377,7 +2371,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               lastEpisode: _episodeCount > 0 && _episode >= _episodeCount,
               episodeEnded: _atEpisodeEnd,
             );
+        if (!_handoffCommitting && !_preRollIgnited) {
+          _preRollScheduler.cancel();
+          if (!suppressPausePersist) {
+            _resetSilenceOnPreload();
+          }
+        }
         if (!suppressPausePersist) {
+          _flushPendingMainSilenceReload(player);
           _persistProgress(force: true);
         }
       }
@@ -2601,7 +2602,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       unawaited(_stopCast(resumeLocal: false));
     }
     // 换集 / 换档后，上一集抓的片尾帧、微抢跑状态与预加载失败标记都不再有效。
-    _resetSilenceOnMain(_silenceResetPlayer);
+    _resetSilenceOnMain(
+      _silenceResetPlayer ?? _mainSilencePendingReloadPlayer,
+      clearPendingIfStopped: true,
+    );
     _cancelSeamlessHandoff(disposePreloadIfIgnited: true);
     _preRollScheduler.reset();
     _cancelFreezeFrameRelease();
@@ -2819,14 +2823,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       }
 
       // 加密流：内容密钥交给 ffmpeg 解复用层（解密后编码器收到明文）。
-      // 每次重建 / 切流后都必须重设，明文/本地流在复用播放器时清空旧密钥。
-      if (bundle.hasKey) {
+      // 每次重建 / 切流后都必须重设；明文/本地流复用播放器时还原默认
+      // `demuxer-lavf-o`（保留 HLS 重试与协议白名单），不整串置空。
+      if (bundle.hasKey || reusingPlayer) {
         await (player.platform as dynamic).setProperty(
           'demuxer-lavf-o',
-          'decryption_key=${bundle.contentKeyHex}',
+          buildDemuxerLavfOptions(
+            player,
+            decryptionKeyHex: bundle.hasKey ? bundle.contentKeyHex : '',
+          ),
         );
-      } else if (reusingPlayer) {
-        await fastSetProperty(player, 'demuxer-lavf-o', '');
       }
       // 线上流必须带官方 UA（mpv 默认 UA 拉视频 CDN 会被拒，W2 Windows 实测 + POC 结论）。
       if (!isLocalFile) {
@@ -3113,6 +3119,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     try {
       await _completedSub?.cancel();
       _completedSub = null;
+      _cancelCachedOpenErrorSub();
       _releaseProbe();
       if (_superResolutionSupported) {
         _srRuntime.cancelBackgroundCompile();
@@ -3726,7 +3733,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       if (bossAutoStopNotifier.value) {
         _cancelSeamlessHandoff(disposePreloadIfIgnited: true);
         _resetSilenceOnPreload();
-        _resetSilenceOnMain(_silenceResetPlayer);
+        _resetSilenceOnMain(
+          _silenceResetPlayer ?? _mainSilencePendingReloadPlayer,
+        );
         if (cast != null) {
           _bossPausedByMe = true;
           unawaited(
@@ -4811,7 +4820,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (player.state.playing || wasHandoffActive) {
       _cancelSeamlessHandoff(disposePreloadIfIgnited: true);
       _resetSilenceOnPreload();
-      if (identical(_silenceResetPlayer, player)) {
+      if (identical(_silenceResetPlayer, player) ||
+          identical(_mainSilencePendingReloadPlayer, player)) {
         _resetSilenceOnMain(player);
       }
     }
@@ -5592,8 +5602,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     );
   }
 
-  /// 立即关闭隐藏预加载槽上的 `audio-stream-silence`，避免整集驻留、暂停、
-  /// 息屏或老板键隐藏期间长期向系统音频后端输出静音流。
+  void _cancelCachedOpenErrorSub() {
+    final StreamSubscription<String>? sub = _cachedOpenErrorSub;
+    _cachedOpenErrorSub = null;
+    if (sub != null) {
+      unawaited(sub.cancel());
+    }
+  }
+
+  /// 立即关闭隐藏预加载槽上的 `audio-stream-silence` 并重载暂停态 AO，避免整集
+  /// 驻留、暂停、息屏或老板键隐藏期间长期向系统音频后端输出静音流。
   void _resetSilenceOnPreload() {
     if (!_preloadSilenceActive) {
       return;
@@ -5602,8 +5620,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     final Player? preload = _preloadPlayer;
     if (preload != null) {
       unawaited(
-        fastSetProperty(preload, 'audio-stream-silence', 'no')
-            .catchError((Object _) {}),
+        fastSetAudioStreamSilence(
+          preload,
+          false,
+          reloadAudio: true,
+        ).catchError((Object _) {}),
       );
     }
   }
@@ -5638,6 +5659,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// `audio-stream-silence=yes` 维持热待命；回拖离开窗口或不再满足条件时
   /// 立即复位关闭，避免持续占用系统音频会话。
   void _maybeArmPreloadAudioSilence(Player player, Duration position) {
+    if (_preRollIgnited || _handoffCommitting || _autoAdvanceTransition) {
+      return;
+    }
     final bool shouldArm = _shouldKeepPreloadAudioSilence(
       player,
       preloadReady: _preloadReady,
@@ -5658,35 +5682,83 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
     _preloadSilenceActive = true;
     unawaited(
-      fastSetProperty(preload, 'audio-stream-silence', 'yes')
-          .catchError((Object _) {}),
+      fastSetAudioStreamSilence(
+        preload,
+        true,
+        reloadAudio: true,
+      ).catchError((Object _) {}),
     );
   }
 
   /// 立即关闭主播放器上临时开启的 `audio-stream-silence`，释放 WASAPI。
-  void _resetSilenceOnMain(Player? player) {
+  void _resetSilenceOnMain(
+    Player? player, {
+    bool clearPendingIfStopped = false,
+  }) {
     _silenceResetTimer?.cancel();
     _silenceResetTimer = null;
-    final Player? target = player ?? _silenceResetPlayer;
+    final Player? target =
+        player ?? _silenceResetPlayer ?? _mainSilencePendingReloadPlayer;
     if (identical(_silenceResetPlayer, target)) {
       _silenceResetPlayer = null;
     }
-    if (target != null) {
-      unawaited(
-        fastSetProperty(target, 'audio-stream-silence', 'no')
-            .catchError((Object _) {}),
-      );
+    if (target == null) {
+      return;
     }
+    if (clearPendingIfStopped || !target.state.playing) {
+      if (identical(_mainSilencePendingReloadPlayer, target)) {
+        _mainSilencePendingReloadPlayer = null;
+      }
+      unawaited(
+        fastSetAudioStreamSilence(
+          target,
+          false,
+          reloadAudio: !clearPendingIfStopped,
+        ).catchError((Object _) {}),
+      );
+      return;
+    }
+    _mainSilencePendingReloadPlayer = target;
+    unawaited(
+      fastSetProperty(target, 'audio-stream-silence', 'no')
+          .catchError((Object _) {}),
+    );
+  }
+
+  /// 主播放器进入暂停态后，若曾以 `audio-stream-silence=yes` 提升且尚未重载 AO，
+  /// 趁暂停无播音时补发 `ao-reload` 释放系统音频会话。
+  void _flushPendingMainSilenceReload(Player? player) {
+    if (player == null ||
+        !identical(_mainSilencePendingReloadPlayer, player) ||
+        player.state.playing) {
+      return;
+    }
+    _silenceResetTimer?.cancel();
+    _silenceResetTimer = null;
+    if (identical(_silenceResetPlayer, player)) {
+      _silenceResetPlayer = null;
+    }
+    _mainSilencePendingReloadPlayer = null;
+    unawaited(
+      fastSetAudioStreamSilence(
+        player,
+        false,
+        reloadAudio: true,
+      ).catchError((Object _) {}),
+    );
   }
 
   /// 预热提升为主播放器后延迟关闭 `audio-stream-silence`，既保换集瞬间
   /// WASAPI 热接续，又避免之后用户手动暂停时长期占用音频输出会话。
   void _scheduleMainSilenceReset(Player player) {
-    if (_silenceResetPlayer != null && !identical(_silenceResetPlayer, player)) {
-      _resetSilenceOnMain(_silenceResetPlayer);
+    final Player? previous =
+        _silenceResetPlayer ?? _mainSilencePendingReloadPlayer;
+    if (previous != null && !identical(previous, player)) {
+      _resetSilenceOnMain(previous);
     }
     _silenceResetTimer?.cancel();
     _silenceResetPlayer = player;
+    _mainSilencePendingReloadPlayer = player;
     _silenceResetTimer = Timer(
       kPostPromoteSilenceResetDelay,
       () => _resetSilenceOnMain(player),
@@ -5712,7 +5784,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   /// 释放预加载与常驻待机槽（退页 / 切清晰度 / 进小窗 / 关闭开关时调用）。
   void _disposePreloadPool() {
-    _resetSilenceOnMain(_silenceResetPlayer);
+    _resetSilenceOnMain(
+      _silenceResetPlayer ?? _mainSilencePendingReloadPlayer,
+    );
     _disposePreload(recycle: false);
     _disposeStandbySlot();
   }
@@ -5890,15 +5964,17 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       if (_isDesktopPlatform) {
         await fastSetVolume(player, 0);
         await fastSetRate(player, preloadRate);
-        if (bundle.hasKey) {
+        if (bundle.hasKey || reusedSlot) {
+          // 加密流附带密钥，明文/本地集复用槽还原默认 `demuxer-lavf-o`
+          // （保留 HLS 重试与协议白名单，避免整串置空退化）。
           await fastSetProperty(
             player,
             'demuxer-lavf-o',
-            'decryption_key=${bundle.contentKeyHex}',
+            buildDemuxerLavfOptions(
+              player,
+              decryptionKeyHex: bundle.hasKey ? bundle.contentKeyHex : '',
+            ),
           );
-        } else if (reusedSlot) {
-          // 复用槽可能残留上一加密集的 CENC 密钥，播明文/本地集前必须清空。
-          await fastSetProperty(player, 'demuxer-lavf-o', '');
         }
         await fastSetProperty(player, 'user-agent', kCdnUserAgent);
       } else {
@@ -5907,7 +5983,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         if (bundle.hasKey) {
           await (player.platform as dynamic).setProperty(
             'demuxer-lavf-o',
-            'decryption_key=${bundle.contentKeyHex}',
+            buildDemuxerLavfOptions(
+              player,
+              decryptionKeyHex: bundle.contentKeyHex,
+            ),
           );
         }
         await (player.platform as dynamic).setProperty(
@@ -6001,6 +6080,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       // Windows 预加载阶段提前挂载硬件 VPP 或已命中热缓存的 GLSL 超分，
       // 把着色器加载与 2× D3D11 纹理分配消化在片尾窗口内，换集零重建。
       final int srResetEpoch = _srPreloadResetEpoch;
+      bool isPreloadSrStale(PreloadSuperResolutionState state) =>
+          shouldInvalidateInFlightPreloadSuperResolution(
+            currentMode: _srMode,
+            currentTier: _srTier,
+            backgroundCompileMode: superResolutionBackgroundCompileSupported(
+              _srMode,
+            ),
+            resetEpochChanged: srResetEpoch != _srPreloadResetEpoch,
+            preloadState: state,
+          );
       if (_isWindowsPlatform &&
           _superResolutionSupported &&
           _srMode != SuperResolutionMode.off) {
@@ -6013,9 +6102,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         if (superseded()) {
           return;
         }
-        if (preappliedSr != null &&
-            (_srMode == SuperResolutionMode.off ||
-                srResetEpoch != _srPreloadResetEpoch)) {
+        if (preappliedSr != null && isPreloadSrStale(preappliedSr)) {
           await _srRuntime.cancelPreloadSuperResolution(
             player: player,
             videoController: controller,
@@ -6046,6 +6133,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       // 静音短跑 3~4 帧拉热硬解管线、D3D11 渲染表面池与 WASAPI 音频流，
       // 再精准回零；仅在临近片尾窗口才保留 `audio-stream-silence=yes`，
       // 避免整集提前常驻或暂停期间持续占用系统音频会话。
+      // 外挂音轨 / 加密 DASH 分片流跳过回零 seek 预热，避免内置 libmpv 命中
+      // FFmpeg CENC seek 异常导致未挂日志监听前断音或提前 EOF。
       bool warmed = false;
       bool silenceActive = false;
       if (_isDesktopPlatform && kEnableDesktopActiveWarmup) {
@@ -6058,7 +6147,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           mainPlayer,
           preloadReady: true,
         );
-        if (mainRemaining >= kDesktopWarmupMinMainRemaining) {
+        final bool allowActiveWarmup = shouldWarmUpDesktopPreload(
+          hasAudioTrack: bundle.hasAudioTrack,
+          hasContentKey: bundle.hasKey,
+          isDash: chosen.dash,
+        );
+        if (allowActiveWarmup &&
+            mainRemaining >= kDesktopWarmupMinMainRemaining) {
           warmed = await warmUpDesktopPreloadPlayer(
             player: player,
             isCancelled: superseded,
@@ -6085,7 +6180,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           try {
             await fastSetProperty(player, 'hr-seek', 'yes');
             if (keepSilenceNow) {
-              await fastSetProperty(player, 'audio-stream-silence', 'yes');
+              await fastSetAudioStreamSilence(
+                player,
+                true,
+                reloadAudio: true,
+              );
               silenceActive = true;
             }
           } catch (_) {}
@@ -6095,8 +6194,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         }
       }
       if (preappliedSr != null) {
-        if (_srMode == SuperResolutionMode.off ||
-            srResetEpoch != _srPreloadResetEpoch) {
+        if (isPreloadSrStale(preappliedSr)) {
           await _srRuntime.cancelPreloadSuperResolution(
             player: player,
             videoController: controller,
@@ -6118,9 +6216,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           if (!srHealthy) {
             preappliedSr = null;
           }
-          if (preappliedSr != null &&
-              (_srMode == SuperResolutionMode.off ||
-                  srResetEpoch != _srPreloadResetEpoch)) {
+          if (preappliedSr != null && isPreloadSrStale(preappliedSr)) {
             await _srRuntime.cancelPreloadSuperResolution(
               player: player,
               videoController: controller,
@@ -6139,14 +6235,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           !_shouldKeepPreloadAudioSilence(_player, preloadReady: true)) {
         silenceActive = false;
         try {
-          await fastSetProperty(player, 'audio-stream-silence', 'no');
+          await fastSetAudioStreamSilence(
+            player,
+            false,
+            reloadAudio: true,
+          );
         } catch (_) {}
         if (superseded()) {
           return;
         }
-        if (preappliedSr != null &&
-            (_srMode == SuperResolutionMode.off ||
-                srResetEpoch != _srPreloadResetEpoch)) {
+        if (preappliedSr != null && isPreloadSrStale(preappliedSr)) {
           await _srRuntime.cancelPreloadSuperResolution(
             player: player,
             videoController: controller,
@@ -6324,15 +6422,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (_preloadAppliedRate != _rate) {
       _preloadAppliedRate = _rate;
       unawaited(fastSetRate(nextPlayer, _rate).catchError((Object _) {}));
-    }
-    if (_isDesktopPlatform &&
-        kEnableDesktopActiveWarmup &&
-        !_preloadSilenceActive) {
-      _preloadSilenceActive = true;
-      unawaited(
-        fastSetProperty(nextPlayer, 'audio-stream-silence', 'yes')
-            .catchError((Object _) {}),
-      );
     }
     // 抢跑期维持静音避免与上一集尾声重叠；首帧流动或旧集 EOF 瞬间开声。
     unawaited(fastPlay(nextPlayer).catchError((Object _) {}));
@@ -6529,11 +6618,18 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         (_srRuntime.mayHaveEffectsOn(oldPlayer) ||
             _srMode != SuperResolutionMode.off);
     final bool oldHadSilence =
-        oldPlayer != null && identical(_silenceResetPlayer, oldPlayer);
+        oldPlayer != null &&
+        (identical(_silenceResetPlayer, oldPlayer) ||
+            identical(_mainSilencePendingReloadPlayer, oldPlayer));
     if (oldHadSilence) {
       _silenceResetTimer?.cancel();
       _silenceResetTimer = null;
-      _silenceResetPlayer = null;
+      if (identical(_silenceResetPlayer, oldPlayer)) {
+        _silenceResetPlayer = null;
+      }
+      if (identical(_mainSilencePendingReloadPlayer, oldPlayer)) {
+        _mainSilencePendingReloadPlayer = null;
+      }
     }
     if (oldPlayer != null) {
       unawaited(fastSetVolume(oldPlayer, 0).catchError((Object _) {}));
@@ -6592,6 +6688,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _cancelNextHead();
     final bool recycleOld =
         _desktopPoolEnabled &&
+        !_loading &&
         !_miniPlayer &&
         !_switchingQuality &&
         !_disposing &&
@@ -6660,16 +6757,23 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         }
         if (!mounted ||
             promotedToken != _bootToken ||
-            !identical(_player, nextPlayer)) {
+            !identical(_player, nextPlayer) ||
+            _cast != null ||
+            _switchingQuality ||
+            _cencRecoverInFlight ||
+            _recoveryBusy) {
           return;
         }
+        _recoveryBusy = true;
         unawaited(
           _runRecovery(
             bundle: bundle,
             stream: stream,
             resumeFrom: nextPlayer.state.position,
             playWhenReady: nextPlayer.state.playing || _playing,
-          ),
+          ).whenComplete(() {
+            _recoveryBusy = false;
+          }),
         );
       });
       _cachedOpenErrorSub = sub;
@@ -6884,6 +6988,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     try {
       await _completedSub?.cancel();
       _completedSub = null;
+      _cancelCachedOpenErrorSub();
       _releaseProbe();
       if (_superResolutionSupported) {
         _srRuntime.cancelBackgroundCompile();
@@ -9014,6 +9119,27 @@ bool shouldClearPreloadSuperResolution({
   }
   return selectionChanged ||
       (preloadState != null && !preloadState.matches(targetMode, targetTier));
+}
+
+/// `_preloadNext` 在途异步阶段完成后，校验已预挂载的超分状态是否已过期。
+///
+/// 除关闭超分或 `_srPreloadResetEpoch` 变化外，若当前已回退/切至非后台编译模式
+/// 且与预挂载结果不匹配，同样必须作废清理，避免把失败的后台编译模式提交入槽。
+@visibleForTesting
+bool shouldInvalidateInFlightPreloadSuperResolution({
+  required SuperResolutionMode currentMode,
+  required SuperResolutionTier currentTier,
+  required bool backgroundCompileMode,
+  required bool resetEpochChanged,
+  required PreloadSuperResolutionState preloadState,
+}) {
+  if (currentMode == SuperResolutionMode.off || resetEpochChanged) {
+    return true;
+  }
+  if (backgroundCompileMode) {
+    return false;
+  }
+  return !preloadState.matches(currentMode, currentTier);
 }
 
 /// 在无缝交接窗口内按播放/暂停键取消交接后，若当前主播放器已处于暂停/播完态

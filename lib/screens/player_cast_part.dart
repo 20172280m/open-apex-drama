@@ -44,7 +44,9 @@ extension _PlayerScreenCast on _PlayerScreenState {
           _srRuntime.isPausedForBackgroundCompile(player);
       _castLocalWasPlaying =
           (player?.state.playing ?? false) || pausedForCompile;
-      // 预加载的下一集与常驻待机槽在投屏期间用不上，留着还会被切集快路径提升成主画面。
+      // 预加载的下一集与常驻待机槽在投屏期间用不上，留着还会被切集快路径提升成主画面；
+      // 同时取消本地流的一次性报错监听，防止投屏期间暂停态本地流断连触发恢复掐断投屏。
+      _cancelCachedOpenErrorSub();
       _disposePreloadPool();
       _clearPrefetch();
     }
@@ -62,6 +64,7 @@ extension _PlayerScreenCast on _PlayerScreenState {
       return;
     }
     _cast = controller;
+    _cancelCachedOpenErrorSub();
     _disposePreloadPool();
     _rebuildForCast();
     final CastQueue queue = CastQueue(

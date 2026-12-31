@@ -1168,20 +1168,29 @@ class SuperResolutionRuntime {
         releasePreloadState(state);
         return false;
       }
-      try {
-        final String vf = await bridge.getProperty('vf');
-        if (_disposed || state._failed || !vf.contains('d3d11vpp')) {
-          state._failed = true;
-          releasePreloadState(state);
-          await _cleanPreloadMpv(bridge, videoController);
-          return false;
-        }
-      } catch (_) {
+      Future<void> drainOrClean() async {
+        final Future<void>? inFlight = state._cleanupInFlight;
         state._failed = true;
         releasePreloadState(state);
+        if (inFlight != null) {
+          try {
+            await inFlight;
+          } catch (_) {}
+          return;
+        }
         try {
           await _cleanPreloadMpv(bridge, videoController);
         } catch (_) {}
+      }
+
+      try {
+        final String vf = await bridge.getProperty('vf');
+        if (_disposed || state._failed || !vf.contains('d3d11vpp')) {
+          await drainOrClean();
+          return false;
+        }
+      } catch (_) {
+        await drainOrClean();
         return false;
       }
     }

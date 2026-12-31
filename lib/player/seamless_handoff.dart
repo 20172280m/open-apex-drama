@@ -208,6 +208,74 @@ Future<void> fastSetProperty(
   }
 }
 
+/// 安全发送底层 libmpv 命令（仅 NativePlayer 生效，假播放器/测试环境静默忽略）。
+Future<void> fastCommand(Player player, List<String> args) async {
+  final PlatformPlayer? platform = player.platform;
+  if (platform is NativePlayer) {
+    await platform.command(args);
+  }
+}
+
+/// 切换底层 libmpv 的 `audio-stream-silence` 选项。
+///
+/// mpv 的 `audio-stream-silence` 未标记 `UPDATE_AUDIO`，仅在初始化 AO 时读取
+/// 一次并写入 `ao->stream_silence`；因此对暂停态预加载播放器动态开关时必须
+/// 补发 `ao-reload` 重载音频输出，否则新值不会生效或无法释放系统音频会话。
+/// 正在出声播放的主播放器传入 `reloadAudio: false`，避免播音中重载导致爆音。
+Future<void> fastSetAudioStreamSilence(
+  Player player,
+  bool enabled, {
+  bool reloadAudio = true,
+  Future<void> Function(Player player, String property, String value)
+      setProperty = fastSetProperty,
+  Future<void> Function(Player player, List<String> args) command = fastCommand,
+}) async {
+  await setProperty(player, 'audio-stream-silence', enabled ? 'yes' : 'no');
+  if (reloadAudio) {
+    await command(player, const <String>['ao-reload']);
+  }
+}
+
+/// 构造保留 `media_kit` 默认参数的 `demuxer-lavf-o` 选项串，按需附加 CENC 密钥。
+///
+/// 复用播放器/待机槽切到明文流时绝不能把 `demuxer-lavf-o` 整串置空，否则会
+/// 抹除 `NativePlayer._create()` 预置的 `seg_max_retry=5`、`allowed_extensions=ALL`
+/// 与 `protocol_whitelist`，导致后续 HLS 断片重试与扩展名兼容退化。
+String buildDemuxerLavfOptions(
+  Player player, {
+  String decryptionKeyHex = '',
+}) {
+  final List<String> whitelist =
+      player.platform?.configuration.protocolWhitelist ??
+      const PlayerConfiguration().protocolWhitelist;
+  final List<String> options = <String>[
+    'seg_max_retry=5',
+    'strict=experimental',
+    'allowed_extensions=ALL',
+    'protocol_whitelist=[${whitelist.join(',')}]',
+    if (decryptionKeyHex.isNotEmpty) 'decryption_key=$decryptionKeyHex',
+  ];
+  return options.join(',');
+}
+
+/// 桌面端预加载当前流是否允许执行「静音短跑 + 回零 seek」主动预热。
+///
+/// 当前内置 libmpv（2026-11-23）不含 FFmpeg `038d8b6cfcf1`，对带独立外挂音轨
+/// 或 CENC 加密 DASH 分片流在缓冲后执行回退 `seek(0)` 会触发加密样本索引错位，
+/// 而预加载期尚未挂载日志恢复监听，可能令音轨或视频提前 EOF；此类流保持在
+/// `fastOpen(..., play: false)` 零 seek 首帧即可。
+bool shouldWarmUpDesktopPreload({
+  required bool hasAudioTrack,
+  required bool hasContentKey,
+  required bool isDash,
+  bool enabled = kEnableDesktopActiveWarmup,
+}) {
+  if (!enabled) {
+    return false;
+  }
+  return !hasAudioTrack && !(hasContentKey && isDash);
+}
+
 /// 桌面端是否应立即启动下一集预加载（含提前预加载与片尾兜底窗口）。
 ///
 /// 与 [shouldStartPreload] 互补：后者继续作为跨平台/单测的经典片尾窗口判据；
@@ -265,6 +333,7 @@ Future<bool> warmUpDesktopPreloadPlayer({
   required bool Function() isCancelled,
   Future<void> Function(Player player, String property, String value)
       setProperty = fastSetProperty,
+  Future<void> Function(Player player, List<String> args) command = fastCommand,
   Duration targetPosition = kDesktopWarmupTargetPosition,
   Duration stepTimeout = kDesktopWarmupStepTimeout,
   Duration zeroTolerance = kDesktopWarmupZeroTolerance,
@@ -292,7 +361,13 @@ Future<bool> warmUpDesktopPreloadPlayer({
       await fastPause(player);
     } catch (_) {}
     try {
-      await setProperty(player, 'audio-stream-silence', 'no');
+      await fastSetAudioStreamSilence(
+        player,
+        false,
+        reloadAudio: true,
+        setProperty: setProperty,
+        command: command,
+      );
     } catch (_) {}
   }
 
@@ -305,8 +380,17 @@ Future<bool> warmUpDesktopPreloadPlayer({
     try {
       await setProperty(player, 'hr-seek', 'yes');
     } catch (_) {}
+    // 仅在需要保留热待机静音流时以 `yes` + `ao-reload` 初始化 AO；
+    // `keepAudioSilence=false` 时显式按 `no` + `ao-reload` 跑帧，避免 AO
+    // 被锁死在 `AO_INIT_STREAM_SILENCE` 下无法释放系统音频会话。
     try {
-      await setProperty(player, 'audio-stream-silence', 'yes');
+      await fastSetAudioStreamSilence(
+        player,
+        keepAudioSilence,
+        reloadAudio: true,
+        setProperty: setProperty,
+        command: command,
+      );
     } catch (_) {}
     if (isCancelled()) {
       await abortSilently();
@@ -413,11 +497,6 @@ Future<bool> warmUpDesktopPreloadPlayer({
     if (!ok) {
       await abortSilently();
       return false;
-    }
-    if (!keepAudioSilence) {
-      try {
-        await setProperty(player, 'audio-stream-silence', 'no');
-      } catch (_) {}
     }
     await fastSetVolume(player, 0);
     return true;

@@ -993,4 +993,77 @@ void main() {
       isTrue,
     );
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  testWidgets('加密集切到明文集复用播放器时清空 decryption_key 且保留默认 demuxer-lavf-o', (
+    WidgetTester tester,
+  ) async {
+    final _EncryptedThenClearRepository repo = _EncryptedThenClearRepository();
+    final FakePlatformPlayer fake = FakePlatformPlayer();
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          catalogRepositoryProvider.overrideWithValue(MockCatalogRepository()),
+          playbackRepositoryProvider.overrideWithValue(repo),
+          rankRepositoryProvider.overrideWithValue(MockRankRepository()),
+        ],
+        child: MaterialApp(
+          theme: AppTheme.light,
+          home: PlayerScreen(
+            drama: mockHero,
+            environment: PlayerEnvironment(
+              now: clock.now,
+              platformPlayerFactory: () => fake,
+            ),
+          ),
+        ),
+      ),
+    );
+    await settle(tester);
+
+    expect(
+      fake.properties['demuxer-lavf-o'],
+      contains('decryption_key=00112233445566778899aabbccddeeff'),
+    );
+    expect(fake.properties['demuxer-lavf-o'], contains('seg_max_retry=5'));
+
+    // 切到明文第 2 集：复用同一播放器时须移除旧密钥并保留默认 HLS/协议白名单参数。
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await settle(tester);
+
+    final String? clearLavf = fake.properties['demuxer-lavf-o'];
+    expect(clearLavf, isNotNull);
+    expect(clearLavf, isNot(contains('decryption_key=')));
+    expect(clearLavf, contains('seg_max_retry=5'));
+    expect(clearLavf, contains('strict=experimental'));
+    expect(clearLavf, contains('allowed_extensions=ALL'));
+    expect(clearLavf, contains('protocol_whitelist=['));
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+}
+
+class _EncryptedThenClearRepository extends MockPlaybackRepository {
+  @override
+  Future<PlaybackBundle> resolve(String episodeId) async {
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    final bool encrypted = episodeId.endsWith('-ep1');
+    return PlaybackBundle(
+      episodeId: episodeId,
+      streams: <StreamInfo>[
+        StreamInfo(
+          definition: '1080p',
+          url: encrypted
+              ? 'https://cdn.example/ep1-enc.mp4'
+              : 'https://cdn.example/ep2-clear.m3u8',
+          backupUrl: '',
+          height: 1080,
+          hls: !encrypted,
+          protected: encrypted,
+        ),
+      ],
+      contentKeyHex: encrypted ? '00112233445566778899aabbccddeeff' : '',
+      durationSeconds: 888,
+    );
+  }
 }
