@@ -1573,6 +1573,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _setSuperResolutionSelection(mode, tier);
     if (mode == SuperResolutionMode.off) {
       _clearPreloadSuperResolutionIfNeeded();
+    } else if (_preloadSrState != null &&
+        !_preloadSrState!.matches(mode, tier)) {
+      _clearPreloadSuperResolutionIfNeeded(
+        targetMode: mode,
+        targetTier: tier,
+      );
     }
     _showPlayerSnackBar(message);
   }
@@ -3997,7 +4003,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     );
   }
 
-  void _clearPreloadSuperResolutionIfNeeded() {
+  void _clearPreloadSuperResolutionIfNeeded({
+    SuperResolutionMode? targetMode,
+    SuperResolutionTier? targetTier,
+  }) {
     if (!_superResolutionSupported) {
       return;
     }
@@ -4008,6 +4017,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     final Player? preload = _preloadPlayer;
     final PreloadSuperResolutionState? state = _preloadSrState;
     if (preload == null || state == null || state.failed) {
+      return;
+    }
+    if (targetMode != null &&
+        targetTier != null &&
+        state.matches(targetMode, targetTier)) {
       return;
     }
     unawaited(
@@ -4044,9 +4058,19 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             ))) {
       return;
     }
+    final bool selectionChanged = mode != _srMode || tier != _srTier;
     _setSuperResolutionSelection(mode, tier);
-    if (mode == SuperResolutionMode.off) {
-      _clearPreloadSuperResolutionIfNeeded();
+    if (shouldClearPreloadSuperResolution(
+      targetMode: mode,
+      targetTier: tier,
+      selectionChanged: selectionChanged,
+      backgroundCompileMode: superResolutionBackgroundCompileSupported(mode),
+      preloadState: _preloadSrState,
+    )) {
+      _clearPreloadSuperResolutionIfNeeded(
+        targetMode: mode == SuperResolutionMode.off ? null : mode,
+        targetTier: mode == SuperResolutionMode.off ? null : tier,
+      );
     }
     final Player? player = _player;
     // 播放器未就绪时仅记录偏好，待后续 attachPlayer 补发。
@@ -4108,14 +4132,23 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _srRuntime.relinquishBackgroundCompilePause(player);
       }
     }
-    if (player.state.playing || _preRollIgnited || _handoffCommitting) {
+    final bool wasHandoffActive = _preRollIgnited || _handoffCommitting;
+    if (player.state.playing || wasHandoffActive) {
       _cancelSeamlessHandoff(disposePreloadIfIgnited: true);
-    }
-    if (player.state.playing) {
       _resetSilenceOnPreload();
       if (identical(_silenceResetPlayer, player)) {
         _resetSilenceOnMain(player);
       }
+    }
+    if (shouldPauseWithoutToggleAfterHandoffCancel(
+      wasHandoffActive: wasHandoffActive,
+      mainPlaying: player.state.playing,
+    )) {
+      _persistProgressSafe();
+      if (!_controlsLocked && !(_miniPlayer && _miniPointerOutside)) {
+        _showControls(autoHide: false);
+      }
+      return;
     }
     player.playOrPause();
   }
@@ -5407,6 +5440,19 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         } catch (_) {}
         if (superseded()) {
           return;
+        }
+        if (preappliedSr != null &&
+            (_srMode == SuperResolutionMode.off ||
+                srResetEpoch != _srPreloadResetEpoch)) {
+          await _srRuntime.cancelPreloadSuperResolution(
+            player: player,
+            videoController: controller,
+            state: preappliedSr,
+          );
+          preappliedSr = null;
+          if (superseded()) {
+            return;
+          }
         }
       }
       _preloadVideoKey =
@@ -7899,6 +7945,37 @@ bool shouldPromotePreload({
 }) {
   return hasPreload && preloadEpisode == currentEpisode + 1;
 }
+
+/// 切换超分模式/档位时是否应作废预加载槽上的旧超分状态：
+/// 切到 `off` 或非后台预编译模式（如切换硬件 VPP / 快着色器 / 档位）时作废
+/// 不匹配的旧预挂状态，避免后续切到冷缓存后台编译模式时复活已放弃模式；
+/// 直接切到后台预编译模式（如 ArtCNN）时保留既有预挂模式作为编译期回退基线。
+@visibleForTesting
+bool shouldClearPreloadSuperResolution({
+  required SuperResolutionMode targetMode,
+  required SuperResolutionTier targetTier,
+  required bool selectionChanged,
+  required bool backgroundCompileMode,
+  PreloadSuperResolutionState? preloadState,
+}) {
+  if (targetMode == SuperResolutionMode.off) {
+    return true;
+  }
+  if (backgroundCompileMode) {
+    return false;
+  }
+  return selectionChanged ||
+      (preloadState != null && !preloadState.matches(targetMode, targetTier));
+}
+
+/// 在无缝交接窗口内按播放/暂停键取消交接后，若当前主播放器已处于暂停/播完态
+/// （如 EOF 门控切屏期间），直接保持暂停而不调用 `playOrPause()`，
+/// 避免把已播完的上一集从 00:00 重新起播。
+@visibleForTesting
+bool shouldPauseWithoutToggleAfterHandoffCancel({
+  required bool wasHandoffActive,
+  required bool mainPlaying,
+}) => wasHandoffActive && !mainPlaying;
 
 /// Windows 的备用播放器停在开头，至少缓存两秒（超短片缓存到片尾）。
 bool _windowsPreloadReady(Rect? texture, PlayerState state) =>

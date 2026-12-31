@@ -4,6 +4,7 @@ import 'dart:ui' show Rect;
 import 'package:apexduanju/player/seamless_handoff.dart';
 import 'package:apexduanju/player/shader_precompile.dart';
 import 'package:apexduanju/player/super_resolution.dart';
+import 'package:apexduanju/screens/player_screen.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_kit/media_kit.dart';
@@ -754,6 +755,46 @@ void main() {
         props.where(((String, String) p) => p.$1 == 'audio-stream-silence').last,
         ('audio-stream-silence', 'no'),
         reason: 'fastPlay 抛错后必须复位 audio-stream-silence',
+      );
+      await player.dispose();
+    });
+
+    testWidgets('warmUpDesktopPreloadPlayer 回零后持续缓冲超时时判失败并复位 audio-stream-silence', (
+      WidgetTester tester,
+    ) async {
+      final _BufferingOnSeekFakePlatformPlayer fake =
+          _BufferingOnSeekFakePlatformPlayer();
+      final Player player = Player(platformPlayer: fake);
+      await player.open(Media('https://example.com/ep2.mp4'), play: false);
+      final List<(String, String)> props = <(String, String)>[];
+
+      final Future<bool> warmFuture = warmUpDesktopPreloadPlayer(
+        player: player,
+        isCancelled: () => false,
+        stepTimeout: const Duration(milliseconds: 100),
+        keepAudioSilence: true,
+        setProperty: (Player _, String key, String value) async {
+          props.add((key, value));
+        },
+      );
+
+      await tester.pump();
+      // 阶段 1 推进成功，随后阶段 2 seek(0) 后持续处于 buffering=true 直到超时。
+      fake.tickPosition(const Duration(milliseconds: 150));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 120));
+      await tester.pump();
+
+      final bool warmed = await warmFuture;
+      expect(
+        warmed,
+        isFalse,
+        reason: '阶段 2 回零后仍处于 buffering 直到超时不得判为预热就绪',
+      );
+      expect(
+        props.where(((String, String) p) => p.$1 == 'audio-stream-silence').last,
+        ('audio-stream-silence', 'no'),
+        reason: '阶段 2 缓冲超时失败时必须复位 audio-stream-silence',
       );
       await player.dispose();
     });
@@ -2021,6 +2062,161 @@ void main() {
         await newPlayer.dispose();
       });
     });
+
+    test('切至其他非后台编译超分模式时作废旧预挂状态，再切冷缓存 ArtCNN 失败不复活旧模式', () async {
+      await runWindows(() async {
+        final _TestBridge preloadBridge = _TestBridge();
+        final FakePlatformPlayer preloadFake = FakePlatformPlayer();
+        final Player preloadPlayer = Player(platformPlayer: preloadFake);
+        final _FailingPrecompileBackend failingBackend =
+            _FailingPrecompileBackend();
+        SuperResolutionMode? fallbackMode;
+        SuperResolutionTier? fallbackTier;
+
+        final SuperResolutionRuntime runtime = SuperResolutionRuntime(
+          bridgeFactory: (_) => preloadBridge,
+          shaderPreparer: (_) async => r'C:\shaders',
+          shaderCacheDirProvider: () async => 'C:/cache',
+          shaderCacheWarmChecker: (
+            String cacheDir,
+            SuperResolutionMode mode,
+            SuperResolutionTier tier,
+            List<String> names,
+            String dir, {
+            int? width,
+            int? height,
+            String? hwdec,
+          }) async => false,
+          textureSizeSetter: (_, _, _) async {},
+          precompileBackend: failingBackend,
+          onBackgroundCompileFailed: (
+            String _,
+            SuperResolutionMode mode,
+            SuperResolutionTier tier,
+          ) {
+            fallbackMode = mode;
+            fallbackTier = tier;
+          },
+        );
+
+        final PreloadSuperResolutionState? preapplied = await runtime
+            .prewarmPreloadPlayer(
+              player: preloadPlayer,
+              videoController: null,
+              mode: SuperResolutionMode.anime4k,
+              tier: SuperResolutionTier.performance,
+            );
+        expect(preapplied, isNotNull);
+
+        // 同模式同档位无需清理；直切后台编译模式 ArtCNN 保留既有基线；
+        // 切至其他非后台编译模式（FSRCNN / 硬件 VPP / 不同档位）或 off 均须作废旧预挂。
+        expect(
+          shouldClearPreloadSuperResolution(
+            targetMode: SuperResolutionMode.anime4k,
+            targetTier: SuperResolutionTier.performance,
+            selectionChanged: false,
+            backgroundCompileMode: false,
+            preloadState: preapplied,
+          ),
+          isFalse,
+        );
+        expect(
+          shouldClearPreloadSuperResolution(
+            targetMode: SuperResolutionMode.artCnn,
+            targetTier: SuperResolutionTier.performance,
+            selectionChanged: true,
+            backgroundCompileMode: true,
+            preloadState: preapplied,
+          ),
+          isFalse,
+        );
+        expect(
+          shouldClearPreloadSuperResolution(
+            targetMode: SuperResolutionMode.fsrcnn,
+            targetTier: SuperResolutionTier.performance,
+            selectionChanged: true,
+            backgroundCompileMode: false,
+            preloadState: preapplied,
+          ),
+          isTrue,
+        );
+        expect(
+          shouldClearPreloadSuperResolution(
+            targetMode: SuperResolutionMode.anime4k,
+            targetTier: SuperResolutionTier.quality,
+            selectionChanged: true,
+            backgroundCompileMode: false,
+            preloadState: preapplied,
+          ),
+          isTrue,
+        );
+        expect(
+          shouldClearPreloadSuperResolution(
+            targetMode: SuperResolutionMode.off,
+            targetTier: SuperResolutionTier.performance,
+            selectionChanged: true,
+            backgroundCompileMode: false,
+            preloadState: preapplied,
+          ),
+          isTrue,
+        );
+
+        // 按判据作废旧预挂 Anime4K 后再切至冷缓存 ArtCNN 并提升：
+        // 编译失败不得复活已被切走的 Anime4K。
+        await runtime.cancelPreloadSuperResolution(
+          player: preloadPlayer,
+          videoController: null,
+          state: preapplied!,
+        );
+        preloadFake.emitVideoSize(1280, 720);
+        runtime.setMediaContext(media: 'https://example.com/ep2.mp4');
+        runtime.attachPlayer(
+          preloadPlayer,
+          null,
+          mode: SuperResolutionMode.artCnn,
+          tier: SuperResolutionTier.performance,
+          expectPlaying: true,
+          allowAutoPause: false,
+          preapplied: preapplied,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+
+        expect(failingBackend.calls, 1);
+        expect(fallbackMode, SuperResolutionMode.off);
+        expect(fallbackTier, SuperResolutionTier.performance);
+
+        runtime.dispose();
+        await preloadPlayer.dispose();
+      });
+    });
+  });
+
+  group('无缝交接取消后播停判定', () {
+    test('EOF 门控/播完态交接取消后保持暂停不再调用 playOrPause，避免重播上一集', () {
+      expect(
+        shouldPauseWithoutToggleAfterHandoffCancel(
+          wasHandoffActive: true,
+          mainPlaying: false,
+        ),
+        isTrue,
+      );
+      expect(
+        shouldPauseWithoutToggleAfterHandoffCancel(
+          wasHandoffActive: true,
+          mainPlaying: true,
+        ),
+        isFalse,
+        reason: '微抢跑期间主播放器仍在播放，取消交接后仍需调用 playOrPause 暂停主播放器',
+      );
+      expect(
+        shouldPauseWithoutToggleAfterHandoffCancel(
+          wasHandoffActive: false,
+          mainPlaying: false,
+        ),
+        isFalse,
+        reason: '非交接态在片尾暂停后按播放键仍应允许重播当前集',
+      );
+    });
   });
 }
 
@@ -2071,5 +2267,16 @@ class _ThrowingPlayFakePlatformPlayer extends FakePlatformPlayer {
   @override
   Future<void> play() async {
     throw StateError('play failed');
+  }
+}
+
+class _BufferingOnSeekFakePlatformPlayer extends FakePlatformPlayer {
+  @override
+  Future<void> seek(Duration duration) async {
+    await super.seek(duration);
+    state = state.copyWith(buffering: true);
+    if (!bufferingController.isClosed) {
+      bufferingController.add(true);
+    }
   }
 }

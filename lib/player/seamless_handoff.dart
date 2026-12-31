@@ -409,7 +409,7 @@ Future<bool> warmUpDesktopPreloadPlayer({
       await abortSilently();
       return false;
     }
-    final bool ok = didAdvance && player.state.position <= zeroTolerance;
+    final bool ok = didAdvance && settledAtZero();
     if (!ok) {
       await abortSilently();
       return false;
