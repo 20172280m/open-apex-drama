@@ -302,7 +302,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   static const Duration _cencSeekTargetTimeout = Duration(seconds: 4);
   Timer? _cencRecoverTimer;
   int _cencRecoverGeneration = 0;
+  int _cencRecoverRunId = 0;
   bool _cencRecoverInFlight = false;
+  bool _cencSuppressLog = false;
   bool _cencPlayIntent = true;
   bool _cencRecoverBlocked = false;
   bool _cencBlockedNotified = false;
@@ -1882,11 +1884,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _maybeFallbackDecode(event.text);
         if (isCencDemuxerFatalError(event.text) ||
             isCencEncryptionInfoError(event.text)) {
-          if (_cencRecoverInFlight) return;
+          if (_cencSuppressLog) return;
           if (!_loading && !_switchingQuality) {
             _cencPlayIntent = player.state.playing;
           }
           _lastDemuxerFatalAt = widget.environment.now();
+          if (_cencRecoverInFlight) return;
           _rememberCencPosition(player);
           _scheduleCencRecover(player);
         }
@@ -1896,9 +1899,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   void _resetCencRecoverState() {
     _cencRecoverGeneration++;
+    _cencRecoverRunId++;
     _cencRecoverTimer?.cancel();
     _cencRecoverTimer = null;
     _cencRecoverInFlight = false;
+    _cencSuppressLog = false;
     _cencPlayIntent = true;
     _cencRecoverBlocked = false;
     _cencBlockedNotified = false;
@@ -2043,9 +2048,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _cencRecoverBlocked = false;
     _cencBlockedNotified = false;
     _cencRecoverGeneration++;
+    final int runId = ++_cencRecoverRunId;
     _cencRecoverTimer?.cancel();
     _cencRecoverTimer = null;
     _cencRecoverInFlight = true;
+    _cencSuppressLog = true;
     debugPrint(
       fromCompleted
           ? '[player] CENC seek 异常导致主视频流提前结束，从 ${position.inSeconds}s 重新开流'
@@ -2062,9 +2069,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         playWhenReady: playWhenReady,
         directRetryBundle: bundle,
         fromCencRecovery: true,
-      ).whenComplete(() {
-        _cencRecoverInFlight = false;
-      }),
+        cencRecoverRunId: runId,
+      ),
     );
   }
 
@@ -2563,9 +2569,18 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     PlaybackBundle? directRetryBundle,
     String? forcedUrl,
     bool fromCencRecovery = false,
+    int? cencRecoverRunId,
   }) async {
+    void finishCencRecoveryRun() {
+      if (cencRecoverRunId != null && cencRecoverRunId == _cencRecoverRunId) {
+        _cencRecoverInFlight = false;
+        _cencSuppressLog = false;
+      }
+    }
+
     final Player? player = _player;
     if (player == null) {
+      finishCencRecoveryRun();
       return;
     }
     _lastKnownPosition = resumeFrom;
@@ -2575,6 +2590,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         : null;
     if (!fromCencRecovery) {
       _clearCencRecoverGuard();
+      _resetCencRecoverState();
     }
     final bool reusingPlayer = _openedEpisode != null;
     if (_superResolutionSupported && reusingPlayer) {
@@ -2868,19 +2884,30 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           _lastKnownPosition = target;
           _pendingSeekTarget = target;
           _pendingSeekTargetAt = widget.environment.now();
+          if (fromCencRecovery && cencRecoverRunId == _cencRecoverRunId) {
+            _cencSuppressLog = false;
+          }
           await player.seek(target);
         }
+      }
+      if (fromCencRecovery && cencRecoverRunId == _cencRecoverRunId) {
+        _cencSuppressLog = false;
       }
       // seek / 倍速设置等待期间可能已经切集，旧请求不能再改变新流的播停态。
       if (superseded()) return;
       bool currentPlayIntent() =>
           fromCencRecovery ? _cencPlayIntent : playWhenReady;
-      final bool shouldPlay = currentPlayIntent();
-      if (!shouldPlay) {
+      bool cencHitEofDuringSeek() =>
+          fromCencRecovery &&
+          _lastDemuxerFatalAt != null &&
+          player.state.completed;
+      final bool cencAlreadyCompleted = cencHitEofDuringSeek();
+      final bool shouldPlay = !cencAlreadyCompleted && currentPlayIntent();
+      if (!shouldPlay && !cencAlreadyCompleted) {
         await player.pause();
         if (superseded()) return;
       }
-      if (_superResolutionSupported && reusingPlayer) {
+      if (_superResolutionSupported && reusingPlayer && !cencAlreadyCompleted) {
         await _srRuntime.onStreamChanged(
           player,
           expectPlaying: shouldPlay,
@@ -2889,7 +2916,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         if (superseded()) return;
       }
       // 位置就位之后才决定播还是停，避免"先播一瞬再跳"。
-      final bool finalShouldPlay = currentPlayIntent();
+      final bool finalShouldPlay =
+          !cencHitEofDuringSeek() && currentPlayIntent();
       if (finalShouldPlay) {
         if (_superResolutionSupported) {
           await _srRuntime.playUnlessBackgroundCompilePaused(player);
@@ -2916,6 +2944,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           // 也不再出现；下一帧起就是正常播放的观感。
           _autoAdvanceTransition = false;
         });
+        finishCencRecoveryRun();
+        if (fromCencRecovery && _lastDemuxerFatalAt != null) {
+          if (player.state.completed) {
+            _maybeRecoverFromCencCompletion(player);
+          } else {
+            _scheduleCencRecover(player);
+          }
+        }
             _autoAdvanceTimeout?.cancel();
         _autoAdvanceTimeout = null;
         _scheduleFreezeFrameRelease();
@@ -2981,6 +3017,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         });
           }
     } finally {
+      finishCencRecoveryRun();
       if (!identical(warmedHead, _activeHead)) unawaited(warmedHead?.close());
       if (!identical(previousHead, _activeHead)) unawaited(previousHead?.close());
     }
@@ -6976,183 +7013,238 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       fontSize: 11,
       fontFeatures: <FontFeature>[FontFeature.tabularFigures()],
     );
-    return Stack(
-      children: <Widget>[
-        const Positioned.fill(
-          child: IgnorePointer(
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: <Color>[
-                    Colors.black38,
-                    Colors.transparent,
-                    Colors.transparent,
-                    Colors.black87,
-                  ],
-                  stops: <double>[0, 0.25, 0.75, 1],
-                ),
-              ),
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints constraints) {
+        // 原生最小短边 180pt（9:16 竖屏小窗最小 180×320）：宽度不足 208pt 时
+        // 左右切集键会与居中 ±10s 步进键横向相撞，改在中间区域上下两行排布。
+        final bool narrowSkipLayout = constraints.maxWidth < 208;
+        Widget buildCenterCapsule({required bool compact}) {
+          return DecoratedBox(
+            decoration: const ShapeDecoration(
+              color: Colors.black54,
+              shape: StadiumBorder(),
             ),
-          ),
-        ),
-        Positioned(
-          top: 2,
-          right: 4,
-          child: _GlassSquareButton(
-            icon: Icons.open_in_full_rounded,
-            tooltip: '返回播放窗口',
-            onPressed: _toggleMiniPlayer,
-          ),
-        ),
-        if (player != null && !_loading && _error == null) ...<Widget>[
-          Center(
-            child: DecoratedBox(
-              decoration: const ShapeDecoration(
-                color: Colors.black54,
-                shape: StadiumBorder(),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  _GlassSquareButton(
-                    icon: Icons.replay_10_rounded,
-                    tooltip: '后退 10 秒',
-                    onPressed: () => _seekBy(const Duration(seconds: -10)),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                _GlassSquareButton(
+                  icon: Icons.replay_10_rounded,
+                  tooltip: '后退 10 秒',
+                  onPressed: () => _seekBy(const Duration(seconds: -10)),
+                ),
+                ValueListenableBuilder<bool>(
+                  valueListenable: _danmakuPlaying,
+                  builder: (context, playing, _) => IconButton(
+                    tooltip: playing ? '暂停' : '播放',
+                    focusNode: _playButtonFocus,
+                    icon: Icon(
+                      playing
+                          ? Icons.pause_rounded
+                          : Icons.play_arrow_rounded,
+                    ),
+                    iconSize: compact ? 28 : 30,
+                    padding: compact ? EdgeInsets.zero : null,
+                    constraints: compact
+                        ? const BoxConstraints.tightFor(width: 40, height: 40)
+                        : null,
+                    color: Colors.white,
+                    onPressed: _togglePlay,
                   ),
-                  ValueListenableBuilder<bool>(
-                    valueListenable: _danmakuPlaying,
-                    builder: (context, playing, _) => IconButton(
-                      tooltip: playing ? '暂停' : '播放',
-                      focusNode: _playButtonFocus,
-                      icon: Icon(
-                        playing
-                            ? Icons.pause_rounded
-                            : Icons.play_arrow_rounded,
-                      ),
-                      iconSize: 30,
-                      color: Colors.white,
-                      onPressed: _togglePlay,
+                ),
+                _GlassSquareButton(
+                  icon: Icons.forward_10_rounded,
+                  tooltip: '前进 10 秒',
+                  onPressed: () => _seekBy(const Duration(seconds: 10)),
+                ),
+              ],
+            ),
+          );
+        }
+
+        Widget buildSkipButton({
+          required IconData icon,
+          required String tooltip,
+          required VoidCallback onPressed,
+        }) {
+          return DecoratedBox(
+            decoration: const BoxDecoration(
+              color: Colors.black54,
+              shape: BoxShape.circle,
+            ),
+            child: _GlassSquareButton(
+              icon: icon,
+              tooltip: tooltip,
+              onPressed: onPressed,
+            ),
+          );
+        }
+
+        return Stack(
+          children: <Widget>[
+            const Positioned.fill(
+              child: IgnorePointer(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: <Color>[
+                        Colors.black38,
+                        Colors.transparent,
+                        Colors.transparent,
+                        Colors.black87,
+                      ],
+                      stops: <double>[0, 0.25, 0.75, 1],
                     ),
                   ),
-                  _GlassSquareButton(
-                    icon: Icons.forward_10_rounded,
-                    tooltip: '前进 10 秒',
-                    onPressed: () => _seekBy(const Duration(seconds: 10)),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          // 左右两侧切集：避开顶部返回键与底部进度条，只在中间窄带内占
-          // 36pt 边条，中间空白区域仍留给小窗拖动（下层 GestureDetector）。
-          Positioned(
-            left: 4,
-            top: 42,
-            bottom: 50,
-            child: Center(
-              child: DecoratedBox(
-                decoration: const BoxDecoration(
-                  color: Colors.black54,
-                  shape: BoxShape.circle,
-                ),
-                child: _GlassSquareButton(
-                  icon: Icons.skip_previous_rounded,
-                  tooltip: '上一集',
-                  onPressed: _playPrevious,
                 ),
               ),
             ),
-          ),
-          Positioned(
-            right: 4,
-            top: 42,
-            bottom: 50,
-            child: Center(
-              child: DecoratedBox(
-                decoration: const BoxDecoration(
-                  color: Colors.black54,
-                  shape: BoxShape.circle,
-                ),
-                child: _GlassSquareButton(
-                  icon: Icons.skip_next_rounded,
-                  tooltip: '下一集',
-                  onPressed: _playNext,
-                ),
+            Positioned(
+              top: 2,
+              right: 4,
+              child: _GlassSquareButton(
+                icon: Icons.open_in_full_rounded,
+                tooltip: '返回播放窗口',
+                onPressed: _toggleMiniPlayer,
               ),
             ),
-          ),
-          Positioned(
-            left: 10,
-            right: 10,
-            bottom: 2,
-            child: StreamBuilder<Duration>(
-              stream: player.stream.duration,
-              initialData: player.state.duration,
-              builder: (context, snapshot) {
-                final Duration total = snapshot.data ?? Duration.zero;
-                return ValueListenableBuilder<Duration>(
-                  valueListenable: _danmakuClock,
-                  builder: (context, position, _) {
-                    final double fraction =
-                        _miniSeekPreview ??
-                        (total.inMilliseconds > 0
-                            ? (position.inMilliseconds / total.inMilliseconds)
-                                  .clamp(0.0, 1.0)
-                            : 0.0);
-                    return Row(
+            if (player != null && !_loading && _error == null) ...<Widget>[
+              if (narrowSkipLayout)
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  top: 40,
+                  bottom: 52,
+                  child: Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
                       children: <Widget>[
-                        Text(
-                          _formatDuration(total * fraction),
-                          style: timeStyle,
-                        ),
-                        Expanded(
-                          child: _EscapableSlider(
-                            builder: (FocusNode node) => Slider(
-                            focusNode: node,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 14,
+                        buildCenterCapsule(compact: true),
+                        const SizedBox(height: 6),
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            buildSkipButton(
+                              icon: Icons.skip_previous_rounded,
+                              tooltip: '上一集',
+                              onPressed: _playPrevious,
                             ),
-                            activeColor: AppTokens.immersiveAccent,
-                            inactiveColor: Colors.white38,
-                            thumbColor: Colors.white,
-                            value: fraction,
-                            semanticFormatterCallback: (value) =>
-                                _formatDuration(total * value),
-                            onChangeStart: (value) {
-                              _cancelControlsHide();
-                              setState(() => _miniSeekPreview = value);
-                            },
-                            onChanged: total > Duration.zero
-                                ? (value) =>
-                                      setState(() => _miniSeekPreview = value)
-                                : null,
-                            onChangeEnd: (value) {
-                              _seekToFraction(value);
-                              setState(() => _miniSeekPreview = null);
-                              if (_miniPlayer &&
-                                  _miniPointerOutside &&
-                                  _activePointers.isEmpty) {
-                                _hideControlsNow();
-                              } else {
-                                _scheduleControlsHide();
-                              }
-                            },
+                            const SizedBox(width: 16),
+                            buildSkipButton(
+                              icon: Icons.skip_next_rounded,
+                              tooltip: '下一集',
+                              onPressed: _playNext,
                             ),
-                          ),
+                          ],
                         ),
-                        Text(_formatDuration(total), style: timeStyle),
                       ],
+                    ),
+                  ),
+                )
+              else ...<Widget>[
+                Center(child: buildCenterCapsule(compact: false)),
+                // 左右两侧切集：避开顶部返回键与底部进度条，只在中间窄带内占
+                // 36pt 边条，中间空白区域仍留给小窗拖动（下层 GestureDetector）。
+                Positioned(
+                  left: 4,
+                  top: 42,
+                  bottom: 50,
+                  child: Center(
+                    child: buildSkipButton(
+                      icon: Icons.skip_previous_rounded,
+                      tooltip: '上一集',
+                      onPressed: _playPrevious,
+                    ),
+                  ),
+                ),
+                Positioned(
+                  right: 4,
+                  top: 42,
+                  bottom: 50,
+                  child: Center(
+                    child: buildSkipButton(
+                      icon: Icons.skip_next_rounded,
+                      tooltip: '下一集',
+                      onPressed: _playNext,
+                    ),
+                  ),
+                ),
+              ],
+              Positioned(
+                left: 10,
+                right: 10,
+                bottom: 2,
+                child: StreamBuilder<Duration>(
+                  stream: player.stream.duration,
+                  initialData: player.state.duration,
+                  builder: (context, snapshot) {
+                    final Duration total = snapshot.data ?? Duration.zero;
+                    return ValueListenableBuilder<Duration>(
+                      valueListenable: _danmakuClock,
+                      builder: (context, position, _) {
+                        final double fraction =
+                            _miniSeekPreview ??
+                            (total.inMilliseconds > 0
+                                ? (position.inMilliseconds /
+                                          total.inMilliseconds)
+                                      .clamp(0.0, 1.0)
+                                : 0.0);
+                        return Row(
+                          children: <Widget>[
+                            Text(
+                              _formatDuration(total * fraction),
+                              style: timeStyle,
+                            ),
+                            Expanded(
+                              child: _EscapableSlider(
+                                builder: (FocusNode node) => Slider(
+                                  focusNode: node,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 14,
+                                  ),
+                                  activeColor: AppTokens.immersiveAccent,
+                                  inactiveColor: Colors.white38,
+                                  thumbColor: Colors.white,
+                                  value: fraction,
+                                  semanticFormatterCallback: (value) =>
+                                      _formatDuration(total * value),
+                                  onChangeStart: (value) {
+                                    _cancelControlsHide();
+                                    setState(() => _miniSeekPreview = value);
+                                  },
+                                  onChanged: total > Duration.zero
+                                      ? (value) => setState(
+                                            () => _miniSeekPreview = value,
+                                          )
+                                      : null,
+                                  onChangeEnd: (value) {
+                                    _seekToFraction(value);
+                                    setState(() => _miniSeekPreview = null);
+                                    if (_miniPlayer &&
+                                        _miniPointerOutside &&
+                                        _activePointers.isEmpty) {
+                                      _hideControlsNow();
+                                    } else {
+                                      _scheduleControlsHide();
+                                    }
+                                  },
+                                ),
+                              ),
+                            ),
+                            Text(_formatDuration(total), style: timeStyle),
+                          ],
+                        );
+                      },
                     );
                   },
-                );
-              },
-            ),
-          ),
-        ],
-      ],
+                ),
+              ),
+            ],
+          ],
+        );
+      },
     );
   }
 

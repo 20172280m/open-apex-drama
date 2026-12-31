@@ -29,6 +29,10 @@ int _openCount(FakePlatformPlayer player) => player.calls
 
 /// 第 1 集模拟分段电影（带独立音轨），第 2 集模拟单文件短剧（无独立音轨）。
 class _MoviePlaybackRepository extends MockPlaybackRepository {
+  _MoviePlaybackRepository({this.allEpisodesHaveAudio = false});
+
+  final bool allEpisodesHaveAudio;
+
   @override
   Future<PlaybackBundle> resolve(String episodeId) async {
     await Future<void>.delayed(const Duration(milliseconds: 50));
@@ -44,8 +48,42 @@ class _MoviePlaybackRepository extends MockPlaybackRepository {
         ),
       ],
       durationSeconds: 888,
-      audioUrl: episodeId.endsWith('-ep1') ? _movieAudioUrl : '',
+      audioUrl: allEpisodesHaveAudio || episodeId.endsWith('-ep1')
+          ? _movieAudioUrl
+          : '',
     );
+  }
+}
+
+/// 可在 seek / open 节点注入 CENC 二次失败或慢加载时序的假播放器。
+class _CencHookFakePlayer extends FakePlatformPlayer {
+  void Function(int seekCount, Duration target)? onSeek;
+  bool holdDurationOnNextOpen = false;
+  int _seekCount = 0;
+
+  @override
+  Future<void> open(Playable playable, {bool play = true}) async {
+    if (!holdDurationOnNextOpen) {
+      await super.open(playable, play: play);
+      return;
+    }
+    holdDurationOnNextOpen = false;
+    calls.add('open:${(playable as Media).uri}');
+    state = state.copyWith(
+      playing: play,
+      completed: false,
+      position: Duration.zero,
+      duration: Duration.zero,
+    );
+    completedController.add(false);
+    playingController.add(play);
+  }
+
+  @override
+  Future<void> seek(Duration duration) async {
+    _seekCount++;
+    await super.seek(duration);
+    onSeek?.call(_seekCount, duration);
   }
 }
 
@@ -764,6 +802,195 @@ void main() {
           .where((String call) => call.startsWith('seek:0:00:30'))
           .length,
       2,
+    );
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  testWidgets('CENC 恢复重开后自身 seek 二次报错并提前 EOF 时命中守卫不误跳集', (
+    WidgetTester tester,
+  ) async {
+    final _CencHookFakePlayer hookPlayer = _CencHookFakePlayer();
+    hookPlayer.onSeek = (int seekCount, Duration _) {
+      if (seekCount == 1) {
+        hookPlayer.emitMpvLog(_fatalErrorText);
+      }
+    };
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          catalogRepositoryProvider.overrideWithValue(MockCatalogRepository()),
+          playbackRepositoryProvider.overrideWithValue(
+            _MoviePlaybackRepository(),
+          ),
+          rankRepositoryProvider.overrideWithValue(MockRankRepository()),
+        ],
+        child: MaterialApp(
+          theme: AppTheme.light,
+          home: PlayerScreen(
+            drama: mockHero,
+            environment: PlayerEnvironment(
+              now: clock.now,
+              platformPlayerFactory: () => hookPlayer,
+            ),
+          ),
+        ),
+      ),
+    );
+    await settle(tester);
+
+    hookPlayer.tickPosition(const Duration(seconds: 30));
+    await tester.pump();
+    hookPlayer.emitMpvLog(_cencErrorText);
+    await settle(tester);
+    expect(_openCount(hookPlayer), 2);
+    expect(find.text('该位置连续异常，请拖动进度条重试'), findsOneWidget);
+
+    // 恢复开流结束后的提前 EOF：应被守卫拦截，不能按自然播完跳到第 2 集。
+    hookPlayer.emitEpisodeEnd();
+    await settle(tester);
+    expect(_openCount(hookPlayer), 2);
+    expect(hookPlayer.audioFiles, <String>[_movieAudioUrl]);
+
+    // 用户按播放键应可手动重试并从 30s 重开。
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.pump();
+    await settle(tester);
+    expect(_openCount(hookPlayer), 3);
+    expect(
+      hookPlayer.calls
+          .where((String call) => call.startsWith('seek:0:00:30'))
+          .length,
+      2,
+    );
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  testWidgets('CENC 恢复 seek 期间即提前 EOF 时不再调用 play 且命中守卫', (
+    WidgetTester tester,
+  ) async {
+    final _CencHookFakePlayer hookPlayer = _CencHookFakePlayer();
+    hookPlayer.onSeek = (int seekCount, Duration _) {
+      if (seekCount == 1) {
+        hookPlayer.emitMpvLog(_fatalErrorText);
+        hookPlayer.emitEpisodeEnd();
+      }
+    };
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          catalogRepositoryProvider.overrideWithValue(MockCatalogRepository()),
+          playbackRepositoryProvider.overrideWithValue(
+            _MoviePlaybackRepository(),
+          ),
+          rankRepositoryProvider.overrideWithValue(MockRankRepository()),
+        ],
+        child: MaterialApp(
+          theme: AppTheme.light,
+          home: PlayerScreen(
+            drama: mockHero,
+            environment: PlayerEnvironment(
+              now: clock.now,
+              platformPlayerFactory: () => hookPlayer,
+            ),
+          ),
+        ),
+      ),
+    );
+    await settle(tester);
+
+    hookPlayer.tickPosition(const Duration(seconds: 30));
+    await tester.pump();
+    hookPlayer.emitMpvLog(_cencErrorText);
+    await settle(tester);
+
+    expect(_openCount(hookPlayer), 2);
+    final int secondOpen = hookPlayer.calls.lastIndexWhere(
+      (String call) => call.startsWith('open:'),
+    );
+    expect(
+      hookPlayer.calls.skip(secondOpen + 1).contains('play'),
+      isFalse,
+      reason: 'seek 期间已触发提前 EOF 时不能再调用 play() 导致位置回零',
+    );
+    expect(find.text('该位置连续异常，请拖动进度条重试'), findsOneWidget);
+    expect(hookPlayer.audioFiles, <String>[_movieAudioUrl]);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.pump();
+    await settle(tester);
+    expect(_openCount(hookPlayer), 3);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  testWidgets('旧 CENC 恢复被切集取代并滞后超时结束时不会清零新一轮恢复态', (
+    WidgetTester tester,
+  ) async {
+    final _CencHookFakePlayer hookPlayer = _CencHookFakePlayer();
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          catalogRepositoryProvider.overrideWithValue(MockCatalogRepository()),
+          playbackRepositoryProvider.overrideWithValue(
+            _MoviePlaybackRepository(allEpisodesHaveAudio: true),
+          ),
+          rankRepositoryProvider.overrideWithValue(MockRankRepository()),
+        ],
+        child: MaterialApp(
+          theme: AppTheme.light,
+          home: PlayerScreen(
+            drama: mockHero,
+            environment: PlayerEnvironment(
+              now: clock.now,
+              platformPlayerFactory: () => hookPlayer,
+            ),
+          ),
+        ),
+      ),
+    );
+    await settle(tester);
+
+    // 第 1 集触发 CENC 恢复，让其卡在 _durationWhenLoaded（6 秒超时）。
+    hookPlayer.tickPosition(const Duration(seconds: 30));
+    await tester.pump();
+    hookPlayer.holdDurationOnNextOpen = true;
+    hookPlayer.emitMpvLog(_cencErrorText);
+    await tester.pump(const Duration(milliseconds: 130));
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(_openCount(hookPlayer), 2);
+
+    // 切到第 2 集并完成开流（此时旧恢复的 duration 等待仍在途，约剩 5.5 秒）。
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await settle(tester);
+    expect(_openCount(hookPlayer), 3);
+
+    // 推进到旧恢复 6 秒超时即将触发前 200ms，在第 2 集发起新一轮 CENC 恢复。
+    await tester.pump(const Duration(milliseconds: 2800));
+    hookPlayer.tickPosition(const Duration(seconds: 40));
+    await tester.pump();
+    hookPlayer.emitMpvLog(_cencErrorText);
+    await tester.pump(const Duration(milliseconds: 130));
+
+    // 越过旧恢复的 6 秒超时，新恢复仍在等待开流；此时按空格仍应切换恢复意图，
+    // 而不被旧恢复滞后结束清零 _cencRecoverInFlight。
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await settle(tester);
+
+    expect(_openCount(hookPlayer), 4);
+    expect(
+      hookPlayer.state.playing,
+      isFalse,
+      reason: '旧恢复滞后结束后，新恢复期间的暂停操作仍应生效',
+    );
+    expect(
+      hookPlayer.calls.any((String call) => call.startsWith('seek:0:00:40')),
+      isTrue,
     );
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 }
