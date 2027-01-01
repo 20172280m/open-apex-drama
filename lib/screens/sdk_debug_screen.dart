@@ -9,12 +9,14 @@ import '../data/repository/repositories.dart';
 import '../models/catalog.dart';
 import '../models/drama.dart';
 import '../models/playback.dart';
+import '../player/player_environment.dart';
 import '../player/video_output.dart';
 import '../providers/data_providers.dart';
 import '../theme/app_colors.dart';
 import '../widgets/duo_layout.dart';
 import '../widgets/page_header.dart';
 import '../widgets/page_layout.dart';
+import '../widgets/ui_scale_scope.dart';
 
 /// SDK 链路 POC 页：发现/搜索 → 分集 → 播放解析 → media_kit 试播。
 /// 面向开发调试，界面从简，日志驱动。
@@ -277,6 +279,14 @@ class _SdkDebugScreenState extends ConsumerState<SdkDebugScreen> {
       _log('设置 UA 失败: $error');
     }
 
+    if (bundle != null) {
+      try {
+        await applyExternalAudioTrack(player, bundle);
+      } catch (error) {
+        _log('设置独立音轨失败: $error');
+      }
+    }
+
     await player.open(Media(stream.url));
 
     bool gotVideo = false;
@@ -359,6 +369,7 @@ class _SdkDebugScreenState extends ConsumerState<SdkDebugScreen> {
                       children: <Widget>[
                         Expanded(
                           child: TextField(
+                            contextMenuBuilder: UiScaleScope.buildTextContextMenu,
                             controller: _queryController,
                             decoration: const InputDecoration(
                               isDense: true,

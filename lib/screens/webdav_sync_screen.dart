@@ -16,6 +16,7 @@ import '../widgets/app_pill_button.dart';
 import '../widgets/duo_layout.dart';
 import '../widgets/page_header.dart';
 import '../widgets/page_layout.dart';
+import '../widgets/ui_scale_scope.dart';
 
 /// 打开 WebDAV 云同步管理页（设置页与追剧页右上角设置图标共用）。
 Future<void> openWebDavSync(BuildContext context) {
@@ -735,6 +736,7 @@ class _FieldRow extends StatelessWidget {
                       canRequestFocus: false,
                       onKeyEvent: onKeyEvent,
                       child: TextField(
+                        contextMenuBuilder: UiScaleScope.buildTextContextMenu,
                         controller: controller,
                         focusNode: focusNode,
                         onTap: onTap,

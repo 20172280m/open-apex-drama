@@ -2,6 +2,7 @@ import 'package:apexduanju/app_state/danmaku_prefs.dart';
 import 'package:apexduanju/app_state/playback_prefs.dart';
 import 'package:apexduanju/screens/playback_settings_screen.dart';
 import 'package:apexduanju/theme/app_theme.dart';
+import 'package:apexduanju/widgets/setting_tile.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -18,6 +19,7 @@ void main() {
         kDefaultDesktopControlsHideSeconds;
     preferredDefinitionNotifier.value = '';
     autoPlayNotifier.value = true;
+    fullscreenClockNotifier.value = false;
     danmakuEnabledNotifier.value = true;
     danmakuSettingsNotifier.value = const DanmakuSettings();
     superResolutionModeNotifier.value = 'off';
@@ -88,7 +90,13 @@ void main() {
   testWidgets('自动连播开关写入全局偏好', (WidgetTester tester) async {
     await pumpScreen(tester);
 
-    await tester.tap(find.byType(Switch).first);
+    // 按行内 Switch 定位，避免上方新增开关后按首个 Switch 下标点错行。
+    final Finder autoPlayRow = find.widgetWithText(SettingTile, '自动连播下一集');
+    await tester.ensureVisible(autoPlayRow);
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.descendant(of: autoPlayRow, matching: find.byType(Switch)),
+    );
     await tester.pumpAndSettle();
 
     expect(autoPlayNotifier.value, isFalse);
@@ -99,7 +107,11 @@ void main() {
   testWidgets('弹幕字号档位与播放页面板共用同一份设置', (WidgetTester tester) async {
     await pumpScreen(tester);
 
-    await tester.ensureVisible(find.text('大'));
+    await tester.scrollUntilVisible(
+      find.text('大'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
     await tester.pumpAndSettle();
     await tester.tap(find.text('大'));
     await tester.pumpAndSettle();

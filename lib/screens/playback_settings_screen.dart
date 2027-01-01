@@ -185,6 +185,32 @@ class _PlaybackSettingsScreenState extends State<PlaybackSettingsScreen> {
                             );
                           },
                     ),
+                  // 全屏北京时间（issue #202）：issue 只提 Android，其它平台
+                  // 顶栏/系统栏形态不同，先只在 Android 提供开关。
+                  // 用 defaultTargetPlatform 与视频兼容输出一致，测试可覆盖。
+                  if (defaultTargetPlatform == TargetPlatform.android)
+                    ValueListenableBuilder<bool>(
+                      valueListenable: fullscreenClockNotifier,
+                      builder:
+                          (
+                            BuildContext context,
+                            bool enabled,
+                            Widget? child,
+                          ) {
+                            return SettingTile(
+                              icon: Icons.schedule_rounded,
+                              title: '全屏显示北京时间',
+                              trailing: Switch(
+                                value: enabled,
+                                onChanged: (bool value) => unawaited(
+                                  saveFullscreenClock(value),
+                                ),
+                                materialTapTargetSize:
+                                    MaterialTapTargetSize.shrinkWrap,
+                              ),
+                            );
+                          },
+                    ),
                   ValueListenableBuilder<bool>(
                     valueListenable: autoPlayNotifier,
                     builder:

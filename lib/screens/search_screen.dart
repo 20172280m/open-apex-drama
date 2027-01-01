@@ -28,6 +28,7 @@ import '../widgets/page_layout.dart';
 import '../widgets/section_header.dart';
 import '../widgets/soft_chip.dart';
 import '../widgets/tv_search_keyboard.dart';
+import '../widgets/ui_scale_scope.dart';
 import 'drama_detail_screen.dart';
 
 /// 搜索页入口：压栈全屏搜索页。
@@ -499,6 +500,7 @@ class _SearchBodyState extends ConsumerState<_SearchBody>
                 canRequestFocus: false,
                 onKeyEvent: _handleTvConfirmKey,
                 child: TextField(
+                contextMenuBuilder: UiScaleScope.buildTextContextMenu,
                 controller: _controller,
                 focusNode: _focusNode,
                 autofocus: true,

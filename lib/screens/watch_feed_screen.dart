@@ -835,6 +835,7 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
         'user-agent',
         kCdnUserAgent,
       );
+      await applyExternalAudioTrack(media.player, media.bundle);
       await media.player.setVolume(0);
       if (!_isAttached(media)) return false;
       await media.player.open(Media(media.stream.url), play: false);

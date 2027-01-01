@@ -474,6 +474,134 @@ void main() {
     });
   });
 
+  group('侧边栏宽度结算', () {
+    double pageWidth(WidgetTester tester, Type page) => MediaQuery.sizeOf(
+      tester.element(find.byType(page, skipOffstage: false)),
+    ).width;
+
+    testWidgets('桌面：内容按扣掉侧边栏的宽度排版，收起动画不逐帧重建', (
+      WidgetTester tester,
+    ) async {
+      _resize(
+        tester,
+        const Size(1000, 800),
+        insets: FakeViewPadding.zero,
+      );
+      addTearDown(tester.view.reset);
+      await _pump(tester);
+      expect(find.byType(AppSideNav), findsOneWidget);
+      expect(pageWidth(tester, HomeScreen), 1000 - AppSideNav.width);
+      expect(pageWidth(tester, WatchFeedScreen), 1000 - AppSideNav.width);
+
+      await tester.tap(
+        find.byIcon(Icons.keyboard_double_arrow_left_rounded),
+      );
+      await tester.pump();
+      expect(pageWidth(tester, HomeScreen), 1000 - AppSideNav.collapsedWidth);
+      // 动画中途：侧边栏还在变，页面的排版宽度已经是目标值，且不再重建。
+      final Widget grid = tester.widget(
+        find
+            .descendant(
+              of: find.byType(HomeScreen),
+              matching: find.byType(CustomScrollView),
+            )
+            .first,
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(
+        tester.getSize(find.byType(AppSideNav)).width,
+        inExclusiveRange(AppSideNav.collapsedWidth, AppSideNav.width),
+      );
+      expect(
+        tester.widget(
+          find
+              .descendant(
+                of: find.byType(HomeScreen),
+                matching: find.byType(CustomScrollView),
+              )
+              .first,
+        ),
+        same(grid),
+      );
+      await tester.pumpAndSettle();
+    });
+
+    _testIos('普通 iPhone 横屏：侧边栏含左刘海，右侧由内容让', (
+      WidgetTester tester,
+    ) async {
+      const Size window = Size(874, 402);
+      _resize(
+        tester,
+        window,
+        insets: const FakeViewPadding(left: 59, right: 59, bottom: 21),
+      );
+      await _pump(tester);
+      const double nav = AppSideNav.width + 59;
+      expect(tester.getSize(find.byType(AppSideNav)).width, nav);
+      expect(pageWidth(tester, HomeScreen), window.width - nav - 59);
+      final Rect home = tester.getRect(find.byType(HomeScreen));
+      expect(home.left, nav);
+      expect(home.right, window.width - 59);
+      // 条目区不替右侧刘海让位，仍是完整的 178 宽。
+      expect(
+        tester
+            .getSize(
+              find
+                  .ancestor(
+                    of: find.descendant(
+                      of: find.byType(AppSideNav),
+                      matching: find.text('首页'),
+                    ),
+                    matching: find.byType(InkWell),
+                  )
+                  .first,
+            )
+            .width,
+        greaterThan(150),
+      );
+    });
+
+    testWidgets('有侧边栏时首页与分类宽度和海报比例不依赖列数策略', (
+      WidgetTester tester,
+    ) async {
+      addTearDown(tester.view.reset);
+      for (final Size window in <Size>[
+        const Size(1080, 720),
+        const Size(800, 600),
+        const Size(1000, 800),
+      ]) {
+        _resize(tester, window, insets: FakeViewPadding.zero);
+        await _pump(tester);
+        for (int pass = 0; pass < 2; pass++) {
+          if (pass == 1) {
+            await tester.tap(
+              find.byIcon(Icons.keyboard_double_arrow_left_rounded),
+            );
+            await tester.pumpAndSettle();
+          }
+          for (final (int index, String label, Finder page) in <(int, String, Finder)>[
+            (0, '首页', find.byType(HomeScreen)),
+            (1, '分类', find.byType(CategoryScreen)),
+          ]) {
+            final Finder navItem = find
+                .descendant(
+                  of: find.byType(AppSideNav),
+                  matching: find.byType(InkWell),
+                )
+                .at(index);
+            await tester.ensureVisible(navItem);
+            await tester.pumpAndSettle();
+            await tester.tap(navItem);
+            await _settle(tester);
+            _expectUnsquashedPage(tester, page, label: label, window: window);
+          }
+        }
+        await tester.pumpWidget(const SizedBox());
+        await tester.pump(const Duration(seconds: 1));
+      }
+    });
+  });
+
   group('其它设备的榜单 / 最近更新入口', () {
     testWidgets('有侧边栏时榜单直接切页签，不 push', (WidgetTester tester) async {
       _resize(
@@ -524,6 +652,42 @@ void main() {
       }
     });
   });
+}
+
+void _expectUnsquashedPage(
+  WidgetTester tester,
+  Finder page, {
+  required String label,
+  required Size window,
+}) {
+  expect(page, findsOneWidget);
+  final double logicalWidth = MediaQuery.sizeOf(tester.element(page)).width;
+  final double physicalWidth = tester.getSize(page).width;
+  expect(
+    logicalWidth,
+    closeTo(physicalWidth, 0.01),
+    reason: '${window.width}x${window.height} $label 的 MediaQuery 宽度应等于实际排版宽度',
+  );
+
+  // 只约束海报不被横向压扁的比例区间，不限定网格具体列数。
+  final Finder posters = find.descendant(
+    of: page,
+    matching: find.descendant(
+      of: find.byType(DramaCard),
+      matching: find.byType(PosterArtwork),
+    ),
+  );
+  expect(posters, findsWidgets);
+  final int count = posters.evaluate().length;
+  for (int i = 0; i < count; i++) {
+    final Size poster = tester.getSize(posters.at(i));
+    if (poster.width == 0 || poster.height == 0) continue;
+    expect(
+      poster.width / poster.height,
+      inInclusiveRange(0.64, 0.82),
+      reason: '${window.width}x${window.height} $label 海报不应被压扁',
+    );
+  }
 }
 
 List<WatchSnapshot> _snapshots() => <WatchSnapshot>[
