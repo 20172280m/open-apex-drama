@@ -214,4 +214,67 @@ void main() {
 
     await finishPendingTimers(tester);
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  Future<void> expectNarrowMiniLayoutValid(
+    WidgetTester tester,
+    Size miniSize,
+  ) async {
+    await pumpMiniPlayer(tester, miniSize: miniSize);
+
+    final Finder prev = find.byTooltip('上一集').hitTestable();
+    final Finder next = find.byTooltip('下一集').hitTestable();
+    final Finder back10 = find.byTooltip('后退 10 秒').hitTestable();
+    final Finder fwd10 = find.byTooltip('前进 10 秒').hitTestable();
+    final Finder exit = find.byTooltip('返回播放窗口').hitTestable();
+    final Finder pauseButton = find.byTooltip('暂停').hitTestable();
+    final Finder playControl = pauseButton.evaluate().isNotEmpty
+        ? pauseButton
+        : find.byTooltip('播放').hitTestable();
+    final Finder slider = find.byType(Slider);
+
+    expect(prev, findsOneWidget);
+    expect(next, findsOneWidget);
+    expect(back10, findsOneWidget);
+    expect(fwd10, findsOneWidget);
+    expect(playControl, findsOneWidget);
+
+    final List<(String, Rect)> rects = <(String, Rect)>[
+      ('上一集', tester.getRect(prev)),
+      ('下一集', tester.getRect(next)),
+      ('后退 10 秒', tester.getRect(back10)),
+      ('前进 10 秒', tester.getRect(fwd10)),
+      ('播放/暂停', tester.getRect(playControl)),
+      ('返回播放窗口', tester.getRect(exit)),
+      ('进度条', tester.getRect(slider)),
+    ];
+    for (int i = 0; i < rects.length; i++) {
+      for (int j = i + 1; j < rects.length; j++) {
+        expect(
+          rects[i].$2.overlaps(rects[j].$2),
+          isFalse,
+          reason:
+              '$miniSize 下 ${rects[i].$1}(${rects[i].$2}) 不应与 ${rects[j].$1}(${rects[j].$2}) 重叠',
+        );
+      }
+    }
+
+    final int before = openCount();
+    await tester.tap(next);
+    await settle(tester);
+    expect(openCount(), greaterThan(before));
+
+    await tester.dragFrom(const Offset(14, 20), const Offset(30, 10));
+    await tester.pump();
+    expect(miniCalls.any((MethodCall c) => c.method == 'drag'), isTrue);
+
+    await finishPendingTimers(tester);
+  }
+
+  testWidgets('原生最小宽度竖屏小窗（180x320）切集键不与步进键重叠', (WidgetTester tester) async {
+    await expectNarrowMiniLayoutValid(tester, const Size(180, 320));
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  testWidgets('原生最小宽度方形小窗（180x180）切集键不与步进键重叠', (WidgetTester tester) async {
+    await expectNarrowMiniLayoutValid(tester, const Size(180, 180));
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 }

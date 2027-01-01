@@ -33,6 +33,7 @@ import '../player/playback_recovery.dart';
 import '../player/player_environment.dart';
 import '../player/player_stage_layout.dart';
 import '../player/screen_rotation.dart';
+import '../player/seamless_handoff.dart';
 import '../player/sleep_timer.dart';
 import '../player/super_resolution.dart';
 import '../player/video_output.dart';
@@ -162,6 +163,8 @@ class PlayerScreen extends ConsumerStatefulWidget {
     this.environment = PlayerEnvironment.live,
     this.localEpisodeId,
     this.superResolutionRuntimeFactory,
+    this.castDevicePicker,
+    this.castControllerFactory,
   });
 
   final Drama drama;
@@ -178,6 +181,14 @@ class PlayerScreen extends ConsumerStatefulWidget {
   /// 测试注入超分 runtime（真实环境使用默认 Windows mpv 桥与后台编译后端）。
   @visibleForTesting
   final SuperResolutionRuntimeFactory? superResolutionRuntimeFactory;
+
+  /// 测试注入投屏设备选择器（真实环境弹出 DLNA 扫描/手动添加弹层）。
+  @visibleForTesting
+  final Future<DlnaDevice?> Function(BuildContext context)? castDevicePicker;
+
+  /// 测试注入投屏控制器（真实环境创建默认 [CastController]）。
+  @visibleForTesting
+  final CastController Function()? castControllerFactory;
 
   @override
   ConsumerState<PlayerScreen> createState() => _PlayerScreenState();
@@ -236,6 +247,31 @@ class _AutoHideSlot {
   }
 }
 
+/// 桌面端 Ping-Pong 双槽复用的空闲待机槽：保留已创建好的 [Player]、
+/// [VideoController]（含 D3D11 设备与 `mpv_render_context`）和诊断探针，
+/// 切集后只 `stop` 卸载媒体而不销毁 GPU 上下文，供下一集预加载零卡顿复用。
+class _StandbyPlayerSlot {
+  _StandbyPlayerSlot({
+    required this.player,
+    required this.controller,
+    required this.probe,
+    required this.videoKey,
+    required this.hadSuperResolution,
+    required this.audioSilenceActive,
+    required this.ready,
+  });
+
+  final Player player;
+  final VideoController controller;
+  final PlayerProbe? probe;
+  final GlobalKey videoKey;
+  final bool hadSuperResolution;
+  final bool audioSilenceActive;
+  final Future<void> ready;
+  bool broken = false;
+  bool disposed = false;
+}
+
 class _PlayerScreenState extends ConsumerState<PlayerScreen>
     with SingleTickerProviderStateMixin {
   // media_kit 依赖原生库；纯 Dart 环境（如 widget 测试）初始化会抛错，
@@ -259,6 +295,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   StreamSubscription<bool>? _completedSub;
   StreamSubscription<Duration>? _positionSub;
   StreamSubscription<bool>? _playingSub;
+  StreamSubscription<bool>? _bufferingSub;
   StreamSubscription<PlayerLog>? _logSub;
 
   /// CENC seek 兜底：fatal 日志合并后，从已知进度重新开流。
@@ -275,7 +312,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   static const Duration _cencSeekTargetTimeout = Duration(seconds: 4);
   Timer? _cencRecoverTimer;
   int _cencRecoverGeneration = 0;
+  int _cencRecoverRunId = 0;
   bool _cencRecoverInFlight = false;
+  bool _cencSuppressLog = false;
   bool _cencPlayIntent = true;
   bool _cencRecoverBlocked = false;
   bool _cencBlockedNotified = false;
@@ -332,6 +371,64 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   bool _preloading = false;
   int _preloadGeneration = 0;
 
+  /// 预加载播放器已生效的倍速：提升时若仍与 [_rate] 一致则跳过重复 `setRate`。
+  double? _preloadAppliedRate;
+
+  /// Windows 预加载播放器提前挂载完成的超分状态：提升时直接接管，避免
+  /// 切集瞬间重建 D3D11 纹理。
+  PreloadSuperResolutionState? _preloadSrState;
+
+  /// 超分关闭/运行期回退代次：用于识别 `_preloadNext` 预挂载期间主播放器已
+  /// 关闭或回退过超分，避免入槽或换集时复活旧模式。
+  int _srPreloadResetEpoch = 0;
+
+  /// 当前预加载播放器是否已完成主动静音预热 / 是否复用了 Ping-Pong 常驻槽 /
+  /// 是否开启了 `audio-stream-silence=yes` 维持 WASAPI 热待机。
+  bool _preloadWarmed = false;
+  bool _preloadReusedSlot = false;
+  bool _preloadSilenceActive = false;
+  final PreloadAudioWarmupCoordinator _preloadAudioWarmup =
+      PreloadAudioWarmupCoordinator();
+  int _preloadSilenceArmToken = 0;
+  Player? _preloadSilenceFailedPlayer;
+  bool _promoteAfterAudioWarmup = false;
+  bool _promoteGateAfterAudioWarmup = false;
+  int _promoteWaitToken = 0;
+
+  /// 桌面端 Ping-Pong 双槽复用池：存放上一集退下来的空闲播放器，下一集
+  /// 预加载直接复用其 `VideoOutput` 与 D3D11 上下文，彻底消除单渲染线程阻塞。
+  _StandbyPlayerSlot? _standbySlot;
+
+  /// 提升为主播放器后延迟关闭 `audio-stream-silence` 的计时器、目标实例，以及
+  /// 已改回 `no` 但仍在播音、待下次暂停时再 `ao-reload` 释放会话的主播放器。
+  Timer? _silenceResetTimer;
+  Player? _silenceResetPlayer;
+  Player? _mainSilencePendingReloadPlayer;
+
+  /// 本次交接耗时计时（从微抢跑点火或片尾提升起算到切屏落地）。
+  Stopwatch? _handoffWatch;
+
+  /// 稳定的视频槽位 Key：提升预加载播放器时直接把 [_preloadVideoKey] 交给
+  /// 主位，复用原有 `VideoState`，消除切集卸载重建与 Wakelock 抖动。
+  GlobalKey _mainVideoKey = GlobalKey(debugLabel: 'player.video.main');
+  GlobalKey _preloadVideoKey = GlobalKey(debugLabel: 'player.video.preload');
+
+  /// 片尾精准微抢跑调度器与首帧推进门控状态机。
+  late final SeamlessPreRollScheduler _preRollScheduler =
+      SeamlessPreRollScheduler(now: widget.environment.now);
+  HandoffGate? _handoffGate;
+  bool _preRollIgnited = false;
+  bool _handoffCommitting = false;
+
+  /// 切集延迟进度落盘：避免在画面切换当帧连续多次同步刷盘阻塞 UI 线程；
+  /// 退页、切后台或再次切集前立即冲刷，不丢进度。
+  Timer? _deferredProgressTimer;
+  final List<WatchSnapshot> _deferredProgressQueue = <WatchSnapshot>[];
+
+  /// 降级路径冻帧释放监听（首帧推进或短超时即撤掉，不再硬等 200ms）。
+  StreamSubscription<Duration>? _freezeReleaseSub;
+  Timer? _freezeReleaseTimer;
+
   /// 预加载失败过的集号：失败后在当前集内不再反复重试。
   int? _preloadFailedEpisode;
 
@@ -381,6 +478,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// DLNA 投屏会话；null 表示未投屏。
   CastController? _cast;
   bool _castLocalWasPlaying = false;
+  bool _castHadOpenErrorSub = false;
 
   void _rebuildForCast() {
     if (mounted) {
@@ -415,7 +513,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 切换自动连播：本页状态 + 全局偏好一起改，设置页与下次启动都跟着变。
   void _setAutoPlay(bool value) {
     setState(() => _autoPlay = value);
-    if (!value) _cancelNextHead();
+    if (!value) {
+      _cancelSeamlessHandoff(disposePreloadIfIgnited: true);
+      _resetSilenceOnPreload();
+      _cancelNextHead();
+    }
     unawaited(saveAutoPlay(value));
   }
 
@@ -454,6 +556,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   static const MethodChannel _bossKeyChannel =
       MethodChannel('apexduanju/boss_key');
   bool _bossHidden = false;
+  bool _appHidden = false;
 
   /// 隐藏时由老板键主动暂停过（本地或投屏）：恢复时只续播这种情况，
   /// 用户本来就暂停着的不能被老板键顺手播起来。
@@ -1094,10 +1197,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   bool get _prefetchEnabled =>
       _kEnablePrefetch && (!_isWindowsPlatform || windowsPreloadEnabled);
 
+  /// 桌面端启用 Ping-Pong 双槽常驻池（Android 仍按原策略每集独立创建销毁，
+  /// 避免部分机型 `mediacodec_embed` 复用 Surface 黑屏）。
+  bool get _desktopPoolEnabled =>
+      kEnableDesktopPlayerPool && _isDesktopPlatform && _seamlessPreloadEnabled;
+
   void _toggleWindowsPreload() {
     setState(() {
       unawaited(saveWindowsPreload(!windowsPreloadEnabled));
-      _disposePreload();
+      _disposePreloadPool();
       _clearPrefetch();
       _preloadFailedEpisode = null;
     });
@@ -1177,6 +1285,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           (_miniPlayer && _miniPointerOutside)) {
         return;
       }
+      // 确认不是自动连播而是用户在片尾手动暂停：补落一次当前进度并释放静音流。
+      _resetSilenceOnPreload();
+      _flushPendingMainSilenceReload(_player);
+      _persistProgressSafe();
       _showControls(autoHide: false);
     });
   }
@@ -1387,26 +1499,21 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   bool get _autoAdvanceExpected =>
       _autoPlay && !_sleepTimer.stopsAtEpisodeEnd && _hasNextEpisode;
 
-  /// 片尾前抓一帧，供连播过渡遮挡黑帧；截图失败就维持原样。
+  /// 片尾前抓一帧，供降级连播过渡遮挡黑帧；已有预加载播放器时直接跳过，
+  /// 避免结尾前 1.2s 做 GPU 回读与纯 Dart JPEG 编码抢死全局 `NativePlayer.lock`。
   void _maybeCaptureLastFrame(Duration position) {
-    // 遮罩只在桌面端渲染；Android（含电视）在 mediacodec_embed 下截图必然失败，
-    // 之前用 !_isMobilePlatform 判断，电视因屏幕够大被判成桌面，于是片尾每帧
-    // 都在尝试截图并失败。
-    if (!mounted || !_isDesktopPlatform) {
+    if (!mounted || _player == null) {
       return;
     }
-    if (_lastFrame != null ||
-        _capturingFrame ||
-        !_autoAdvanceExpected ||
-        _player == null) {
-      return;
-    }
-    final Duration total = _player!.state.duration;
-    if (total <= Duration.zero) {
-      return;
-    }
-    // 提前约 1.2 秒截：太晚会截到 mpv 已经清空的帧。
-    if (position < total - const Duration(milliseconds: 1200)) {
+    if (!shouldCaptureLastFrame(
+      isDesktop: _isDesktopPlatform,
+      hasLastFrame: _lastFrame != null,
+      capturingFrame: _capturingFrame,
+      autoAdvanceExpected: _autoAdvanceExpected,
+      hasPreloadOrPreloading: _preloadReady || _preloading,
+      position: position,
+      duration: _player!.state.duration,
+    )) {
       return;
     }
     unawaited(_captureLastFrame(_player!));
@@ -1437,20 +1544,50 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
-  /// 新流就绪后让最后一帧多盖 200ms：等纹理真正出第一帧，避免又闪一下黑。
+  void _cancelFreezeFrameRelease() {
+    _freezeReleaseTimer?.cancel();
+    _freezeReleaseTimer = null;
+    final StreamSubscription<Duration>? sub = _freezeReleaseSub;
+    _freezeReleaseSub = null;
+    if (sub != null) {
+      unawaited(sub.cancel());
+    }
+  }
+
+  void _releaseFreezeFrameNow() {
+    _cancelFreezeFrameRelease();
+    if (!mounted || _freezeFrame == null) {
+      return;
+    }
+    setState(() {
+      _freezeFrame?.dispose();
+      _freezeFrame = null;
+    });
+  }
+
+  /// 降级路径新流就绪后等首帧真正推进再撤掉最后一帧（最多 120ms 兜底），
+  /// 替代固定死等 200ms，既不闪黑也不拖慢换集。
   void _scheduleFreezeFrameRelease() {
+    _cancelFreezeFrameRelease();
     if (_freezeFrame == null) {
       return;
     }
-    Future<void>.delayed(const Duration(milliseconds: 200), () {
-      if (!mounted || _freezeFrame == null) {
+    final Player? player = _player;
+    if (player != null) {
+      if (player.state.position > Duration.zero) {
+        _releaseFreezeFrameNow();
         return;
       }
-      setState(() {
-        _freezeFrame?.dispose();
-        _freezeFrame = null;
+      _freezeReleaseSub = player.stream.position.listen((Duration pos) {
+        if (pos > Duration.zero) {
+          _releaseFreezeFrameNow();
+        }
       });
-    });
+    }
+    _freezeReleaseTimer = Timer(
+      const Duration(milliseconds: 120),
+      _releaseFreezeFrameNow,
+    );
   }
 
   /// 播放状态流回调：维护 [_playing] 并驱动控制层自动隐藏。
@@ -1542,6 +1679,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _history = ref.read(historyProvider.notifier);
     _lifecycle = AppLifecycleListener(
       onShow: () {
+        _appHidden = false;
         if (_controlsLocked) {
           _cancelControlsHide();
           _pendingControlsReveal?.cancel();
@@ -1556,12 +1694,18 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       },
       // 息屏 / 最小化：落盘失败只记日志，不能反过来打断应用生命周期回调。
       onHide: () {
+        _appHidden = true;
+        _cancelSeamlessHandoff(disposePreloadIfIgnited: true);
+        _resetSilenceOnPreload();
+        _resetSilenceOnMain(_silenceResetPlayer ?? _mainSilencePendingReloadPlayer);
         _cancelNextHead();
+        unawaited(_flushDeferredProgress());
         _persistProgressSafe();
       },
       // 关窗请求必须等落盘完成，但落盘失败也绝不能取消退出。
       onExitRequested: () async {
         try {
+          await _flushDeferredProgress();
           await _persistProgress(force: true);
         } catch (error) {
           debugPrint('[player] 退出前进度落盘失败: $error');
@@ -1640,6 +1784,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     _setSuperResolutionSelection(mode, tier);
+    _clearPreloadSuperResolutionIfNeeded(
+      targetMode: mode == SuperResolutionMode.off ? null : mode,
+      targetTier: mode == SuperResolutionMode.off ? null : tier,
+    );
     _showPlayerSnackBar(message);
   }
 
@@ -1672,6 +1820,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       outputMode: _outputMode,
     );
     final Player player = bundle.player;
+    _mainVideoKey = GlobalKey(debugLabel: 'player.video.main');
     _player = player;
     _controller = bundle.controller;
     _probe = bundle.probe;
@@ -1752,11 +1901,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _maybeFallbackDecode(event.text);
         if (isCencDemuxerFatalError(event.text) ||
             isCencEncryptionInfoError(event.text)) {
-          if (_cencRecoverInFlight) return;
+          if (_cencSuppressLog) return;
           if (!_loading && !_switchingQuality) {
             _cencPlayIntent = player.state.playing;
           }
           _lastDemuxerFatalAt = widget.environment.now();
+          if (_cencRecoverInFlight) return;
           _rememberCencPosition(player);
           _scheduleCencRecover(player);
         }
@@ -1766,9 +1916,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   void _resetCencRecoverState() {
     _cencRecoverGeneration++;
+    _cencRecoverRunId++;
     _cencRecoverTimer?.cancel();
     _cencRecoverTimer = null;
     _cencRecoverInFlight = false;
+    _cencSuppressLog = false;
     _cencPlayIntent = true;
     _cencRecoverBlocked = false;
     _cencBlockedNotified = false;
@@ -1913,9 +2065,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _cencRecoverBlocked = false;
     _cencBlockedNotified = false;
     _cencRecoverGeneration++;
+    final int runId = ++_cencRecoverRunId;
     _cencRecoverTimer?.cancel();
     _cencRecoverTimer = null;
     _cencRecoverInFlight = true;
+    _cencSuppressLog = true;
     debugPrint(
       fromCompleted
           ? '[player] CENC seek 异常导致主视频流提前结束，从 ${position.inSeconds}s 重新开流'
@@ -1932,9 +2086,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         playWhenReady: playWhenReady,
         directRetryBundle: bundle,
         fromCencRecovery: true,
-      ).whenComplete(() {
-        _cencRecoverInFlight = false;
-      }),
+        cencRecoverRunId: runId,
+      ),
     );
   }
 
@@ -1975,6 +2128,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     try {
       await _completedSub?.cancel();
       _completedSub = null;
+      _cancelCachedOpenErrorSub();
       _releaseProbe();
       if (_superResolutionSupported) {
         _srRuntime.cancelBackgroundCompile();
@@ -2079,6 +2233,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       unawaited(_ensureWindowInteractive());
     }
     // 退出前的最后一次进度落盘（fire-and-forget，不阻塞销毁）。
+    unawaited(_flushDeferredProgress());
     _persistProgressSafe();
     // 直接退出页面（没走「结束投屏」）：把投屏侧最后一个已知进度留下，
     // 否则历史停在上一次周期上报的位置。
@@ -2099,6 +2254,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _cancelControlsHide();
     _pendingControlsReveal?.cancel();
     _autoAdvanceTimeout?.cancel();
+    _cancelFreezeFrameRelease();
+    _cancelSeamlessHandoff(disposePreloadIfIgnited: false);
+    _preRollScheduler.dispose();
+    _deferredProgressTimer?.cancel();
+    _deferredProgressTimer = null;
     _lastFrame?.dispose();
     _freezeFrame?.dispose();
     _sleepTimer.dispose();
@@ -2110,10 +2270,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
     _clearPrefetch();
     unawaited(_activeHead?.close());
-    _disposePreload();
+    _disposePreloadPool();
     _completedSub?.cancel();
     _positionSub?.cancel();
     _playingSub?.cancel();
+    _bufferingSub?.cancel();
     _logSub?.cancel();
     _logSub = null;
     _resetCencRecoverState();
@@ -2187,6 +2348,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   void _observeProgress(Player player) {
     _positionSub?.cancel();
     _playingSub?.cancel();
+    _bufferingSub?.cancel();
     _danmakuClock.value = player.state.position;
     _positionSub = player.stream.position.listen((Duration position) {
       if (!identical(player, _player)) return;
@@ -2199,14 +2361,52 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _maybeCaptureLastFrame(position);
       _maybePreloadNext(position);
       _maybePrefetchAndroidHead(player, position);
+      _maybeArmPreloadAudioSilence(player, position);
+      _maybeSchedulePreRoll(player, position);
+    });
+    _bufferingSub = player.stream.buffering.listen((bool buffering) {
+      if (buffering) {
+        if (!isSeamlessHandoffPending(
+          preRollIgnited: _preRollIgnited,
+          handoffCommitting: _handoffCommitting,
+          promoteAfterAudioWarmup: _promoteAfterAudioWarmup,
+        )) {
+          _preRollScheduler.cancel();
+          _resetSilenceOnPreload();
+        }
+      } else {
+        _maybeArmPreloadAudioSilence(player, player.state.position);
+      }
     });
     // 弹幕层与播放状态同步：暂停即冻结，恢复后按真实进度继续。
     _danmakuPlaying.value = player.state.playing;
     _playingSub = player.stream.playing.listen((bool playing) {
       _danmakuPlaying.value = playing;
-      // 暂停（含播完自动暂停）立即落盘当前进度。
       if (!playing) {
-        _persistProgress(force: true);
+        // 片尾自动连播引起的暂停交由切集流程统一合批落盘，且不得在 EOF
+        // `playing(false)` 先于 `completed(true)` 到达时提前拆掉预加载静音流。
+        final bool suppressPausePersist =
+            _autoAdvanceTransition ||
+            shouldSuppressPauseControls(
+              autoPlay: _autoPlay,
+              sleepTimerStopsAtEpisodeEnd: _sleepTimer.stopsAtEpisodeEnd,
+              lastEpisode: _episodeCount > 0 && _episode >= _episodeCount,
+              episodeEnded: _atEpisodeEnd,
+            );
+        if (!isSeamlessHandoffPending(
+          preRollIgnited: _preRollIgnited,
+          handoffCommitting: _handoffCommitting,
+          promoteAfterAudioWarmup: _promoteAfterAudioWarmup,
+        )) {
+          _preRollScheduler.cancel();
+          if (!suppressPausePersist) {
+            _resetSilenceOnPreload();
+          }
+        }
+        if (!suppressPausePersist) {
+          _flushPendingMainSilenceReload(player);
+          _persistProgress(force: true);
+        }
       }
       _onPlayingChanged(playing);
     });
@@ -2279,6 +2479,40 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     } else {
       _videoWidth = width;
       _videoHeight = height;
+    }
+  }
+
+  /// 延迟合批落盘：把切集瞬间的多次写盘挪出画面切换当帧，避免 Windows
+  /// `AtomicPreferencesStore` 在切集帧同步 fsync 阻塞 UI。
+  void _scheduleDeferredProgress(List<WatchSnapshot> snapshots) {
+    if (snapshots.isEmpty) {
+      return;
+    }
+    _deferredProgressQueue.addAll(snapshots);
+    _deferredProgressTimer?.cancel();
+    _deferredProgressTimer = Timer(
+      kDeferredProgressFlushDelay,
+      () => unawaited(_flushDeferredProgress()),
+    );
+  }
+
+  /// 立即冲刷尚未落盘的切集进度快照（退页、切后台或再次切集前调用）。
+  Future<void> _flushDeferredProgress() async {
+    _deferredProgressTimer?.cancel();
+    _deferredProgressTimer = null;
+    if (_deferredProgressQueue.isEmpty) {
+      return;
+    }
+    final List<WatchSnapshot> batch = List<WatchSnapshot>.of(
+      _deferredProgressQueue,
+    );
+    _deferredProgressQueue.clear();
+    for (final WatchSnapshot snapshot in batch) {
+      try {
+        await _history.upsertWatchProgress(snapshot);
+      } catch (error) {
+        debugPrint('[player] 延迟进度落盘失败: $error');
+      }
     }
   }
 
@@ -2362,9 +2596,18 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     PlaybackBundle? directRetryBundle,
     String? forcedUrl,
     bool fromCencRecovery = false,
+    int? cencRecoverRunId,
   }) async {
+    void finishCencRecoveryRun() {
+      if (cencRecoverRunId != null && cencRecoverRunId == _cencRecoverRunId) {
+        _cencRecoverInFlight = false;
+        _cencSuppressLog = false;
+      }
+    }
+
     final Player? player = _player;
     if (player == null) {
+      finishCencRecoveryRun();
       return;
     }
     _lastKnownPosition = resumeFrom;
@@ -2374,6 +2617,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         : null;
     if (!fromCencRecovery) {
       _clearCencRecoverGuard();
+      _resetCencRecoverState();
     }
     final bool reusingPlayer = _openedEpisode != null;
     if (_superResolutionSupported && reusingPlayer) {
@@ -2383,7 +2627,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (_cast != null) {
       unawaited(_stopCast(resumeLocal: false));
     }
-    // 换集 / 换档后，上一集抓的片尾帧与预加载失败标记都不再有效。
+    // 换集 / 换档后，上一集抓的片尾帧、微抢跑状态与预加载失败标记都不再有效。
+    _resetSilenceOnMain(
+      _silenceResetPlayer ?? _mainSilencePendingReloadPlayer,
+      clearPendingIfStopped: true,
+    );
+    _cancelSeamlessHandoff(disposePreloadIfIgnited: true);
+    _preRollScheduler.reset();
+    _cancelFreezeFrameRelease();
+    unawaited(_flushDeferredProgress());
     _lastFrame?.dispose();
     _lastFrame = null;
     _preloadFailedEpisode = null;
@@ -2395,11 +2647,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     final EpisodeHeadCache? previousHead = _activeHead;
     // 取到本次要播的分集之前为空：这期间若走切档失败兜底，不作废上一集的缓存。
     _resolvedEpisodeId = '';
+    _castHadOpenErrorSub = false;
     _cachedOpenErrorSub?.cancel();
     _cachedOpenErrorSub = null;
     // 本次是否复用了相邻集预解析结果（失败时丢弃缓存重试一次）。
     bool usedCachedBundle = false;
-    bool superseded() => !mounted || token != _bootToken;
+    bool superseded() =>
+        !mounted || token != _bootToken || !identical(player, _player);
     setState(() {
       _loading = true;
       _error = null;
@@ -2459,13 +2713,20 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _recovery.reset();
       _health.reset();
 
-      // 优先复用相邻集预解析结果：解析额度是限量的，切集不再重复请求。
+      // 优先复用相邻集预解析结果：解析额度是限量的，切集不再重复请求；
+      // 与预加载路径保持一致，复用前按 30 秒安全余量校验新鲜度，过期则
+      // 作废并重解析，避免先拿失效签名地址开一次流再走恢复链。
       PlaybackBundle? cached = directRetryBundle;
       if (cached == null &&
           stream == null &&
           _prefetchedEpisode == episode.number) {
-        cached = _prefetchedBundle;
+        final PlaybackBundle? prefetched = _prefetchedBundle;
         _clearPrefetch();
+        if (_isBundleFresh(prefetched)) {
+          cached = prefetched;
+        } else if (prefetched != null) {
+          repo.invalidate(episode.id);
+        }
       }
       usedCachedBundle = cached != null;
       // 预取到的若是全坏流地址（bytevc2），没被缓存也没必要拿它开流，
@@ -2520,13 +2781,17 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         return;
       }
 
-      // Surface 就绪后再 open，否则 MediaCodec 会因 surface 为空初始化失败。
+      // 首次进场或重建播放器时，等 Surface/Texture 就绪后再 open，否则
+      // MediaCodec 可能因 surface 为空初始化失败；复用已正常出画的播放器
+      // 切集时 Surface/Texture 已就绪，直接开流省掉无谓的 350ms 等待。
       // macOS 窗口在后台/被遮挡时无 VSync 帧回调，endOfFrame 会一直挂起导致
       // 后台切集与加载卡死；macOS 加短超时兜底，其余平台保持原行为。
-      if (!androidAutoAdvance ||
-          _currentStream == null ||
-          _videoWidth <= 0 ||
-          _videoHeight <= 0) {
+      final bool reusingReadySurface =
+          (androidAutoAdvance || reusingPlayer) &&
+          _currentStream != null &&
+          _videoWidth > 0 &&
+          _videoHeight > 0;
+      if (!reusingReadySurface) {
         if (mounted) setState(() {});
         if (defaultTargetPlatform == TargetPlatform.macOS) {
           await WidgetsBinding.instance.endOfFrame.timeout(
@@ -2592,11 +2857,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       }
 
       // 加密流：内容密钥交给 ffmpeg 解复用层（解密后编码器收到明文）。
-      // 每次重建 / 切流后都必须重设，否则黑屏或无声。
-      if (bundle.hasKey) {
+      // 每次重建 / 切流后都必须重设；明文/本地流复用播放器时还原默认
+      // `demuxer-lavf-o`（保留 HLS 重试与协议白名单），不整串置空。
+      if (bundle.hasKey || reusingPlayer) {
         await (player.platform as dynamic).setProperty(
           'demuxer-lavf-o',
-          'decryption_key=${bundle.contentKeyHex}',
+          buildDemuxerLavfOptions(
+            player,
+            decryptionKeyHex: bundle.hasKey ? bundle.contentKeyHex : '',
+          ),
         );
       }
       // 线上流必须带官方 UA（mpv 默认 UA 拉视频 CDN 会被拒，W2 Windows 实测 + POC 结论）。
@@ -2655,19 +2924,30 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           _lastKnownPosition = target;
           _pendingSeekTarget = target;
           _pendingSeekTargetAt = widget.environment.now();
+          if (fromCencRecovery && cencRecoverRunId == _cencRecoverRunId) {
+            _cencSuppressLog = false;
+          }
           await player.seek(target);
         }
+      }
+      if (fromCencRecovery && cencRecoverRunId == _cencRecoverRunId) {
+        _cencSuppressLog = false;
       }
       // seek / 倍速设置等待期间可能已经切集，旧请求不能再改变新流的播停态。
       if (superseded()) return;
       bool currentPlayIntent() =>
           fromCencRecovery ? _cencPlayIntent : playWhenReady;
-      final bool shouldPlay = currentPlayIntent();
-      if (!shouldPlay) {
+      bool cencHitEofDuringSeek() =>
+          fromCencRecovery &&
+          _lastDemuxerFatalAt != null &&
+          player.state.completed;
+      final bool cencAlreadyCompleted = cencHitEofDuringSeek();
+      final bool shouldPlay = !cencAlreadyCompleted && currentPlayIntent();
+      if (!shouldPlay && !cencAlreadyCompleted) {
         await player.pause();
         if (superseded()) return;
       }
-      if (_superResolutionSupported && reusingPlayer) {
+      if (_superResolutionSupported && reusingPlayer && !cencAlreadyCompleted) {
         await _srRuntime.onStreamChanged(
           player,
           expectPlaying: shouldPlay,
@@ -2676,7 +2956,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         if (superseded()) return;
       }
       // 位置就位之后才决定播还是停，避免"先播一瞬再跳"。
-      final bool finalShouldPlay = currentPlayIntent();
+      final bool finalShouldPlay =
+          !cencHitEofDuringSeek() && currentPlayIntent();
       if (finalShouldPlay) {
         if (_superResolutionSupported) {
           await _srRuntime.playUnlessBackgroundCompilePaused(player);
@@ -2703,6 +2984,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           // 也不再出现；下一帧起就是正常播放的观感。
           _autoAdvanceTransition = false;
         });
+        finishCencRecoveryRun();
+        if (fromCencRecovery && _lastDemuxerFatalAt != null) {
+          if (player.state.completed) {
+            _maybeRecoverFromCencCompletion(player);
+          } else {
+            _scheduleCencRecover(player);
+          }
+        }
             _autoAdvanceTimeout?.cancel();
         _autoAdvanceTimeout = null;
         _scheduleFreezeFrameRelease();
@@ -2768,6 +3057,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         });
           }
     } finally {
+      finishCencRecoveryRun();
       if (!identical(warmedHead, _activeHead)) unawaited(warmedHead?.close());
       if (!identical(previousHead, _activeHead)) unawaited(previousHead?.close());
     }
@@ -2854,8 +3144,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
     final Duration resume = player.state.position;
     final bool wasPlaying = player.state.playing;
-    // 换清晰度会重建当前播放器，预加载的下一集也要作废重来。
-    _disposePreload();
+    // 换清晰度会重建当前播放器，预加载的下一集与常驻待机槽一并作废重来。
+    _disposePreloadPool();
     // 换流前落盘当前进度；重建后节流写入会在新流上继续。
     _persistProgress(force: true);
     _switchingQuality = true;
@@ -2863,6 +3153,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     try {
       await _completedSub?.cancel();
       _completedSub = null;
+      _cancelCachedOpenErrorSub();
       _releaseProbe();
       if (_superResolutionSupported) {
         _srRuntime.cancelBackgroundCompile();
@@ -3052,12 +3343,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
-  /// 进入自动连播过渡：立即收起控制层且不做淡出。
-  ///
-  /// 若只靠上面 [_onPlayingChanged] 的压制，控制层本来已经收起时没问题；
-  /// 但用户刚暂停/暂停中播完时它是可见的，这里要让它立刻消失，避免旧标题、
-  /// 旧进度条与下一集集号在同一帧里闪一下。
-  void _beginAutoAdvance() {
+  void _startAutoAdvanceTransition() {
     _autoAdvanceTransition = true;
     _cancelControlsHide();
     _pendingControlsReveal?.cancel();
@@ -3073,14 +3359,38 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _endAutoAdvanceTransition(revealControls: true);
       });
     });
-    // 预加载播放器已经出好首帧：直接换纹理，既没有黑帧也没有冻结帧。
+  }
+
+  /// 进入自动连播过渡：立即收起控制层且不做淡出。
+  ///
+  /// 若只靠上面 [_onPlayingChanged] 的压制，控制层本来已经收起时没问题；
+  /// 但用户刚暂停/暂停中播完时它是可见的，这里要让它立刻消失，避免旧标题、
+  /// 旧进度条与下一集集号在同一帧里闪一下。
+  void _beginAutoAdvance() {
+    // 片尾微抢跑已提前点火且门控仍在等待首帧流动：此时旧集已到片尾，
+    // 立刻恢复新集音量并继续等门控放行，不重复触发交接。
+    if (_preRollIgnited) {
+      final Player? nextPlayer = _preloadPlayer;
+      if (nextPlayer != null && _handoffGate?.isPending == true) {
+        unawaited(
+          fastSetVolume(nextPlayer, _playerGain).catchError((Object _) {}),
+        );
+        return;
+      }
+      _preRollIgnited = false;
+    }
+    if (_handoffCommitting) {
+      return;
+    }
+    _startAutoAdvanceTransition();
+    // 预加载播放器已经出好首帧：先点火等首帧真正流动再切上屏，零黑帧且零停顿。
     if (_preloadReady) {
       _freezeFrame?.dispose();
       _freezeFrame = null;
       _lastFrame?.dispose();
       _lastFrame = null;
       _hideControlsNow();
-      _promotePreload();
+      _promotePreload(gateFirstMotion: true);
       return;
     }
     // 用片尾截到的最后一帧盖住重新 open 的黑帧；没有截图就维持原样。
@@ -3104,6 +3414,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _autoAdvanceTimeout = null;
     _pendingControlsReveal?.cancel();
     _pendingControlsReveal = null;
+    _cancelFreezeFrameRelease();
     if (revealControls) {
       _showControls(autoHide: false);
     }
@@ -3128,6 +3439,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _sleepTimer.cancel();
     } else if (option == SleepTimerOption.episodeEnd) {
       _sleepTimer.armUntilEpisodeEnd();
+      _cancelSeamlessHandoff(disposePreloadIfIgnited: true);
+      _resetSilenceOnPreload();
       _cancelNextHead();
     } else {
       _sleepTimer.startCountdown(option.duration);
@@ -3168,7 +3481,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     // 作废还在路上的启动（例如刚触发的自动连播）：退场的 180ms 里本页仍
     // mounted，不作废的话它会把下一集开流。
     _bootToken++;
+    _cancelSeamlessHandoff(disposePreloadIfIgnited: true);
     _cancelNextHead();
+    unawaited(_flushDeferredProgress());
     _persistProgress(force: true);
     unawaited(_stopPlayback());
     // 用户刚好自己按了返回（路由已在退场）时不再提示，也不再多 pop 一次。
@@ -3259,12 +3574,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (_episodeCount > 0 && next > _episodeCount) {
       return;
     }
-    // 下一集已经预加载好：直接换纹理，零黑帧。
+    // 下一集已经预加载好：手动切集立即响应换槽起播，零黑帧。
     if (_preloadReady) {
-      _promotePreload();
+      _promotePreload(gateFirstMotion: false);
       return;
     }
-    _disposePreload();
+    _disposePreload(recycle: true);
     // 切集前把当前集的最终进度落盘（播完时 progress==duration，
     // 该集会自然移出「继续观看」但保留在历史里）。
     _persistProgress(force: true);
@@ -3293,7 +3608,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (previous < 1) {
       return;
     }
-    _disposePreload();
+    _disposePreload(recycle: true);
     _persistProgress(force: true);
     setState(() {
       _switchKeepsControlsHidden = !_controlsVisible || _controlsLocked;
@@ -3450,6 +3765,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _srRuntime.cancelBackgroundCompile();
       }
       if (bossAutoStopNotifier.value) {
+        _cancelSeamlessHandoff(disposePreloadIfIgnited: true);
+        _resetSilenceOnPreload();
+        _resetSilenceOnMain(
+          _silenceResetPlayer ?? _mainSilencePendingReloadPlayer,
+        );
         if (cast != null) {
           _bossPausedByMe = true;
           unawaited(
@@ -3562,9 +3882,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _windowBusy = true;
     final bool entering = !_miniPlayer;
     try {
-      // 小窗只展示当前一路视频，预加载的下一集先释放。
+      // 小窗只展示当前一路视频，预加载的下一集与待机槽一并释放。
       if (entering) {
-        _disposePreload();
+        _disposePreloadPool();
         // 旋转生效时先进小窗，主窗口视图会被搬走，方向先还原。
         _resetScreenRotationIfAny();
         // 先同步视频比例，让 enter 建窗时即按画面比例定位，避免瞬时黑边。
@@ -3583,6 +3903,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           _miniPlayer = true;
           _miniPointerOutside = false;
         });
+        // 同步宽高比等待期间若有 position 推送重启了预加载，置态后兜底清理。
+        _disposePreloadPool();
       }
       await _miniPlayerChannel.invokeMethod<void>(
         entering ? 'enter' : 'exit',
@@ -3765,6 +4087,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _muted = next.muted;
     });
     _player?.setVolume(_playerGain);
+    if (_handoffCommitting && _preloadPlayer != null) {
+      unawaited(
+        fastSetVolume(_preloadPlayer!, _playerGain).catchError((Object _) {}),
+      );
+    }
   }
 
   /// 播放器自身的音量（0..100）。音量归系统管时它只负责静音。
@@ -3805,6 +4132,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     final bool nextMuted = !_muted;
     setState(() => _muted = nextMuted);
     _player?.setVolume(_playerGain);
+    if (_handoffCommitting && _preloadPlayer != null) {
+      unawaited(
+        fastSetVolume(_preloadPlayer!, _playerGain).catchError((Object _) {}),
+      );
+    }
     if (!nextMuted && _systemVolume) {
       unawaited(_restoreSilentSystemVolume());
     }
@@ -3835,6 +4167,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       unawaited(SystemVolumeService.set(clamped));
     }
     _player?.setVolume(_playerGain);
+    if (_handoffCommitting && _preloadPlayer != null) {
+      unawaited(
+        fastSetVolume(_preloadPlayer!, _playerGain).catchError((Object _) {}),
+      );
+    }
     if (_isDesktopPlatform) {
       unawaited(
         saveDesktopAudioState(
@@ -4047,7 +4384,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         return;
       }
       _persistProgress(force: true);
-      if (_isWindowsPlatform) _disposePreload();
+      _disposePreload(recycle: true);
       setState(() => _episode = picked.number);
       _boot();
     }
@@ -4268,9 +4605,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     _persistProgress(force: true);
-    // 预取 / 预加载的是上一季的地址，不清掉会播错集。
+    // 预取 / 预加载的是上一季的地址，不清掉会播错集；桌面端可回收空闲槽。
     _clearPrefetch();
-    _disposePreload();
+    _disposePreload(recycle: true);
     setState(() {
       _activeDrama = dramaForSeason(widget.drama, season);
       _seriesId = season.seriesId;
@@ -4340,6 +4677,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   void _applyRate(double rate) {
     setState(() => _rate = rate);
     _player?.setRate(rate);
+    final Player? preload = _preloadPlayer;
+    if (preload != null) {
+      _preloadAppliedRate = rate;
+      unawaited(fastSetRate(preload, rate).catchError((Object _) {}));
+    }
+    if (!_handoffCommitting && !_preRollIgnited) {
+      _preRollScheduler.cancel();
+    }
     unawaited(rememberPlaybackRate(rate));
   }
 
@@ -4352,6 +4697,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     VideoController? controller, {
     bool? expectPlaying,
     bool allowAutoPause = true,
+    PreloadSuperResolutionState? preapplied,
   }) {
     if (!_superResolutionSupported) {
       return;
@@ -4363,6 +4709,37 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       tier: _srTier,
       expectPlaying: expectPlaying,
       allowAutoPause: allowAutoPause,
+      preapplied: preapplied,
+    );
+  }
+
+  void _clearPreloadSuperResolutionIfNeeded({
+    SuperResolutionMode? targetMode,
+    SuperResolutionTier? targetTier,
+  }) {
+    if (!_superResolutionSupported) {
+      return;
+    }
+    _srPreloadResetEpoch++;
+    if (_preRollIgnited || _handoffCommitting) {
+      return;
+    }
+    final Player? preload = _preloadPlayer;
+    final PreloadSuperResolutionState? state = _preloadSrState;
+    if (preload == null || state == null || state.failed) {
+      return;
+    }
+    if (targetMode != null &&
+        targetTier != null &&
+        state.matches(targetMode, targetTier)) {
+      return;
+    }
+    unawaited(
+      _srRuntime.cancelPreloadSuperResolution(
+        player: preload,
+        videoController: _preloadController,
+        state: state,
+      ),
     );
   }
 
@@ -4372,6 +4749,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
     setState(() => _srMode = SuperResolutionMode.off);
     unawaited(saveSuperResolutionMode(SuperResolutionMode.off.storageValue));
+    _clearPreloadSuperResolutionIfNeeded();
     _showPlayerSnackBar(message);
   }
 
@@ -4390,7 +4768,20 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             ))) {
       return;
     }
+    final bool selectionChanged = mode != _srMode || tier != _srTier;
     _setSuperResolutionSelection(mode, tier);
+    if (shouldClearPreloadSuperResolution(
+      targetMode: mode,
+      targetTier: tier,
+      selectionChanged: selectionChanged,
+      backgroundCompileMode: superResolutionBackgroundCompileSupported(mode),
+      preloadState: _preloadSrState,
+    )) {
+      _clearPreloadSuperResolutionIfNeeded(
+        targetMode: mode == SuperResolutionMode.off ? null : mode,
+        targetTier: mode == SuperResolutionMode.off ? null : tier,
+      );
+    }
     final Player? player = _player;
     // 播放器未就绪时仅记录偏好，待后续 attachPlayer 补发。
     if (player == null) {
@@ -4458,6 +4849,29 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         // 用户手动暂停：放弃编译完成后的自动起播。
         _srRuntime.relinquishBackgroundCompilePause(player);
       }
+    }
+    final bool wasHandoffActive = isSeamlessHandoffPending(
+      preRollIgnited: _preRollIgnited,
+      handoffCommitting: _handoffCommitting,
+      promoteAfterAudioWarmup: _promoteAfterAudioWarmup,
+    );
+    if (player.state.playing || wasHandoffActive) {
+      _cancelSeamlessHandoff(disposePreloadIfIgnited: true);
+      _resetSilenceOnPreload();
+      if (identical(_silenceResetPlayer, player) ||
+          identical(_mainSilencePendingReloadPlayer, player)) {
+        _resetSilenceOnMain(player);
+      }
+    }
+    if (shouldPauseWithoutToggleAfterHandoffCancel(
+      wasHandoffActive: wasHandoffActive,
+      mainPlaying: player.state.playing,
+    )) {
+      _persistProgressSafe();
+      if (!_controlsLocked && !(_miniPlayer && _miniPointerOutside)) {
+        _showControls(autoHide: false);
+      }
+      return;
     }
     player.playOrPause();
   }
@@ -4657,6 +5071,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (total == Duration.zero) {
       return;
     }
+    _cancelSeamlessHandoff(disposePreloadIfIgnited: true);
+    _resetSilenceOnPreload();
     _seekWithCencTracking(player, total * fraction.clamp(0.0, 1.0));
   }
 
@@ -4667,6 +5083,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (player == null || _holdSpeedActive) {
       return;
     }
+    _cancelSeamlessHandoff(disposePreloadIfIgnited: true);
     _holdSpeedActive = true;
     player.setRate(_activeHoldRate);
     if (mounted) {
@@ -4739,6 +5156,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _swipeToken++;
     _swipeController.stop();
     if (!_landscapeAdjustActive) {
+      _cancelSeamlessHandoff(disposePreloadIfIgnited: true);
       _adjustDragging = false;
       return;
     }
@@ -4948,6 +5366,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           IgnorePointer(
             child: Center(
               child: Video(
+                key: _mainVideoKey,
                 controller: _controller!,
                 controls: NoVideoControls,
                 fit: BoxFit.contain,
@@ -4997,7 +5416,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// Surface 冲突；Windows 之前被 `_isMobilePlatform` 挡掉，导致每次自动
   /// 连播都要现场取址（一次网络往返 + 可能的 1s/3s/6s 重试），换集明显卡顿。
   Future<void> _prefetchNext() async {
-    if (!_prefetchEnabled) {
+    if (!_prefetchEnabled || _cast != null) {
       return;
     }
     final int next = nextPreloadEpisode(_episode, _episodeCount);
@@ -5006,7 +5425,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     if (_prefetchedEpisode == next) {
-      return;
+      if (_isBundleFresh(_prefetchedBundle)) {
+        return;
+      }
+      final EpisodeInfo? staleInfo = _episodeByNumber(next);
+      if (staleInfo != null) {
+        ref.read(playbackRepositoryProvider).invalidate(staleInfo.id);
+      }
+      _clearPrefetch();
     }
     if (_prefetching) {
       // 切集很快时把请求排队，等当前预取结束后按新集重跑。
@@ -5027,11 +5453,18 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       if (!mounted) {
         return;
       }
-      if (_episode != next - 1 || seriesId != _seriesId || !_prefetchEnabled) {
+      if (_episode != next - 1 ||
+          seriesId != _seriesId ||
+          !_prefetchEnabled ||
+          _cast != null) {
         return;
       }
       _prefetchedBundle = bundle;
       _prefetchedEpisode = next;
+      // 桌面端预解析完成立即检查提前预加载：覆盖拖动到片尾或短集场景。
+      if (_isDesktopPlatform && _player != null) {
+        _maybePreloadNext(_player!.state.position);
+      }
     } catch (error) {
       // 预解析失败不打扰正片：切集时 _boot 会重新解析。
       debugPrint('[player] 预解析失败 第$next集: $error');
@@ -5113,7 +5546,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   /// 临近片尾时预加载下一集：只建第二路播放器、静音暂停在首帧。
   void _maybePreloadNext(Duration position) {
-    if (!_seamlessPreloadEnabled) {
+    if (!_seamlessPreloadEnabled || _preRollIgnited || _handoffCommitting) {
       return;
     }
     // macOS 窗口不在前台时无 VSync 帧回调，media_kit_video 的 VideoController
@@ -5138,30 +5571,507 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     final Duration remaining = total - position;
-    // 已经有预加载：只在用户明显往回拖（离开片尾窗口）时释放，
-    // 片尾那一刻 remaining 归零不能误释放。
+    // 已经有预加载：先校验签名地址有效期，长集或久停过期后及时作废重拉；
+    // 桌面端在有效期内整集常驻待命（用户随时拖到片尾都能零卡顿命中）；
+    // 非桌面端（Android）仍仅保留片尾窗口，往回拖出窗口即释放省内存。
     if (_preloadPlayer != null) {
-      if (remaining > _preloadLead + const Duration(seconds: 2)) {
-        _disposePreload();
+      if (_preloadBundle != null && !_isBundleFresh(_preloadBundle)) {
+        final String expiredId = _preloadBundle!.episodeId;
+        if (expiredId.isNotEmpty) {
+          ref.read(playbackRepositoryProvider).invalidate(expiredId);
+        }
+        if (_prefetchedEpisode == _preloadEpisode &&
+            !_isBundleFresh(_prefetchedBundle)) {
+          _clearPrefetch();
+        }
+        _disposePreload(recycle: true);
+        if (mounted && !_disposing) {
+          setState(() {});
+        }
+        if (_isDesktopPlatform && _prefetchedBundle == null) {
+          unawaited(_prefetchNext());
+        }
+      } else {
+        if (!_isDesktopPlatform &&
+            remaining > _preloadLead + const Duration(seconds: 2)) {
+          _disposePreload();
+        }
+        return;
       }
-      return;
     }
-    if (!shouldStartPreload(
-      enabled: _seamlessPreloadEnabled,
-      alreadyPreloaded: false,
-      preloading: _preloading,
-      miniPlayer: _miniPlayer,
-      switchingQuality: _switchingQuality,
-      loading: _loading,
-      failedThisEpisode: _preloadFailedEpisode == _episode + 1,
-      autoAdvanceExpected: _autoAdvanceExpected,
-      remaining: remaining,
-      lead: _preloadLead,
-      minimum: _preloadMinRemaining,
-    )) {
+    final bool shouldStart = _isDesktopPlatform
+        ? shouldStartDesktopPreload(
+            enabled: _seamlessPreloadEnabled,
+            alreadyPreloaded: false,
+            preloading: _preloading,
+            miniPlayer: _miniPlayer,
+            switchingQuality: _switchingQuality,
+            loading: _loading,
+            failedThisEpisode: _preloadFailedEpisode == _episode + 1,
+            autoAdvanceExpected: _autoAdvanceExpected,
+            hasPrefetchedNext:
+                _prefetchedEpisode == _episode + 1 &&
+                _isBundleFresh(_prefetchedBundle),
+            position: position,
+            duration: total,
+            lead: _preloadLead,
+          )
+        : shouldStartPreload(
+            enabled: _seamlessPreloadEnabled,
+            alreadyPreloaded: false,
+            preloading: _preloading,
+            miniPlayer: _miniPlayer,
+            switchingQuality: _switchingQuality,
+            loading: _loading,
+            failedThisEpisode: _preloadFailedEpisode == _episode + 1,
+            autoAdvanceExpected: _autoAdvanceExpected,
+            remaining: remaining,
+            lead: _preloadLead,
+            minimum: _preloadMinRemaining,
+          );
+    if (!shouldStart) {
       return;
     }
     unawaited(_preloadNext());
+  }
+
+  /// 判断预取或预加载的签名流地址是否仍在有效期内。
+  bool _isBundleFresh(
+    PlaybackBundle? bundle, {
+    Duration margin = kPreloadUrlExpiryMargin,
+  }) {
+    if (bundle == null) {
+      return false;
+    }
+    return isPreloadBundleUsable(
+      expiresAt: bundle.expiresAt,
+      now: widget.environment.now(),
+      margin: margin,
+    );
+  }
+
+  void _cancelCachedOpenErrorSub() {
+    final StreamSubscription<String>? sub = _cachedOpenErrorSub;
+    _cachedOpenErrorSub = null;
+    if (sub != null) {
+      unawaited(sub.cancel());
+    }
+  }
+
+  /// 为在线主播放流挂一次性错误监听：出错时立即走备用地址/重解析恢复链；
+  /// 供预加载热提升与投屏同集接回本地共用，投屏期间（`_cast != null`）不会触发。
+  void _attachOneShotOpenErrorSub({
+    required Player player,
+    required int token,
+    required PlaybackBundle? bundle,
+    required StreamInfo? stream,
+    required String logTag,
+    required Duration Function() resolveResumeFrom,
+    required bool Function() resolvePlayWhenReady,
+  }) {
+    _cancelCachedOpenErrorSub();
+    if (bundle == null || stream == null || stream.url.startsWith('file:')) {
+      return;
+    }
+    StreamSubscription<String>? sub;
+    sub = player.stream.error.listen((String message) {
+      debugPrint('[player] $logTag: $message');
+      unawaited(sub?.cancel());
+      if (identical(_cachedOpenErrorSub, sub)) {
+        _cachedOpenErrorSub = null;
+      }
+      if (!mounted ||
+          token != _bootToken ||
+          !identical(_player, player) ||
+          _cast != null ||
+          _switchingQuality ||
+          _cencRecoverInFlight ||
+          _recoveryBusy) {
+        return;
+      }
+      _recoveryBusy = true;
+      unawaited(
+        _runRecovery(
+          bundle: bundle,
+          stream: stream,
+          resumeFrom: resolveResumeFrom(),
+          playWhenReady: resolvePlayWhenReady(),
+        ).whenComplete(() {
+          _recoveryBusy = false;
+        }),
+      );
+    });
+    _cachedOpenErrorSub = sub;
+  }
+
+  /// 立即关闭隐藏预加载槽上的 `audio-stream-silence` 并重载暂停态 AO，避免整集
+  /// 驻留、暂停、息屏或老板键隐藏期间长期向系统音频后端输出静音流。
+  ///
+  /// 取消与清理按播放器实例经 [_preloadAudioWarmup] 串行跟踪：在途预热及其
+  /// `abortSilently()` 彻底落完前，该实例仍标记为 busy，防止随后的提升或回收
+  /// 提前接管同一播放器被旧预热迟到静音/暂停。
+  void _resetSilenceOnPreload() {
+    _preloadSilenceArmToken++;
+    _preloadSilenceFailedPlayer = null;
+    final bool wasActive = _preloadSilenceActive;
+    _preloadSilenceActive = false;
+    final Player? preload = _preloadPlayer;
+    if (preload == null) {
+      return;
+    }
+    if (!wasActive && !_preloadAudioWarmup.isBusy(preload)) {
+      return;
+    }
+    unawaited(
+      _preloadAudioWarmup.run<void>(preload, () async {
+        if (_preloadSilenceActive && identical(preload, _preloadPlayer)) {
+          return;
+        }
+        try {
+          await fastSetAudioStreamSilence(
+            preload,
+            false,
+            reloadAudio: true,
+          );
+        } catch (_) {}
+      }),
+    );
+  }
+
+  bool _shouldKeepPreloadAudioSilence(
+    Player? mainPlayer, {
+    required bool preloadReady,
+    Duration? position,
+  }) {
+    if (mainPlayer == null) {
+      return false;
+    }
+    return shouldArmPreloadAudioSilence(
+      isDesktop: _isDesktopPlatform,
+      preloadReady: preloadReady,
+      autoAdvanceExpected: _autoAdvanceExpected,
+      loading: _loading,
+      switchingQuality: _switchingQuality,
+      miniPlayer: _miniPlayer,
+      casting: _cast != null,
+      bossHidden: _bossHidden,
+      appHidden: _appHidden,
+      mainPlaying: mainPlayer.state.playing,
+      mainBuffering: mainPlayer.state.buffering,
+      mainCompleted: mainPlayer.state.completed,
+      position: position ?? mainPlayer.state.position,
+      duration: mainPlayer.state.duration,
+    );
+  }
+
+  /// 仅在主播放器正常播放并进入片尾临近窗口时，才对预加载槽开启
+  /// `audio-stream-silence=yes`：普通流做一次静音短跑 + 回零预热，让音频输出
+  /// 管线真正保持热待命（仅设属性无法消除 WASAPI 解暂停时约 200ms 的出声延迟）；
+  /// 外挂音轨或加密 DASH 流复用 [shouldWarmUpPreloadAudioSilence] 跳过主动预热，
+  /// 保持静态静音待命避免命中内置 libmpv 的 CENC seek 异常。
+  void _maybeArmPreloadAudioSilence(Player player, Duration position) {
+    if (_preRollIgnited ||
+        _handoffCommitting ||
+        _autoAdvanceTransition ||
+        _promoteAfterAudioWarmup) {
+      return;
+    }
+    final bool shouldArm = _shouldKeepPreloadAudioSilence(
+      player,
+      preloadReady: _preloadReady,
+      position: position,
+    );
+    if (!shouldArm) {
+      _preloadSilenceFailedPlayer = null;
+      if (_preloadSilenceActive) {
+        _resetSilenceOnPreload();
+      }
+      return;
+    }
+    final Player? preload = _preloadPlayer;
+    if (preload == null ||
+        _preloadSilenceActive ||
+        _preloadAudioWarmup.isBusy(preload) ||
+        identical(_preloadSilenceFailedPlayer, preload)) {
+      return;
+    }
+    _preloadSilenceActive = true;
+    final int token = ++_preloadSilenceArmToken;
+    final PlaybackBundle? preloadBundle = _preloadBundle;
+    final StreamInfo? preloadStream = _preloadStream;
+    final bool allowActiveWarmup = shouldWarmUpPreloadAudioSilence(
+      hasBundle: preloadBundle != null,
+      hasStream: preloadStream != null,
+      hasAudioTrack: preloadBundle?.hasAudioTrack ?? false,
+      hasContentKey: preloadBundle?.hasKey ?? false,
+      isDash: preloadStream?.dash ?? false,
+    );
+    if (!allowActiveWarmup) {
+      unawaited(
+        _preloadAudioWarmup.run<void>(preload, () async {
+          if (!mounted ||
+              token != _preloadSilenceArmToken ||
+              !identical(preload, _preloadPlayer) ||
+              !_preloadSilenceActive) {
+            return;
+          }
+          try {
+            await fastSetAudioStreamSilence(
+              preload,
+              true,
+              reloadAudio: true,
+            );
+          } catch (_) {}
+          if (!mounted ||
+              token != _preloadSilenceArmToken ||
+              !identical(preload, _preloadPlayer) ||
+              !_preloadSilenceActive) {
+            try {
+              await fastSetAudioStreamSilence(
+                preload,
+                false,
+                reloadAudio: true,
+              );
+            } catch (_) {}
+          }
+        }),
+      );
+      return;
+    }
+    unawaited(_warmPreloadAudioSilence(preload, token));
+  }
+
+  Future<void> _warmPreloadAudioSilence(Player preload, int token) async {
+    await _preloadAudioWarmup.run<void>(preload, () async {
+      bool cancelled() =>
+          !mounted ||
+          token != _preloadSilenceArmToken ||
+          !identical(preload, _preloadPlayer) ||
+          !_preloadSilenceActive ||
+          _preRollIgnited ||
+          _handoffCommitting;
+
+      if (cancelled()) {
+        return;
+      }
+      final DesktopWarmupOutcome outcome = await runDesktopPreloadWarmup(
+        player: preload,
+        isCancelled: cancelled,
+        keepAudioSilence: true,
+      );
+      if (!mounted ||
+          token != _preloadSilenceArmToken ||
+          !identical(preload, _preloadPlayer) ||
+          !_preloadSilenceActive) {
+        return;
+      }
+      switch (outcome) {
+        case DesktopWarmupOutcome.warmed:
+          _preloadWarmed = true;
+        case DesktopWarmupOutcome.settledAtZero:
+          try {
+            await fastSetAudioStreamSilence(preload, true, reloadAudio: true);
+          } catch (_) {}
+          if (!mounted ||
+              token != _preloadSilenceArmToken ||
+              !identical(preload, _preloadPlayer) ||
+              !_preloadSilenceActive) {
+            try {
+              await fastSetAudioStreamSilence(
+                preload,
+                false,
+                reloadAudio: true,
+              );
+            } catch (_) {}
+            return;
+          }
+        case DesktopWarmupOutcome.needsFreshSlot:
+          final bool promotePending = _promoteAfterAudioWarmup;
+          _preloadSilenceActive = false;
+          _disposePreload(recycle: true);
+          _preloadSilenceFailedPlayer = preload;
+          if (promotePending) {
+            _playNext();
+          }
+          return;
+        case DesktopWarmupOutcome.cancelled:
+          return;
+      }
+    });
+    if (!mounted ||
+        token != _preloadSilenceArmToken ||
+        !identical(preload, _preloadPlayer) ||
+        !_preloadSilenceActive ||
+        _promoteAfterAudioWarmup) {
+      return;
+    }
+    final Player? mainPlayer = _player;
+    if (mainPlayer != null) {
+      _maybeSchedulePreRoll(mainPlayer, mainPlayer.state.position);
+    }
+  }
+
+  /// 立即关闭主播放器上临时开启的 `audio-stream-silence`，释放 WASAPI。
+  void _resetSilenceOnMain(
+    Player? player, {
+    bool clearPendingIfStopped = false,
+  }) {
+    _silenceResetTimer?.cancel();
+    _silenceResetTimer = null;
+    final Player? target =
+        player ?? _silenceResetPlayer ?? _mainSilencePendingReloadPlayer;
+    if (identical(_silenceResetPlayer, target)) {
+      _silenceResetPlayer = null;
+    }
+    if (target == null) {
+      return;
+    }
+    if (clearPendingIfStopped || !target.state.playing) {
+      if (identical(_mainSilencePendingReloadPlayer, target)) {
+        _mainSilencePendingReloadPlayer = null;
+      }
+      unawaited(
+        fastSetAudioStreamSilence(
+          target,
+          false,
+          reloadAudio: !clearPendingIfStopped,
+        ).catchError((Object _) {}),
+      );
+      return;
+    }
+    _mainSilencePendingReloadPlayer = target;
+    unawaited(
+      fastSetProperty(target, 'audio-stream-silence', 'no')
+          .catchError((Object _) {}),
+    );
+  }
+
+  /// 主播放器进入暂停态后，若曾以 `audio-stream-silence=yes` 提升且尚未重载 AO，
+  /// 趁暂停无播音时补发 `ao-reload` 释放系统音频会话。
+  void _flushPendingMainSilenceReload(Player? player) {
+    if (player == null ||
+        !identical(_mainSilencePendingReloadPlayer, player) ||
+        player.state.playing) {
+      return;
+    }
+    _silenceResetTimer?.cancel();
+    _silenceResetTimer = null;
+    if (identical(_silenceResetPlayer, player)) {
+      _silenceResetPlayer = null;
+    }
+    _mainSilencePendingReloadPlayer = null;
+    unawaited(
+      fastSetAudioStreamSilence(
+        player,
+        false,
+        reloadAudio: true,
+      ).catchError((Object _) {}),
+    );
+  }
+
+  /// 预热提升为主播放器后延迟关闭 `audio-stream-silence`，既保换集瞬间
+  /// WASAPI 热接续，又避免之后用户手动暂停时长期占用音频输出会话。
+  void _scheduleMainSilenceReset(Player player) {
+    final Player? previous =
+        _silenceResetPlayer ?? _mainSilencePendingReloadPlayer;
+    if (previous != null && !identical(previous, player)) {
+      _resetSilenceOnMain(previous);
+    }
+    _silenceResetTimer?.cancel();
+    _silenceResetPlayer = player;
+    _mainSilencePendingReloadPlayer = player;
+    _silenceResetTimer = Timer(
+      kPostPromoteSilenceResetDelay,
+      () => _resetSilenceOnMain(player),
+    );
+  }
+
+  /// 彻底销毁桌面端 Ping-Pong 空闲待机槽。
+  void _disposeStandbySlot() {
+    final _StandbyPlayerSlot? slot = _standbySlot;
+    _standbySlot = null;
+    if (slot == null) {
+      return;
+    }
+    slot.disposed = true;
+    slot.probe?.release();
+    unawaited(
+      _stopAndDisposePreload(
+        slot.player,
+        silenceActive: slot.audioSilenceActive,
+        pendingCleanup: _preloadAudioWarmup.isBusy(slot.player)
+            ? _preloadAudioWarmup.waitForIdle(slot.player)
+            : null,
+      ),
+    );
+  }
+
+  /// 释放预加载与常驻待机槽（退页 / 切清晰度 / 进小窗 / 关闭开关时调用）。
+  void _disposePreloadPool() {
+    _resetSilenceOnMain(
+      _silenceResetPlayer ?? _mainSilencePendingReloadPlayer,
+    );
+    _disposePreload(recycle: false);
+    _disposeStandbySlot();
+  }
+
+  /// 把桌面端退下来的播放器回收进 Ping-Pong 待机槽：保留其 D3D11 设备与
+  /// `mpv_render_context`，仅卸载媒体，消除下一集重建/销毁对单渲染线程的阻塞。
+  void _recycleToStandbySlot({
+    required Player player,
+    required VideoController controller,
+    required PlayerProbe? probe,
+    required GlobalKey videoKey,
+    required bool hadSuperResolution,
+    required bool audioSilenceActive,
+    Duration stopDelay = Duration.zero,
+    EpisodeHeadCache? staleHead,
+    Future<void>? pendingCleanup,
+  }) {
+    _disposeStandbySlot();
+    probe?.setRole(PlayerRole.preload);
+    final Completer<void> ready = Completer<void>();
+    final _StandbyPlayerSlot slot = _StandbyPlayerSlot(
+      player: player,
+      controller: controller,
+      probe: probe,
+      videoKey: videoKey,
+      hadSuperResolution: hadSuperResolution,
+      audioSilenceActive: audioSilenceActive,
+      ready: ready.future,
+    );
+    _standbySlot = slot;
+    unawaited(() async {
+      try {
+        if (pendingCleanup != null) {
+          try {
+            await pendingCleanup;
+          } catch (_) {}
+        }
+        if (stopDelay > Duration.zero) {
+          await Future<void>.delayed(stopDelay);
+        }
+        if (slot.disposed) {
+          return;
+        }
+        if (audioSilenceActive) {
+          try {
+            await fastSetProperty(player, 'audio-stream-silence', 'no');
+          } catch (_) {}
+        }
+        await fastStop(player);
+      } catch (_) {
+        slot.broken = true;
+      } finally {
+        unawaited(staleHead?.close());
+        if (!ready.isCompleted) {
+          ready.complete();
+        }
+        if (slot.broken && !slot.disposed && identical(_standbySlot, slot)) {
+          _disposeStandbySlot();
+        }
+      }
+    }());
   }
 
   Future<void> _preloadNext() async {
@@ -5177,19 +6087,34 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
     _preloading = true;
     final int generation = _preloadGeneration;
-    bool superseded() => !mounted || generation != _preloadGeneration ||
-        !_seamlessPreloadEnabled || _episode != next - 1;
+    bool superseded() =>
+        !mounted ||
+        generation != _preloadGeneration ||
+        !_seamlessPreloadEnabled ||
+        _miniPlayer ||
+        _cast != null ||
+        _switchingQuality ||
+        _episode != next - 1;
     Player? player;
+    VideoController? controller;
     PlayerProbe? probe;
-    widget.environment.diagnosticSink?.record(
-      'player_preload_start',
-      <String, Object>{'episode': next},
-    );
+    PreloadSuperResolutionState? preappliedSr;
+    bool reusedSlot = false;
+    bool slotHadSr = false;
+    GlobalKey? reusedVideoKey;
     try {
+      PlaybackBundle? prefetched;
+      if (_prefetchedEpisode == next && _prefetchedBundle != null) {
+        if (_isBundleFresh(_prefetchedBundle)) {
+          prefetched = _prefetchedBundle;
+        } else {
+          ref.read(playbackRepositoryProvider).invalidate(info.id);
+          _clearPrefetch();
+        }
+      }
       final PlaybackBundle bundle =
-          _prefetchedEpisode == next && _prefetchedBundle != null
-          ? _prefetchedBundle!
-          : await ref.read(playbackRepositoryProvider).resolve(info.id);
+          prefetched ??
+          await ref.read(playbackRepositoryProvider).resolve(info.id);
       if (superseded()) {
         return;
       }
@@ -5212,63 +6137,263 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         );
         return;
       }
-      final VideoOutputMode preloadMode =
-          preloadOutputModeForPlatform(defaultTargetPlatform);
-      final PlayerBundle created = widget.environment.createPlayer(
-        videoOutputConfiguration(preloadMode),
-        role: PlayerRole.preload,
-        outputMode: preloadMode,
-      );
-      player = created.player;
-      probe = created.probe;
-      final VideoController? controller = created.controller;
-      if (controller == null) {
-        _preloadFailedEpisode = next;
-        probe?.note('player_preload_fail', <String, Object>{
-          'failure': PlayerOpenFailure.noOutput,
-        });
-        return;
-      }
-      await player.setVolume(0);
-      await player.setRate(_rate);
-      if (bundle.hasKey) {
-        await (player.platform as dynamic).setProperty(
-          'demuxer-lavf-o',
-          'decryption_key=${bundle.contentKeyHex}',
-        );
-      }
-      await (player.platform as dynamic).setProperty(
-        'user-agent',
-        kCdnUserAgent,
-      );
-      await applyExternalAudioTrack(player, bundle);
-      if (_isWindowsPlatform) {
-        await _configureWindowsAudio(player);
-        await player.open(Media(chosen.url), play: false);
-        // Windows 初始化时也会分配 1×1 纹理。等真实尺寸和片头数据，
-        // 避免把尚在等 CDN 的播放器当成缓存命中。
-        final deadline = Stopwatch()..start();
-        while (!_windowsPreloadReady(controller.rect.value, player.state)) {
-          if (superseded()) return;
-          if (deadline.elapsed >= _preloadLead) {
-            probe?.note('player_preload_timeout', <String, Object>{
-              'elapsed_s': deadline.elapsed.inSeconds,
-            });
-            throw TimeoutException('片头缓冲超时');
+      double preloadRate = _rate;
+      int srResetEpoch = _srPreloadResetEpoch;
+      bool isPreloadSrStale(PreloadSuperResolutionState state) =>
+          shouldInvalidateInFlightPreloadSuperResolution(
+            currentMode: _srMode,
+            currentTier: _srTier,
+            backgroundCompileMode: superResolutionBackgroundCompileSupported(
+              _srMode,
+            ),
+            resetEpochChanged: srResetEpoch != _srPreloadResetEpoch,
+            preloadState: state,
+          );
+
+      Future<bool> openDesktopSlot({required bool allowReuse}) async {
+        if (allowReuse && _desktopPoolEnabled && _standbySlot != null) {
+          final _StandbyPlayerSlot slot = _standbySlot!;
+          _standbySlot = null;
+          await slot.ready;
+          if (superseded() || slot.broken) {
+            slot.probe?.release();
+            unawaited(
+              _stopAndDisposePreload(
+                slot.player,
+                silenceActive: slot.audioSilenceActive,
+              ),
+            );
+            return false;
           }
-          await Future<void>.delayed(const Duration(milliseconds: 100));
+          player = slot.player;
+          controller = slot.controller;
+          probe = slot.probe;
+          reusedVideoKey = slot.videoKey;
+          slotHadSr = slot.hadSuperResolution;
+          reusedSlot = true;
         }
-      } else if (defaultTargetPlatform == TargetPlatform.android) {
+        if (allowReuse) {
+          widget.environment.diagnosticSink?.record(
+            'player_preload_start',
+            <String, Object>{
+              'episode': next,
+              'reused_slot': reusedSlot,
+            },
+          );
+        }
+        if (player == null) {
+          final VideoOutputMode preloadMode =
+              preloadOutputModeForPlatform(defaultTargetPlatform);
+          final PlayerBundle created = widget.environment.createPlayer(
+            videoOutputConfiguration(preloadMode),
+            role: PlayerRole.preload,
+            outputMode: preloadMode,
+          );
+          player = created.player;
+          probe = created.probe;
+          controller = created.controller;
+          reusedSlot = false;
+          slotHadSr = false;
+          reusedVideoKey = null;
+        }
+        if (controller == null) {
+          if (allowReuse) {
+            _preloadFailedEpisode = next;
+            probe?.note('player_preload_fail', <String, Object>{
+              'failure': PlayerOpenFailure.noOutput,
+            });
+          }
+          return false;
+        }
+        preloadRate = _rate;
+        final Player activePlayer = player!;
+        final VideoController activeController = controller!;
+        await fastSetVolume(activePlayer, 0);
+        await fastSetRate(activePlayer, preloadRate);
+        if (bundle.hasKey || reusedSlot) {
+          // 加密流附带密钥，明文/本地集复用槽还原默认 `demuxer-lavf-o`
+          // （保留 HLS 重试与协议白名单，避免整串置空退化）。
+          await fastSetProperty(
+            activePlayer,
+            'demuxer-lavf-o',
+            buildDemuxerLavfOptions(
+              activePlayer,
+              decryptionKeyHex: bundle.hasKey ? bundle.contentKeyHex : '',
+            ),
+          );
+        }
+        await fastSetProperty(activePlayer, 'user-agent', kCdnUserAgent);
+        await applyExternalAudioTrack(activePlayer, bundle);
+        if (superseded()) {
+          return false;
+        }
+        if (_isWindowsPlatform) {
+          if (!reusedSlot) {
+            await _configureWindowsAudio(activePlayer);
+          } else if (_superResolutionSupported && slotHadSr) {
+            // 复用槽在上一集挂过超分时，趁 stop 空闲态先清掉旧着色器/VPP 与
+            // 2× 纹理覆写再开流，避免新集首帧命中已停用滤镜、二次纹理重建，
+            // 或旧 ArtCNN 在单渲染线程同步编译卡住当前主画面。
+            await _srRuntime.clearPreloadPlayer(
+              player: activePlayer,
+              videoController: activeController,
+            );
+            slotHadSr = false;
+            if (superseded()) {
+              return false;
+            }
+          }
+          await fastOpen(activePlayer, Media(chosen.url), play: false);
+          // Windows 初始化时也会分配 1×1 纹理。等真实尺寸和片头数据，
+          // 避免把尚在等 CDN 的播放器当成缓存命中；40ms 轮询压缩就绪延迟。
+          final deadline = Stopwatch()..start();
+          while (!_windowsPreloadReady(
+            activeController.rect.value,
+            activePlayer.state,
+          )) {
+            if (superseded()) return false;
+            if (deadline.elapsed >= _preloadLead) {
+              probe?.note('player_preload_timeout', <String, Object>{
+                'elapsed_s': deadline.elapsed.inSeconds,
+              });
+              throw TimeoutException('片头缓冲超时');
+            }
+            await Future<void>.delayed(const Duration(milliseconds: 40));
+          }
+        } else {
+          // macOS / Linux 与 Windows 统一：暂停在第 0 帧开流并等纹理与片头缓冲
+          // 就绪，彻底消除旧路径先播再停导致交接时闪错帧与 `seek(0)` 重解卡顿。
+          // Linux 下 `media_kit_video` 在 `Texture` 挂载前 `rect` 恒为 1×1，
+          // 故 Linux 跳过纹理尺寸门槛、改以视频宽高/时长/缓冲判就绪。
+          await fastOpen(activePlayer, Media(chosen.url), play: false);
+          final deadline = Stopwatch()..start();
+          while (!desktopPreloadReady(
+            texture: activeController.rect.value,
+            duration: activePlayer.state.duration,
+            buffer: activePlayer.state.buffer,
+            videoWidth:
+                activePlayer.state.width ?? activePlayer.state.videoParams.dw,
+            videoHeight:
+                activePlayer.state.height ?? activePlayer.state.videoParams.dh,
+            requireTextureSize: defaultTargetPlatform != TargetPlatform.linux,
+          )) {
+            if (superseded()) return false;
+            if (deadline.elapsed >= _preloadLead) {
+              probe?.note('player_preload_timeout', <String, Object>{
+                'elapsed_s': deadline.elapsed.inSeconds,
+              });
+              throw TimeoutException('片头缓冲超时');
+            }
+            await Future<void>.delayed(const Duration(milliseconds: 40));
+          }
+        }
+        if (superseded()) {
+          return false;
+        }
+        // Windows 预加载阶段提前挂载硬件 VPP 或已命中热缓存的 GLSL 超分，
+        // 把着色器加载与 2× D3D11 纹理分配消化在片尾窗口内，换集零重建。
+        srResetEpoch = _srPreloadResetEpoch;
+        if (_isWindowsPlatform &&
+            _superResolutionSupported &&
+            _srMode != SuperResolutionMode.off) {
+          preappliedSr = await _srRuntime.prewarmPreloadPlayer(
+            player: activePlayer,
+            videoController: activeController,
+            mode: _srMode,
+            tier: _srTier,
+          );
+          if (superseded()) {
+            return false;
+          }
+          if (preappliedSr != null && isPreloadSrStale(preappliedSr!)) {
+            await _srRuntime.cancelPreloadSuperResolution(
+              player: activePlayer,
+              videoController: activeController,
+              state: preappliedSr!,
+            );
+            preappliedSr = null;
+            if (superseded()) {
+              return false;
+            }
+          }
+        }
+        // 复用槽位曾挂过超分、而本次未成功预挂载（用户关闭超分或命中冷缓存
+        // ArtCNN）时，立即清掉旧滤镜/着色器与 2× 纹理覆盖，防止跨集串味。
+        if (_isWindowsPlatform &&
+            _superResolutionSupported &&
+            reusedSlot &&
+            slotHadSr &&
+            preappliedSr == null) {
+          await _srRuntime.clearPreloadPlayer(
+            player: activePlayer,
+            videoController: activeController,
+          );
+          if (superseded()) {
+            return false;
+          }
+        }
+        return true;
+      }
+
+      if (_isDesktopPlatform) {
+        if (!await openDesktopSlot(allowReuse: true)) {
+          return;
+        }
+      } else {
+        widget.environment.diagnosticSink?.record(
+          'player_preload_start',
+          <String, Object>{
+            'episode': next,
+            'reused_slot': false,
+          },
+        );
+        final VideoOutputMode preloadMode =
+            preloadOutputModeForPlatform(defaultTargetPlatform);
+        final PlayerBundle created = widget.environment.createPlayer(
+          videoOutputConfiguration(preloadMode),
+          role: PlayerRole.preload,
+          outputMode: preloadMode,
+        );
+        player = created.player;
+        probe = created.probe;
+        controller = created.controller;
+        if (controller == null) {
+          _preloadFailedEpisode = next;
+          probe?.note('player_preload_fail', <String, Object>{
+            'failure': PlayerOpenFailure.noOutput,
+          });
+          return;
+        }
+        final Player activePlayer = player!;
+        await activePlayer.setVolume(0);
+        await activePlayer.setRate(preloadRate);
+        if (bundle.hasKey) {
+          await (activePlayer.platform as dynamic).setProperty(
+            'demuxer-lavf-o',
+            buildDemuxerLavfOptions(
+              activePlayer,
+              decryptionKeyHex: bundle.contentKeyHex,
+            ),
+          );
+        }
+        await (activePlayer.platform as dynamic).setProperty(
+          'user-agent',
+          kCdnUserAgent,
+        );
+        await applyExternalAudioTrack(activePlayer, bundle);
+        if (superseded()) {
+          return;
+        }
         // 安卓：先暂停开流（play:false），等解出首帧尺寸与时长才算备好。
         // 等不到就抛超时走 catch 记失败集号，回退暖片头/冷开流的原链路，
         // 不把一帧未出的播放器提升上来假装无缝（issue #149）。
-        await player.open(Media(chosen.url), play: false);
+        await activePlayer.open(Media(chosen.url), play: false);
         final deadline = Stopwatch()..start();
         const readyTimeout = Duration(seconds: 5);
         while (!preloadFirstFrameReady(
-          width: player.state.width ?? 0,
-          height: player.state.height ?? 0,
-          duration: player.state.duration,
+          width: activePlayer.state.width ?? 0,
+          height: activePlayer.state.height ?? 0,
+          duration: activePlayer.state.duration,
         )) {
           if (superseded()) return;
           if (deadline.elapsed >= readyTimeout) {
@@ -5279,25 +6404,209 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           }
           await Future<void>.delayed(const Duration(milliseconds: 100));
         }
-      } else {
-        await player.open(Media(chosen.url));
-        await player.setVolume(0);
-        await player.pause();
-        await Future<void>.delayed(const Duration(milliseconds: 500));
+        if (superseded()) {
+          return;
+        }
       }
-      if (superseded()) {
-        return;
+      // 桌面端真·主动静音预热：在主画面仍有充裕剩余时长时，让预加载播放器
+      // 静音短跑 3~4 帧拉热硬解管线、D3D11 渲染表面池与 WASAPI 音频流，
+      // 再精准回零；仅在临近片尾窗口才保留 `audio-stream-silence=yes`，
+      // 避免整集提前常驻或暂停期间持续占用系统音频会话。
+      // 外挂音轨 / 加密 DASH 分片流跳过回零 seek 预热，避免内置 libmpv 命中
+      // FFmpeg CENC seek 异常导致未挂日志监听前断音或提前 EOF。
+      bool warmed = false;
+      bool silenceActive = false;
+      if (_isDesktopPlatform && kEnableDesktopActiveWarmup) {
+        Future<void> configureColdStandbyAudio(Player activePlayer) async {
+          final bool keepSilence = _shouldKeepPreloadAudioSilence(
+            _player,
+            preloadReady: true,
+          );
+          try {
+            await fastSetProperty(activePlayer, 'hr-seek', 'yes');
+            if (keepSilence) {
+              await fastSetAudioStreamSilence(
+                activePlayer,
+                true,
+                reloadAudio: true,
+              );
+              silenceActive = true;
+            }
+          } catch (_) {}
+        }
+
+        final Player? mainPlayer = _player;
+        final Duration mainRemaining =
+            mainPlayer != null && mainPlayer.state.duration > Duration.zero
+            ? mainPlayer.state.duration - mainPlayer.state.position
+            : Duration.zero;
+        final bool keepSilenceNow = _shouldKeepPreloadAudioSilence(
+          mainPlayer,
+          preloadReady: true,
+        );
+        final bool allowActiveWarmup = shouldWarmUpDesktopPreload(
+          hasAudioTrack: bundle.hasAudioTrack,
+          hasContentKey: bundle.hasKey,
+          isDash: chosen.dash,
+        );
+        if (allowActiveWarmup &&
+            mainRemaining >= kDesktopWarmupMinMainRemaining) {
+          final DesktopWarmupOutcome outcome = await runDesktopPreloadWarmup(
+            player: player!,
+            isCancelled: superseded,
+            keepAudioSilence: keepSilenceNow,
+          );
+          if (outcome == DesktopWarmupOutcome.cancelled || superseded()) {
+            return;
+          }
+          switch (outcome) {
+            case DesktopWarmupOutcome.warmed:
+              warmed = true;
+              silenceActive = keepSilenceNow;
+            case DesktopWarmupOutcome.settledAtZero:
+              await configureColdStandbyAudio(player!);
+              if (superseded()) {
+                return;
+              }
+            case DesktopWarmupOutcome.needsFreshSlot:
+              // 预热两次回零仍未停稳：销毁当前槽并重建一次普通零 seek 待命，
+              // 兑现预热失败不阻塞正常预加载、不记失败集号的契约。
+              debugPrint(
+                '[player] 预加载预热回零未停稳（${player!.state.position.inMilliseconds}ms），'
+                '销毁当前槽并退回普通零 seek 待命',
+              );
+              final PreloadSuperResolutionState? brokenSr = preappliedSr;
+              preappliedSr = null;
+              _srRuntime.releasePreloadState(brokenSr);
+              if (brokenSr != null && brokenSr.failed) {
+                await _srRuntime.waitPreloadCleanup(brokenSr);
+              }
+              probe?.release();
+              probe = null;
+              final Player brokenPlayer = player!;
+              player = null;
+              controller = null;
+              reusedSlot = false;
+              slotHadSr = false;
+              reusedVideoKey = null;
+              await _stopAndDisposePreload(
+                brokenPlayer,
+                silenceActive: true,
+              );
+              if (superseded()) {
+                return;
+              }
+              if (!await openDesktopSlot(allowReuse: false)) {
+                return;
+              }
+              await configureColdStandbyAudio(player!);
+              if (superseded()) {
+                return;
+              }
+            case DesktopWarmupOutcome.cancelled:
+              return;
+          }
+        } else {
+          await configureColdStandbyAudio(player!);
+          if (superseded()) {
+            return;
+          }
+        }
       }
-      _preloadPlayer = player;
-      _preloadController = controller;
+      final Player readyPlayer = player!;
+      final VideoController readyController = controller!;
+      if (preappliedSr != null) {
+        if (isPreloadSrStale(preappliedSr!)) {
+          await _srRuntime.cancelPreloadSuperResolution(
+            player: readyPlayer,
+            videoController: readyController,
+            state: preappliedSr!,
+          );
+          preappliedSr = null;
+          if (superseded()) {
+            return;
+          }
+        } else {
+          final bool srHealthy = await _srRuntime.verifyPreloadSuperResolution(
+            player: readyPlayer,
+            videoController: readyController,
+            state: preappliedSr!,
+          );
+          if (superseded()) {
+            return;
+          }
+          if (!srHealthy) {
+            preappliedSr = null;
+          }
+          if (preappliedSr != null && isPreloadSrStale(preappliedSr!)) {
+            await _srRuntime.cancelPreloadSuperResolution(
+              player: readyPlayer,
+              videoController: readyController,
+              state: preappliedSr!,
+            );
+            preappliedSr = null;
+            if (superseded()) {
+              return;
+            }
+          }
+        }
+      }
+      // 预热与超分复查为异步等待：入槽前复核当前是否仍允许维持静音流，
+      // 避免期间暂停、老板键、息屏、回拖或关连播导致静音会话残留。
+      if (silenceActive &&
+          !_shouldKeepPreloadAudioSilence(_player, preloadReady: true)) {
+        silenceActive = false;
+        try {
+          await fastSetAudioStreamSilence(
+            readyPlayer,
+            false,
+            reloadAudio: true,
+          );
+        } catch (_) {}
+        if (superseded()) {
+          return;
+        }
+        if (preappliedSr != null && isPreloadSrStale(preappliedSr!)) {
+          await _srRuntime.cancelPreloadSuperResolution(
+            player: readyPlayer,
+            videoController: readyController,
+            state: preappliedSr!,
+          );
+          preappliedSr = null;
+          if (superseded()) {
+            return;
+          }
+        }
+      }
+      _preloadVideoKey =
+          reusedVideoKey ?? GlobalKey(debugLabel: 'player.video.preload');
+      _preloadPlayer = readyPlayer;
+      _preloadController = readyController;
       _preloadEpisode = next;
       _preloadBundle = bundle;
       _preloadStream = chosen;
+      _preloadAppliedRate = preloadRate;
+      _preloadSrState = preappliedSr;
+      _preloadWarmed = warmed;
+      _preloadReusedSlot = reusedSlot;
+      _preloadSilenceArmToken++;
+      _preloadSilenceFailedPlayer = null;
+      _preloadSilenceActive = silenceActive;
       _preloadProbe = probe;
+      preappliedSr = null;
       probe = null;
       player = null; // 所有权交给预加载字段
+      // 预加载中途用户可能修改了倍速，入槽瞬间立即对齐，交接期免再下发。
+      if (_preloadAppliedRate != _rate && _preloadPlayer != null) {
+        _preloadAppliedRate = _rate;
+        unawaited(
+          fastSetRate(_preloadPlayer!, _rate).catchError((Object _) {}),
+        );
+      }
       _preloadProbe?.note('player_preload_ready', <String, Object>{
         'episode': next,
+        'warmed': warmed,
+        'reused_slot': reusedSlot,
       });
       if (mounted) {
         setState(() {});
@@ -5310,10 +6619,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       });
       debugPrint('[player] 下一集预加载失败: $error');
     } finally {
-      if (player != null) {
-        try {
-          await player.dispose();
-        } catch (_) {}
+      _srRuntime.releasePreloadState(preappliedSr);
+      final Player? leftover = player;
+      if (leftover != null) {
+        await _stopAndDisposePreload(leftover, silenceActive: true);
       }
       probe?.release();
       _preloading = false;
@@ -5323,80 +6632,555 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   bool get _preloadReady =>
       _preloadPlayer != null &&
       _preloadController != null &&
+      _isBundleFresh(_preloadBundle) &&
       shouldPromotePreload(
         hasPreload: true,
         preloadEpisode: _preloadEpisode,
         currentEpisode: _episode,
       );
 
-  void _disposePreload() {
+  /// 取消在途的微抢跑计时器与门控切屏；若预加载播放器已被微抢跑或 EOF 门控
+  /// 提前拉起，按需立即静音暂停并回收/释放，同时结束连播过渡态，防止后台幽灵
+  /// 出声或控制层长期被压制。
+  void _cancelSeamlessHandoff({bool disposePreloadIfIgnited = false}) {
+    _preRollScheduler.cancel();
+    _handoffGate?.cancel();
+    _handoffGate = null;
+    _handoffWatch = null;
+    final bool wasIgnited = _preRollIgnited || _handoffCommitting;
+    final bool wasWarmupPromote = _promoteAfterAudioWarmup;
+    final bool wasActive = isSeamlessHandoffPending(
+      preRollIgnited: _preRollIgnited,
+      handoffCommitting: _handoffCommitting,
+      promoteAfterAudioWarmup: _promoteAfterAudioWarmup,
+    );
+    _preRollIgnited = false;
+    _handoffCommitting = false;
+    _promoteAfterAudioWarmup = false;
+    _promoteGateAfterAudioWarmup = false;
+    if (wasWarmupPromote) {
+      _promoteWaitToken++;
+    }
+    if (wasActive) {
+      _endAutoAdvanceTransition();
+    }
+    if (wasIgnited && disposePreloadIfIgnited) {
+      final Player? pre = _preloadPlayer;
+      if (pre != null && !_preloadAudioWarmup.isBusy(pre)) {
+        unawaited(fastSetVolume(pre, 0).catchError((Object _) {}));
+        unawaited(fastPause(pre).catchError((Object _) {}));
+      }
+      _disposePreload(recycle: true);
+      if (mounted && !_disposing) {
+        setState(() {});
+      }
+    }
+  }
+
+  /// 片尾最后 800ms 窗口内安排单次微抢跑计时器（提前约 85ms 点火下一集）。
+  void _maybeSchedulePreRoll(Player player, Duration position) {
+    if (!mounted || !identical(player, _player)) {
+      return;
+    }
+    final Player? preload = _preloadPlayer;
+    final bool eligible =
+        _preloadReady &&
+        preload != null &&
+        _autoAdvanceExpected &&
+        !_preloadAudioWarmup.isBusy(preload) &&
+        !_preRollIgnited &&
+        !_handoffCommitting &&
+        !_promoteAfterAudioWarmup &&
+        !_loading &&
+        !_switchingQuality &&
+        !_miniPlayer &&
+        !_scrubbing &&
+        !_holdSpeedActive &&
+        _swipeDirection == 0 &&
+        _swipeDy == 0 &&
+        !_swipeController.isAnimating &&
+        _cast == null &&
+        player.state.playing &&
+        !player.state.buffering &&
+        !player.state.completed;
+    _preRollScheduler.update(
+      eligible: eligible,
+      position: position,
+      duration: player.state.duration,
+      rate: _rate,
+      onIgnite: _ignitePreRoll,
+    );
+  }
+
+  /// 片尾精准微抢跑：静音唤醒隐藏在底层的预加载播放器，等其首次产生真实
+  /// 进度推进后再原子切屏并开声，抵消 MP4 时长余量、EOF 回调与音频唤醒延迟。
+  void _ignitePreRoll() {
+    if (!mounted ||
+        !_preloadReady ||
+        !_autoAdvanceExpected ||
+        _preRollIgnited ||
+        _handoffCommitting ||
+        _promoteAfterAudioWarmup ||
+        _loading ||
+        _switchingQuality ||
+        _miniPlayer ||
+        _scrubbing ||
+        _holdSpeedActive ||
+        _swipeDirection != 0 ||
+        _swipeDy != 0 ||
+        _swipeController.isAnimating ||
+        _cast != null ||
+        !_playing) {
+      return;
+    }
+    final Player? currentPlayer = _player;
+    if (currentPlayer == null ||
+        !currentPlayer.state.playing ||
+        currentPlayer.state.buffering ||
+        currentPlayer.state.completed) {
+      return;
+    }
+    final Player? nextPlayer = _preloadPlayer;
+    if (nextPlayer == null || _preloadAudioWarmup.isBusy(nextPlayer)) {
+      return;
+    }
+    _preRollIgnited = true;
+    _handoffWatch = Stopwatch()..start();
+    _startAutoAdvanceTransition();
+    _lastFrame?.dispose();
+    _lastFrame = null;
+    _freezeFrame?.dispose();
+    _freezeFrame = null;
+    _hideControlsNow();
+    if (_preloadAppliedRate != _rate) {
+      _preloadAppliedRate = _rate;
+      unawaited(fastSetRate(nextPlayer, _rate).catchError((Object _) {}));
+    }
+    // 抢跑期维持静音避免与上一集尾声重叠；首帧流动或旧集 EOF 瞬间开声。
+    unawaited(fastPlay(nextPlayer).catchError((Object _) {}));
+    final HandoffGate gate = HandoffGate(timeout: kPreRollGateTimeout);
+    _handoffGate?.cancel();
+    _handoffGate = gate;
+    gate.start(
+      player: nextPlayer,
+      requireDelta: _preloadWarmed || nextPlayer.state.position > Duration.zero,
+      onCommit: () {
+        if (!mounted || !identical(_handoffGate, gate)) {
+          return;
+        }
+        _handoffGate = null;
+        _commitPromotedPreload(fromPreRoll: true);
+      },
+    );
+  }
+
+  void _disposePreload({bool recycle = false}) {
+    _cancelSeamlessHandoff(disposePreloadIfIgnited: false);
     _preloadGeneration++;
     final Player? player = _preloadPlayer;
+    final VideoController? controller = _preloadController;
+    final PlayerProbe? probe = _preloadProbe;
+    final GlobalKey key = _preloadVideoKey;
+    final PreloadSuperResolutionState? preloadSr = _preloadSrState;
+    final bool hadSr = preloadSr != null;
+    final bool silenceActive = _preloadSilenceActive;
+    _srRuntime.releasePreloadState(preloadSr);
+    final Future<void>? pendingSrCleanup =
+        preloadSr != null && preloadSr.failed
+        ? _srRuntime.waitPreloadCleanup(preloadSr)
+        : null;
     _preloadPlayer = null;
     _preloadController = null;
     _preloadEpisode = null;
     _preloadBundle = null;
     _preloadStream = null;
-    _preloadProbe?.release();
+    _preloadAppliedRate = null;
+    _preloadSrState = null;
+    _preloadWarmed = false;
+    _preloadReusedSlot = false;
+    _preloadSilenceArmToken++;
+    _preloadSilenceFailedPlayer = null;
+    _promoteAfterAudioWarmup = false;
+    _promoteGateAfterAudioWarmup = false;
+    _promoteWaitToken++;
+    _preloadSilenceActive = false;
+    _preloadVideoKey = GlobalKey(debugLabel: 'player.video.preload');
     _preloadProbe = null;
-    if (player != null) {
-      unawaited(_stopAndDisposePreload(player));
+    if (player == null) {
+      probe?.release();
+      return;
     }
+    final Future<void>? pendingAudioCleanup =
+        _preloadAudioWarmup.isBusy(player)
+        ? _preloadAudioWarmup.waitForIdle(player)
+        : null;
+    final Future<void>? pendingCleanup =
+        pendingSrCleanup != null && pendingAudioCleanup != null
+        ? Future.wait<void>(<Future<void>>[
+            pendingSrCleanup,
+            pendingAudioCleanup,
+          ])
+        : (pendingSrCleanup ?? pendingAudioCleanup);
+    if (recycle &&
+        _desktopPoolEnabled &&
+        !_miniPlayer &&
+        !_switchingQuality &&
+        !_disposing &&
+        controller != null) {
+      if (pendingAudioCleanup == null) {
+        unawaited(fastSetVolume(player, 0).catchError((Object _) {}));
+        unawaited(fastPause(player).catchError((Object _) {}));
+      }
+      _recycleToStandbySlot(
+        player: player,
+        controller: controller,
+        probe: probe,
+        videoKey: key,
+        hadSuperResolution: hadSr,
+        audioSilenceActive: silenceActive,
+        pendingCleanup: pendingCleanup,
+      );
+      return;
+    }
+    probe?.release();
+    unawaited(
+      _stopAndDisposePreload(
+        player,
+        silenceActive: silenceActive,
+        pendingCleanup: pendingCleanup,
+      ),
+    );
   }
 
-  /// 先 await stop 再 dispose：两个命令都异步，直接连发会竞争。
-  Future<void> _stopAndDisposePreload(Player player) async {
+  /// 先等在途预热/超分清理落完，再 await stop 与 dispose，防止异步命令竞争。
+  Future<void> _stopAndDisposePreload(
+    Player player, {
+    bool silenceActive = false,
+    Future<void>? pendingCleanup,
+  }) async {
+    if (pendingCleanup != null) {
+      try {
+        await pendingCleanup;
+      } catch (_) {}
+    }
+    if (silenceActive) {
+      try {
+        await fastSetProperty(player, 'audio-stream-silence', 'no');
+      } catch (_) {}
+    }
     try {
-      await player.stop();
+      await fastStop(player);
     } catch (_) {}
     try {
       await player.dispose();
     } catch (_) {}
   }
 
-  /// 把预加载播放器提升为当前集：纹理已经在画首帧，因此没有黑帧。
-  void _promotePreload() {
+  /// 启动预加载播放器提升：
+  /// - 自动连播（`gateFirstMotion: true`）：先保持旧画面在顶层，无锁并行下发
+  ///   `setVolume` + `play`，等新集首次产生真实进度推进（或 100ms 兜底）再原子
+  ///   切上屏，彻底避免把静止的第 0 帧提前切到前景；
+  /// - 手动切集（`gateFirstMotion: false`）：立即切屏并起播，响应零拖沓。
+  void _promotePreload({bool gateFirstMotion = false}) {
+    final Player? nextPlayer = _preloadPlayer;
+    if (nextPlayer == null ||
+        _preloadController == null ||
+        _preloadEpisode == null) {
+      return;
+    }
+    final PreloadPromoteAction action = resolvePreloadPromoteAction(
+      handoffCommitting: _handoffCommitting,
+      preRollIgnited: _preRollIgnited,
+      gateFirstMotion: gateFirstMotion,
+      audioWarmupBusy: _preloadAudioWarmup.isBusy(nextPlayer),
+      isDesktop: _isDesktopPlatform,
+      position: nextPlayer.state.position,
+      buffering: nextPlayer.state.buffering,
+    );
+    switch (action) {
+      case PreloadPromoteAction.ignoreDuplicateHandoff:
+        return;
+      case PreloadPromoteAction.commitActiveHandoff:
+        _handoffGate?.cancel();
+        _handoffGate = null;
+        final bool wasPreRoll = _preRollIgnited;
+        unawaited(fastPlay(nextPlayer).catchError((Object _) {}));
+        _commitPromotedPreload(fromPreRoll: wasPreRoll);
+        return;
+      case PreloadPromoteAction.waitAndSettleAudio:
+        if (!_promoteAfterAudioWarmup) {
+          _promoteAfterAudioWarmup = true;
+          _promoteGateAfterAudioWarmup = gateFirstMotion;
+        } else if (!gateFirstMotion) {
+          _promoteGateAfterAudioWarmup = false;
+        }
+        final int waitToken = ++_promoteWaitToken;
+        unawaited(_promoteWhenAudioWarmupIdle(nextPlayer, waitToken));
+        return;
+      case PreloadPromoteAction.startPromote:
+        break;
+    }
+    _preRollScheduler.cancel();
+    _handoffGate?.cancel();
+    _handoffGate = null;
+    _handoffWatch ??= Stopwatch()..start();
+    if (_preloadAppliedRate != _rate) {
+      _preloadAppliedRate = _rate;
+      unawaited(fastSetRate(nextPlayer, _rate).catchError((Object _) {}));
+    }
+    // 绕开 media_kit 全局静态锁下发音量与起播（同一 mpv ctx 内 FIFO 保证
+    // 先设音量再解除暂停），且全平台预加载均已停在第 0 帧，不再调用会冲毁
+    // 解码管线的 `seek(Duration.zero)`。
+    unawaited(fastSetVolume(nextPlayer, _playerGain).catchError((Object _) {}));
+    unawaited(fastPlay(nextPlayer).catchError((Object _) {}));
+    if (!gateFirstMotion) {
+      _commitPromotedPreload(fromPreRoll: false);
+      return;
+    }
+    _handoffCommitting = true;
+    final HandoffGate gate = HandoffGate(timeout: kHandoffGateTimeout);
+    _handoffGate = gate;
+    gate.start(
+      player: nextPlayer,
+      requireDelta: _preloadWarmed || nextPlayer.state.position > Duration.zero,
+      onCommit: () {
+        if (!mounted || !identical(_handoffGate, gate)) {
+          return;
+        }
+        _handoffGate = null;
+        _commitPromotedPreload(fromPreRoll: false);
+      },
+    );
+  }
+
+  /// 等待同一预加载实例上仍在途的静音预热或取消清理任务彻底退出，再复核
+  /// 切集请求有效性并在同一实例串行队列内补做回零停稳校验，防止旧预热迟到
+  /// 把新主播放器静音/暂停、并发切集发出过期 seek(0) 或带着非零位置提升。
+  Future<void> _promoteWhenAudioWarmupIdle(
+    Player nextPlayer,
+    int waitToken,
+  ) async {
+    await _preloadAudioWarmup.waitForIdle(nextPlayer);
+    bool isRequestCurrent() =>
+        mounted &&
+        waitToken == _promoteWaitToken &&
+        _promoteAfterAudioWarmup &&
+        _cast == null &&
+        !_switchingQuality;
+    if (!mounted ||
+        waitToken != _promoteWaitToken ||
+        !_promoteAfterAudioWarmup) {
+      return;
+    }
+    if (_cast != null || _switchingQuality) {
+      _promoteAfterAudioWarmup = false;
+      _promoteGateAfterAudioWarmup = false;
+      return;
+    }
+    if (!identical(_preloadPlayer, nextPlayer) || !_preloadReady) {
+      _promoteAfterAudioWarmup = false;
+      _promoteGateAfterAudioWarmup = false;
+      _playNext();
+      return;
+    }
+    if (_isDesktopPlatform &&
+        (nextPlayer.state.position > kDesktopWarmupZeroTolerance ||
+            nextPlayer.state.buffering)) {
+      final bool settled = await _preloadAudioWarmup.run<bool>(
+        nextPlayer,
+        () => settlePreloadPlayerAtZero(
+          player: nextPlayer,
+          isCancelled: () =>
+              !isRequestCurrent() || !identical(_preloadPlayer, nextPlayer),
+        ),
+      );
+      if (!mounted ||
+          waitToken != _promoteWaitToken ||
+          !_promoteAfterAudioWarmup) {
+        return;
+      }
+      if (_cast != null || _switchingQuality) {
+        _promoteAfterAudioWarmup = false;
+        _promoteGateAfterAudioWarmup = false;
+        return;
+      }
+      if (!settled ||
+          !identical(_preloadPlayer, nextPlayer) ||
+          !_preloadReady ||
+          nextPlayer.state.position > kDesktopWarmupZeroTolerance ||
+          nextPlayer.state.buffering) {
+        _promoteAfterAudioWarmup = false;
+        _promoteGateAfterAudioWarmup = false;
+        if (identical(_preloadPlayer, nextPlayer)) {
+          _disposePreload(recycle: false);
+        }
+        _playNext();
+        return;
+      }
+    }
+    final bool gate = _promoteGateAfterAudioWarmup;
+    _promoteAfterAudioWarmup = false;
+    _promoteGateAfterAudioWarmup = false;
+    _promotePreload(gateFirstMotion: gate);
+  }
+
+  /// 原子完成预加载播放器接管：复用原有 `VideoState`（零重建）、静音旧路、
+  /// 热接管超分管线，桌面端把旧播放器回收进 Ping-Pong 待机槽免销毁重建，
+  /// 并把进度落盘延后到切屏完成之后，不阻塞本帧渲染。
+  void _commitPromotedPreload({required bool fromPreRoll}) {
     final Player? nextPlayer = _preloadPlayer;
     final VideoController? nextController = _preloadController;
     final int? nextEpisode = _preloadEpisode;
     final PlaybackBundle? bundle = _preloadBundle;
     final StreamInfo? stream = _preloadStream;
+    final PreloadSuperResolutionState? preappliedSr = _preloadSrState;
+    final bool wasWarmed = _preloadWarmed;
+    final bool wasReusedSlot = _preloadReusedSlot;
+    final bool hadSilence = _preloadSilenceActive;
+    final int handoffMs = _handoffWatch?.elapsedMilliseconds ?? 0;
+    _handoffWatch = null;
     if (nextPlayer == null || nextController == null || nextEpisode == null) {
+      _preRollIgnited = false;
+      _handoffCommitting = false;
       return;
     }
+    // 作废仍在途的旧集 `_boot` / 季末切季任务，防止恢复回调回写旧集并操作已回收槽位。
+    final int promotedToken = ++_bootToken;
     final EpisodeInfo? info = _episodeByNumber(nextEpisode);
+    _recovery.reset();
+    _health.reset();
     _autoAdvanceTimeout?.cancel();
     _autoAdvanceTimeout = null;
-    _persistProgress(force: true);
-    _bootToken++;
+    _cancelFreezeFrameRelease();
+    _preRollIgnited = false;
+    _handoffCommitting = false;
+    _preRollScheduler.reset();
     _clearCencRecoverGuard();
     _lastKnownPosition = Duration.zero;
     _pendingSeekTarget = null;
     _pendingSeekTargetAt = null;
+
+    // 抢跑路径在此瞬间同步开新声、收旧声，消除两集交界串音与间隙。
+    if (fromPreRoll) {
+      unawaited(
+        fastSetVolume(nextPlayer, _playerGain).catchError((Object _) {}),
+      );
+    }
     final Player? oldPlayer = _player;
+    final VideoController? oldController = _controller;
+    final PlayerProbe? oldProbe = _probe;
+    final GlobalKey oldVideoKey = _mainVideoKey;
+    final bool oldHadSr =
+        _superResolutionSupported &&
+        oldPlayer != null &&
+        (_srRuntime.mayHaveEffectsOn(oldPlayer) ||
+            _srMode != SuperResolutionMode.off);
+    final bool oldHadSilence =
+        oldPlayer != null &&
+        (identical(_silenceResetPlayer, oldPlayer) ||
+            identical(_mainSilencePendingReloadPlayer, oldPlayer));
+    if (oldHadSilence) {
+      _silenceResetTimer?.cancel();
+      _silenceResetTimer = null;
+      if (identical(_silenceResetPlayer, oldPlayer)) {
+        _silenceResetPlayer = null;
+      }
+      if (identical(_mainSilencePendingReloadPlayer, oldPlayer)) {
+        _mainSilencePendingReloadPlayer = null;
+      }
+    }
+    if (oldPlayer != null) {
+      unawaited(fastSetVolume(oldPlayer, 0).catchError((Object _) {}));
+      unawaited(fastPause(oldPlayer).catchError((Object _) {}));
+    }
+
+    // 捕获旧集与新集进度快照并延后 350ms 合批落盘：避免切集当帧在 Windows
+    // 主线程同步 fsync 拖慢首帧提交。
+    final List<WatchSnapshot> pendingSnapshots = <WatchSnapshot>[];
+    if (_cast == null && !_loading && _error == null && oldPlayer != null) {
+      final int oldPos = oldPlayer.state.position.inSeconds;
+      final int oldDur = oldPlayer.state.duration.inSeconds;
+      if (oldPos > 0 || oldDur > 0) {
+        pendingSnapshots.add(
+          snapshotFromDrama(
+            _activeDrama,
+            episodeNumber: _episode,
+            episodeTitle: _titleForEpisode(_episode),
+            progressSeconds: oldDur > 0 && fromPreRoll ? oldDur : oldPos,
+            durationSeconds: oldDur,
+          ),
+        );
+      }
+    }
+    final int nextDur = nextPlayer.state.duration.inSeconds;
+    if (_cast == null && nextDur > 0) {
+      pendingSnapshots.add(
+        snapshotFromDrama(
+          _activeDrama,
+          episodeNumber: nextEpisode,
+          episodeTitle: _titleForEpisode(nextEpisode),
+          progressSeconds: nextPlayer.state.position.inSeconds,
+          durationSeconds: nextDur,
+        ),
+      );
+    }
+    _lastProgressWriteAt = 0;
+
+    _castHadOpenErrorSub = false;
     _cachedOpenErrorSub?.cancel();
     _cachedOpenErrorSub = null;
     final PlayerProbe? promoted = _preloadProbe;
+    final GlobalKey promotedKey = _preloadVideoKey;
     _preloadProbe = null;
     _preloadPlayer = null;
     _preloadController = null;
     _preloadEpisode = null;
     _preloadBundle = null;
     _preloadStream = null;
+    _preloadAppliedRate = null;
+    _preloadSrState = null;
+    _preloadWarmed = false;
+    _preloadReusedSlot = false;
+    _preloadSilenceArmToken++;
+    _preloadSilenceFailedPlayer = null;
+    _promoteAfterAudioWarmup = false;
+    _promoteGateAfterAudioWarmup = false;
+    _promoteWaitToken++;
+    _preloadSilenceActive = false;
+    _preloadVideoKey = GlobalKey(debugLabel: 'player.video.preload');
     // 已提升的这一集不再走暖片头开流，挂着的回环服务随提升关掉（issue #149）。
     _cancelNextHead();
-    // 旧主播放器的探针随它一起结束，这一路从现在起是新的主播放器。
-    _releaseProbe();
+    final bool recycleOld =
+        _desktopPoolEnabled &&
+        !_loading &&
+        !_miniPlayer &&
+        !_switchingQuality &&
+        !_disposing &&
+        oldPlayer != null &&
+        oldController != null;
+    if (!recycleOld) {
+      // 旧主播放器的探针随它一起结束，这一路从现在起是新的主播放器。
+      _releaseProbe();
+    }
     _probe = promoted;
     promoted?.setRole(PlayerRole.main);
     promoted?.note('player_preload_promote', <String, Object>{
       'episode': nextEpisode,
+      'preroll': fromPreRoll,
+      'warmed': wasWarmed,
+      'reused_slot': wasReusedSlot,
+      'handoff_ms': handoffMs,
     });
     _lastFrame?.dispose();
     _lastFrame = null;
     _freezeFrame?.dispose();
     _freezeFrame = null;
+    if (_swipeDirection != 0 || _swipeDy != 0 || _swipeController.isAnimating) {
+      ++_swipeToken;
+      _swipeController.stop();
+    }
     setState(() {
+      _mainVideoKey = promotedKey;
       _player = nextPlayer;
       _controller = nextController;
       _episode = nextEpisode;
@@ -5410,15 +7194,35 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _openedSeriesId = _seriesId;
       _openedEpisode = nextEpisode;
       _autoAdvanceTransition = false;
+      _playing = true;
+      _swipeDy = 0;
+      _swipeDirection = 0;
     });
+    _switchKeepsControlsHidden = false;
+    _pendingControlsReveal?.cancel();
+    _pendingControlsReveal = null;
     _hideControlsNow();
+    if (_controlsLocked) {
+      _scheduleUnlockHide();
+    }
+    if (hadSilence) {
+      _scheduleMainSilenceReset(nextPlayer);
+    }
     _listenCompleted(nextPlayer);
     _observeProgress(nextPlayer);
-    unawaited(_persistProgress(force: true));
     _listenPlayerLog(nextPlayer);
+    _attachOneShotOpenErrorSub(
+      player: nextPlayer,
+      token: promotedToken,
+      bundle: bundle,
+      stream: stream,
+      logTag: '预加载提升流出错',
+      resolveResumeFrom: () => nextPlayer.state.position,
+      resolvePlayWhenReady: () => nextPlayer.state.playing || _playing,
+    );
     if (_superResolutionSupported) {
       // 先取消旧播放器可能挂着的后台编译，避免 setMediaContext 用新流地址
-      // 启动一次旧播放器的无用编译；随后 attachPlayer 会按新播放器重新应用。
+      // 启动一次旧播放器的无用编译；随后 attachPlayer 按预挂结果直接接管。
       _srRuntime.cancelBackgroundCompile();
       final String promotedMedia = stream?.url ?? '';
       final bool promotedLocal = promotedMedia.startsWith('file:');
@@ -5432,26 +7236,23 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         },
       );
     }
+    final Future<void>? oldSrPending =
+        recycleOld && _superResolutionSupported
+            ? _srRuntime.waitPendingTasks()
+            : null;
     _attachSuperResolution(
       nextPlayer,
       nextController,
       expectPlaying: true,
       allowAutoPause: false,
+      preapplied: preappliedSr,
     );
-    nextPlayer.setVolume(_playerGain);
-    nextPlayer.setRate(_rate);
-    // Windows 在第零帧暂停开流，交接时 seek 会打断已经准备好的解码管线。
-    if (!_isWindowsPlatform) unawaited(nextPlayer.seek(Duration.zero));
-    if (_superResolutionSupported) {
-      unawaited(_srRuntime.playUnlessBackgroundCompilePaused(nextPlayer));
-    } else {
-      nextPlayer.play();
-    }
+    _scheduleDeferredProgress(pendingSnapshots);
     // 安卓兜底：提升后截一帧验真出帧，全黑就回退 embed 重开（#149）。
     // 真机验证为零黑帧时这条只多截一次图；纹理路在某些机型/驱动上出不来
     // 画面时靠它收场，而不是让用户整集看黑屏。
     if (defaultTargetPlatform == TargetPlatform.android) {
-      unawaited(_checkPromotedFrame(nextPlayer, nextEpisode, _bootToken));
+      unawaited(_checkPromotedFrame(nextPlayer, nextEpisode, promotedToken));
     }
     if (info != null) {
       unawaited(_loadDanmaku(info.id));
@@ -5462,11 +7263,30 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _activeHead = null;
     // 与 _boot 对齐：提升进入新集后，片尾暖存回退要能重新启动（#149）。
     _headPrefetchAttempted = false;
-    // 旧播放器已经停在片尾；稍等一帧再释放，避免切纹理时抢音频设备。
-    if (oldPlayer != null) {
+    // 桌面端回收旧播放器到 Ping-Pong 待机槽（仅 200ms 后无锁 `fastStop`，
+    // 不销毁 D3D11/mpv_render_context，零阻塞新集渲染线程）；非桌面端维持原
+    // 延迟销毁释放策略。
+    if (recycleOld) {
+      _recycleToStandbySlot(
+        player: oldPlayer,
+        controller: oldController,
+        probe: oldProbe,
+        videoKey: oldVideoKey,
+        hadSuperResolution: oldHadSr,
+        audioSilenceActive: oldHadSilence,
+        stopDelay: const Duration(milliseconds: 200),
+        staleHead: staleHead,
+        pendingCleanup: oldSrPending,
+      );
+    } else if (oldPlayer != null) {
       Future<void>.delayed(const Duration(milliseconds: 300), () async {
+        if (oldHadSilence) {
+          try {
+            await fastSetProperty(oldPlayer, 'audio-stream-silence', 'no');
+          } catch (_) {}
+        }
         try {
-          await oldPlayer.stop();
+          await fastStop(oldPlayer);
         } catch (_) {}
         try {
           await oldPlayer.dispose();
@@ -5610,6 +7430,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     try {
       await _completedSub?.cancel();
       _completedSub = null;
+      _cancelCachedOpenErrorSub();
       _releaseProbe();
       if (_superResolutionSupported) {
         _srRuntime.cancelBackgroundCompile();
@@ -5675,6 +7496,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (target > total) {
       target = total;
     }
+    _cancelSeamlessHandoff(disposePreloadIfIgnited: true);
+    _resetSilenceOnPreload();
     _seekWithCencTracking(player, target);
     if (mounted) {
       setState(() {}); // 刷新中央指示器的时间。
@@ -5687,6 +7510,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (player == null || player.state.duration == Duration.zero) {
       return;
     }
+    _cancelSeamlessHandoff(disposePreloadIfIgnited: true);
+    _resetSilenceOnPreload();
     _scrubbing = true;
     _cancelControlsHide();
     _scrubTarget = player.state.position;
@@ -5735,183 +7560,238 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       fontSize: 11,
       fontFeatures: <FontFeature>[FontFeature.tabularFigures()],
     );
-    return Stack(
-      children: <Widget>[
-        const Positioned.fill(
-          child: IgnorePointer(
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: <Color>[
-                    Colors.black38,
-                    Colors.transparent,
-                    Colors.transparent,
-                    Colors.black87,
-                  ],
-                  stops: <double>[0, 0.25, 0.75, 1],
-                ),
-              ),
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints constraints) {
+        // 原生最小短边 180pt（9:16 竖屏小窗最小 180×320）：宽度不足 208pt 时
+        // 左右切集键会与居中 ±10s 步进键横向相撞，改在中间区域上下两行排布。
+        final bool narrowSkipLayout = constraints.maxWidth < 208;
+        Widget buildCenterCapsule({required bool compact}) {
+          return DecoratedBox(
+            decoration: const ShapeDecoration(
+              color: Colors.black54,
+              shape: StadiumBorder(),
             ),
-          ),
-        ),
-        Positioned(
-          top: 2,
-          right: 4,
-          child: _GlassSquareButton(
-            icon: Icons.open_in_full_rounded,
-            tooltip: '返回播放窗口',
-            onPressed: _toggleMiniPlayer,
-          ),
-        ),
-        if (player != null && !_loading && _error == null) ...<Widget>[
-          Center(
-            child: DecoratedBox(
-              decoration: const ShapeDecoration(
-                color: Colors.black54,
-                shape: StadiumBorder(),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  _GlassSquareButton(
-                    icon: Icons.replay_10_rounded,
-                    tooltip: '后退 10 秒',
-                    onPressed: () => _seekBy(const Duration(seconds: -10)),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                _GlassSquareButton(
+                  icon: Icons.replay_10_rounded,
+                  tooltip: '后退 10 秒',
+                  onPressed: () => _seekBy(const Duration(seconds: -10)),
+                ),
+                ValueListenableBuilder<bool>(
+                  valueListenable: _danmakuPlaying,
+                  builder: (context, playing, _) => IconButton(
+                    tooltip: playing ? '暂停' : '播放',
+                    focusNode: _playButtonFocus,
+                    icon: Icon(
+                      playing
+                          ? Icons.pause_rounded
+                          : Icons.play_arrow_rounded,
+                    ),
+                    iconSize: compact ? 28 : 30,
+                    padding: compact ? EdgeInsets.zero : null,
+                    constraints: compact
+                        ? const BoxConstraints.tightFor(width: 40, height: 40)
+                        : null,
+                    color: Colors.white,
+                    onPressed: _togglePlay,
                   ),
-                  ValueListenableBuilder<bool>(
-                    valueListenable: _danmakuPlaying,
-                    builder: (context, playing, _) => IconButton(
-                      tooltip: playing ? '暂停' : '播放',
-                      focusNode: _playButtonFocus,
-                      icon: Icon(
-                        playing
-                            ? Icons.pause_rounded
-                            : Icons.play_arrow_rounded,
-                      ),
-                      iconSize: 30,
-                      color: Colors.white,
-                      onPressed: _togglePlay,
+                ),
+                _GlassSquareButton(
+                  icon: Icons.forward_10_rounded,
+                  tooltip: '前进 10 秒',
+                  onPressed: () => _seekBy(const Duration(seconds: 10)),
+                ),
+              ],
+            ),
+          );
+        }
+
+        Widget buildSkipButton({
+          required IconData icon,
+          required String tooltip,
+          required VoidCallback onPressed,
+        }) {
+          return DecoratedBox(
+            decoration: const BoxDecoration(
+              color: Colors.black54,
+              shape: BoxShape.circle,
+            ),
+            child: _GlassSquareButton(
+              icon: icon,
+              tooltip: tooltip,
+              onPressed: onPressed,
+            ),
+          );
+        }
+
+        return Stack(
+          children: <Widget>[
+            const Positioned.fill(
+              child: IgnorePointer(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: <Color>[
+                        Colors.black38,
+                        Colors.transparent,
+                        Colors.transparent,
+                        Colors.black87,
+                      ],
+                      stops: <double>[0, 0.25, 0.75, 1],
                     ),
                   ),
-                  _GlassSquareButton(
-                    icon: Icons.forward_10_rounded,
-                    tooltip: '前进 10 秒',
-                    onPressed: () => _seekBy(const Duration(seconds: 10)),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          // 左右两侧切集：避开顶部返回键与底部进度条，只在中间窄带内占
-          // 36pt 边条，中间空白区域仍留给小窗拖动（下层 GestureDetector）。
-          Positioned(
-            left: 4,
-            top: 42,
-            bottom: 50,
-            child: Center(
-              child: DecoratedBox(
-                decoration: const BoxDecoration(
-                  color: Colors.black54,
-                  shape: BoxShape.circle,
-                ),
-                child: _GlassSquareButton(
-                  icon: Icons.skip_previous_rounded,
-                  tooltip: '上一集',
-                  onPressed: _playPrevious,
                 ),
               ),
             ),
-          ),
-          Positioned(
-            right: 4,
-            top: 42,
-            bottom: 50,
-            child: Center(
-              child: DecoratedBox(
-                decoration: const BoxDecoration(
-                  color: Colors.black54,
-                  shape: BoxShape.circle,
-                ),
-                child: _GlassSquareButton(
-                  icon: Icons.skip_next_rounded,
-                  tooltip: '下一集',
-                  onPressed: _playNext,
-                ),
+            Positioned(
+              top: 2,
+              right: 4,
+              child: _GlassSquareButton(
+                icon: Icons.open_in_full_rounded,
+                tooltip: '返回播放窗口',
+                onPressed: _toggleMiniPlayer,
               ),
             ),
-          ),
-          Positioned(
-            left: 10,
-            right: 10,
-            bottom: 2,
-            child: StreamBuilder<Duration>(
-              stream: player.stream.duration,
-              initialData: player.state.duration,
-              builder: (context, snapshot) {
-                final Duration total = snapshot.data ?? Duration.zero;
-                return ValueListenableBuilder<Duration>(
-                  valueListenable: _danmakuClock,
-                  builder: (context, position, _) {
-                    final double fraction =
-                        _miniSeekPreview ??
-                        (total.inMilliseconds > 0
-                            ? (position.inMilliseconds / total.inMilliseconds)
-                                  .clamp(0.0, 1.0)
-                            : 0.0);
-                    return Row(
+            if (player != null && !_loading && _error == null) ...<Widget>[
+              if (narrowSkipLayout)
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  top: 40,
+                  bottom: 52,
+                  child: Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
                       children: <Widget>[
-                        Text(
-                          _formatDuration(total * fraction),
-                          style: timeStyle,
-                        ),
-                        Expanded(
-                          child: _EscapableSlider(
-                            builder: (FocusNode node) => Slider(
-                            focusNode: node,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 14,
+                        buildCenterCapsule(compact: true),
+                        const SizedBox(height: 6),
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            buildSkipButton(
+                              icon: Icons.skip_previous_rounded,
+                              tooltip: '上一集',
+                              onPressed: _playPrevious,
                             ),
-                            activeColor: AppTokens.immersiveAccent,
-                            inactiveColor: Colors.white38,
-                            thumbColor: Colors.white,
-                            value: fraction,
-                            semanticFormatterCallback: (value) =>
-                                _formatDuration(total * value),
-                            onChangeStart: (value) {
-                              _cancelControlsHide();
-                              setState(() => _miniSeekPreview = value);
-                            },
-                            onChanged: total > Duration.zero
-                                ? (value) =>
-                                      setState(() => _miniSeekPreview = value)
-                                : null,
-                            onChangeEnd: (value) {
-                              _seekToFraction(value);
-                              setState(() => _miniSeekPreview = null);
-                              if (_miniPlayer &&
-                                  _miniPointerOutside &&
-                                  _activePointers.isEmpty) {
-                                _hideControlsNow();
-                              } else {
-                                _scheduleControlsHide();
-                              }
-                            },
+                            const SizedBox(width: 16),
+                            buildSkipButton(
+                              icon: Icons.skip_next_rounded,
+                              tooltip: '下一集',
+                              onPressed: _playNext,
                             ),
-                          ),
+                          ],
                         ),
-                        Text(_formatDuration(total), style: timeStyle),
                       ],
+                    ),
+                  ),
+                )
+              else ...<Widget>[
+                Center(child: buildCenterCapsule(compact: false)),
+                // 左右两侧切集：避开顶部返回键与底部进度条，只在中间窄带内占
+                // 36pt 边条，中间空白区域仍留给小窗拖动（下层 GestureDetector）。
+                Positioned(
+                  left: 4,
+                  top: 42,
+                  bottom: 50,
+                  child: Center(
+                    child: buildSkipButton(
+                      icon: Icons.skip_previous_rounded,
+                      tooltip: '上一集',
+                      onPressed: _playPrevious,
+                    ),
+                  ),
+                ),
+                Positioned(
+                  right: 4,
+                  top: 42,
+                  bottom: 50,
+                  child: Center(
+                    child: buildSkipButton(
+                      icon: Icons.skip_next_rounded,
+                      tooltip: '下一集',
+                      onPressed: _playNext,
+                    ),
+                  ),
+                ),
+              ],
+              Positioned(
+                left: 10,
+                right: 10,
+                bottom: 2,
+                child: StreamBuilder<Duration>(
+                  stream: player.stream.duration,
+                  initialData: player.state.duration,
+                  builder: (context, snapshot) {
+                    final Duration total = snapshot.data ?? Duration.zero;
+                    return ValueListenableBuilder<Duration>(
+                      valueListenable: _danmakuClock,
+                      builder: (context, position, _) {
+                        final double fraction =
+                            _miniSeekPreview ??
+                            (total.inMilliseconds > 0
+                                ? (position.inMilliseconds /
+                                          total.inMilliseconds)
+                                      .clamp(0.0, 1.0)
+                                : 0.0);
+                        return Row(
+                          children: <Widget>[
+                            Text(
+                              _formatDuration(total * fraction),
+                              style: timeStyle,
+                            ),
+                            Expanded(
+                              child: _EscapableSlider(
+                                builder: (FocusNode node) => Slider(
+                                  focusNode: node,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 14,
+                                  ),
+                                  activeColor: AppTokens.immersiveAccent,
+                                  inactiveColor: Colors.white38,
+                                  thumbColor: Colors.white,
+                                  value: fraction,
+                                  semanticFormatterCallback: (value) =>
+                                      _formatDuration(total * value),
+                                  onChangeStart: (value) {
+                                    _cancelControlsHide();
+                                    setState(() => _miniSeekPreview = value);
+                                  },
+                                  onChanged: total > Duration.zero
+                                      ? (value) => setState(
+                                            () => _miniSeekPreview = value,
+                                          )
+                                      : null,
+                                  onChangeEnd: (value) {
+                                    _seekToFraction(value);
+                                    setState(() => _miniSeekPreview = null);
+                                    if (_miniPlayer &&
+                                        _miniPointerOutside &&
+                                        _activePointers.isEmpty) {
+                                      _hideControlsNow();
+                                    } else {
+                                      _scheduleControlsHide();
+                                    }
+                                  },
+                                ),
+                              ),
+                            ),
+                            Text(_formatDuration(total), style: timeStyle),
+                          ],
+                        );
+                      },
                     );
                   },
-                );
-              },
-            ),
-          ),
-        ],
-      ],
+                ),
+              ),
+            ],
+          ],
+        );
+      },
     );
   }
 
@@ -6448,9 +8328,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                           IgnorePointer(
                             child: Center(
                               child: Video(
-                                key: ValueKey<VideoController>(
-                                  _preloadController!,
-                                ),
+                                key: _preloadVideoKey,
                                 controller: _preloadController!,
                                 controls: NoVideoControls,
                                 fit: BoxFit.contain,
@@ -6485,9 +8363,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                               child: IgnorePointer(
                                 child: Center(
                                   child: Video(
-                                    key: ValueKey<VideoController>(
-                                      _controller!,
-                                    ),
+                                    key: _mainVideoKey,
                                     controller: _controller!,
                                     controls: NoVideoControls,
                                     fit: BoxFit.contain,
@@ -7665,16 +9541,67 @@ bool shouldPromotePreload({
   return hasPreload && preloadEpisode == currentEpisode + 1;
 }
 
-/// Windows 的备用播放器停在开头，至少缓存两秒（超短片缓存到片尾）。
-bool _windowsPreloadReady(Rect? texture, PlayerState state) {
-  if (texture == null || texture.width <= 1 || texture.height <= 1 ||
-      state.duration <= Duration.zero) {
+/// 切换超分模式/档位时是否应作废预加载槽上的旧超分状态：
+/// 切到 `off` 或非后台预编译模式（如切换硬件 VPP / 快着色器 / 档位）时作废
+/// 不匹配的旧预挂状态，避免后续切到冷缓存后台编译模式时复活已放弃模式；
+/// 直接切到后台预编译模式（如 ArtCNN）时保留既有预挂模式作为编译期回退基线。
+@visibleForTesting
+bool shouldClearPreloadSuperResolution({
+  required SuperResolutionMode targetMode,
+  required SuperResolutionTier targetTier,
+  required bool selectionChanged,
+  required bool backgroundCompileMode,
+  PreloadSuperResolutionState? preloadState,
+}) {
+  if (targetMode == SuperResolutionMode.off) {
+    return true;
+  }
+  if (backgroundCompileMode) {
     return false;
   }
-  const lead = Duration(seconds: 2);
-  final target = state.duration < lead ? state.duration : lead;
-  return state.buffer >= target;
+  return selectionChanged ||
+      (preloadState != null && !preloadState.matches(targetMode, targetTier));
 }
+
+/// `_preloadNext` 在途异步阶段完成后，校验已预挂载的超分状态是否已过期。
+///
+/// 除关闭超分或 `_srPreloadResetEpoch` 变化外，若当前已回退/切至非后台编译模式
+/// 且与预挂载结果不匹配，同样必须作废清理，避免把失败的后台编译模式提交入槽。
+@visibleForTesting
+bool shouldInvalidateInFlightPreloadSuperResolution({
+  required SuperResolutionMode currentMode,
+  required SuperResolutionTier currentTier,
+  required bool backgroundCompileMode,
+  required bool resetEpochChanged,
+  required PreloadSuperResolutionState preloadState,
+}) {
+  if (currentMode == SuperResolutionMode.off || resetEpochChanged) {
+    return true;
+  }
+  if (backgroundCompileMode) {
+    return false;
+  }
+  return !preloadState.matches(currentMode, currentTier);
+}
+
+/// 在无缝交接窗口内按播放/暂停键取消交接后，若当前主播放器已处于暂停/播完态
+/// （如 EOF 门控切屏期间），直接保持暂停而不调用 `playOrPause()`，
+/// 避免把已播完的上一集从 00:00 重新起播。
+@visibleForTesting
+bool shouldPauseWithoutToggleAfterHandoffCancel({
+  required bool wasHandoffActive,
+  required bool mainPlaying,
+}) => wasHandoffActive && !mainPlaying;
+
+/// Windows 的备用播放器停在开头，至少缓存两秒（超短片缓存到片尾）。
+bool _windowsPreloadReady(Rect? texture, PlayerState state) =>
+    desktopPreloadReady(
+      texture: texture,
+      duration: state.duration,
+      buffer: state.buffer,
+      videoWidth: state.width ?? state.videoParams.dw,
+      videoHeight: state.height ?? state.videoParams.dh,
+    );
 
 /// 上下滑松手方向：1 = 下一集，-1 = 上一集，0 = 回弹。
 @visibleForTesting

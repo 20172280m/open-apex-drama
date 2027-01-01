@@ -5,6 +5,7 @@ import '../services/external_link.dart';
 import '../theme/app_colors.dart';
 import '../widgets/ambient_glow.dart';
 import '../widgets/app_pill_button.dart';
+import '../widgets/duo_layout.dart';
 import '../widgets/page_header.dart';
 import '../widgets/page_layout.dart';
 
@@ -73,51 +74,63 @@ class PrivacyPolicyScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final AppColors colors = context.colors;
-    final double horizontal = horizontalFormPadding(context);
 
     return Scaffold(
       backgroundColor: colors.page,
       body: AmbientGlow(
-        child: Column(
-          children: <Widget>[
-            const PageHeader(title: '隐私政策'),
-            Expanded(
-              child: ListView(
-                padding: EdgeInsets.fromLTRB(horizontal, 10, horizontal, 28),
-                children: <Widget>[
-                  Text(
-                    _kEffectiveDateText,
-                    style: TextStyle(fontSize: 12.5, color: colors.textSecondary),
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    _kIntroText,
-                    style: TextStyle(
-                      fontSize: 14,
-                      height: 1.65,
-                      color: colors.textPrimary,
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  for (final _PolicySection section in _kSections) ...<Widget>[
-                    _SectionCard(section: section),
-                    const SizedBox(height: 12),
-                  ],
-                  const SizedBox(height: 4),
-                  AppPillButton(
-                    label: '在 GitHub 查看在线版本',
-                    icon: Icons.open_in_new_rounded,
-                    tone: AppButtonTone.tonal,
-                    expand: true,
-                    onPressed: () =>
-                        openInBrowser(context, privacyPolicyOnlineUrl),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
+        child: AdaptivePage(child: Builder(builder: _buildContent)),
       ),
+    );
+  }
+
+  /// 边距按 [AdaptivePage] 扣除安全区后的宽度算，因此放在它之下构建。
+  Widget _buildContent(BuildContext context) {
+    final AppColors colors = context.colors;
+    final double horizontal = horizontalFormPadding(context);
+
+    return Column(
+      children: <Widget>[
+        const PageHeader(title: '隐私政策'),
+        Expanded(
+          child: ListView(
+            padding: EdgeInsets.fromLTRB(
+              horizontal,
+              10,
+              horizontal,
+              28 + duoBottomInset(context),
+            ),
+            children: <Widget>[
+              Text(
+                _kEffectiveDateText,
+                style: TextStyle(fontSize: 12.5, color: colors.textSecondary),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                _kIntroText,
+                style: TextStyle(
+                  fontSize: 14,
+                  height: 1.65,
+                  color: colors.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 16),
+              for (final _PolicySection section in _kSections) ...<Widget>[
+                _SectionCard(section: section),
+                const SizedBox(height: 12),
+              ],
+              const SizedBox(height: 4),
+              AppPillButton(
+                label: '在 GitHub 查看在线版本',
+                icon: Icons.open_in_new_rounded,
+                tone: AppButtonTone.tonal,
+                expand: true,
+                onPressed: () =>
+                    openInBrowser(context, privacyPolicyOnlineUrl),
+              ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 }

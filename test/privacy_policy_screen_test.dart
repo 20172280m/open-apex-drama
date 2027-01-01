@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:apexduanju/screens/privacy_policy_screen.dart';
 import 'package:apexduanju/screens/privacy_settings_screen.dart';
 import 'package:apexduanju/theme/app_theme.dart';
+import 'package:apexduanju/widgets/duo_layout.dart';
 
 /// 隐私设置页「隐私政策」入口与应用内阅读页测试。
 void main() {
@@ -94,4 +95,67 @@ void main() {
       expect(tester.takeException(), isNull);
     }
   });
+
+  testWidgets('iPhone Duo 竖栏姿态下阅读页避开侧边竖栏且返回键进入竖栏', (
+    WidgetTester tester,
+  ) async {
+    addTearDown(tester.view.reset);
+    const double stripWidth = 84;
+    for (final Size size in <Size>[
+      const Size(466, 678),
+      const Size(678, 466),
+    ]) {
+      const FakeViewPadding insets = FakeViewPadding(
+        right: stripWidth,
+        bottom: 34,
+      );
+      tester.view
+        ..devicePixelRatio = 1
+        ..physicalSize = size
+        ..padding = insets
+        ..viewPadding = insets;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.light,
+          home: PrivacyPolicyScreen(key: ValueKey<Size>(size)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byType(AdaptivePage), findsOneWidget);
+      expect(find.byType(DuoStrip), findsOneWidget);
+
+      final Finder back = find.byTooltip('返回');
+      expect(back, findsOneWidget);
+      expect(
+        tester.getRect(back).left,
+        greaterThanOrEqualTo(size.width - stripWidth),
+        reason: 'Duo 竖栏姿态下返回键应放入右侧竖栏且不重复绘制',
+      );
+
+      final Rect sectionRect = tester.getRect(
+        find.text('1. 匿名使用统计（遥测）'),
+      );
+      expect(
+        sectionRect.right,
+        lessThanOrEqualTo(size.width - stripWidth),
+        reason: '正文卡片不得伸入侧边竖栏',
+      );
+
+      final Finder onlineButton = find.text('在 GitHub 查看在线版本');
+      await tester.scrollUntilVisible(
+        onlineButton,
+        300,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      expect(
+        tester.getRect(onlineButton).right,
+        lessThanOrEqualTo(size.width - stripWidth),
+        reason: '在线版本按钮不得伸入侧边竖栏',
+      );
+      expect(tester.takeException(), isNull);
+    }
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 }
