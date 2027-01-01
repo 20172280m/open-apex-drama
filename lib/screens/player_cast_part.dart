@@ -194,16 +194,45 @@ extension _PlayerScreenCast on _PlayerScreenState {
     if (player == null) {
       return;
     }
+    final int episode = _episode;
+    final int bootToken = _bootToken;
+    // 同集接回本地：复位投屏前可能已触发过的微抢跑、片头预取与预加载失败标记，
+    // 并在进度和播停态就位后重新触发下一集预取与桌面预加载布防。
+    _preRollScheduler.reset();
+    _headPrefetchAttempted = false;
+    _preloadFailedEpisode = null;
+    bool staleResume() =>
+        !mounted ||
+        !identical(player, _player) ||
+        _cast != null ||
+        _bootToken != bootToken ||
+        _episode != episode;
     if (last.position > Duration.zero) {
       await player.seek(last.position);
+      if (staleResume()) {
+        return;
+      }
     }
     if (_castLocalWasPlaying) {
       if (_superResolutionSupported) {
         await _srRuntime.resumeAfterBackgroundCompileCancel(player);
+        if (staleResume()) {
+          return;
+        }
         await _srRuntime.playUnlessBackgroundCompilePaused(player);
       } else {
         await player.play();
       }
+      if (staleResume()) {
+        return;
+      }
+    }
+    if (_isDesktopPlatform &&
+        _prefetchedEpisode == _episode + 1 &&
+        _isBundleFresh(_prefetchedBundle)) {
+      _maybePreloadNext(player.state.position);
+    } else {
+      unawaited(_prefetchNext());
     }
   }
 }

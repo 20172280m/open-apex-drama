@@ -2686,13 +2686,20 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _recovery.reset();
       _health.reset();
 
-      // 优先复用相邻集预解析结果：解析额度是限量的，切集不再重复请求。
+      // 优先复用相邻集预解析结果：解析额度是限量的，切集不再重复请求；
+      // 与预加载路径保持一致，复用前按 30 秒安全余量校验新鲜度，过期则
+      // 作废并重解析，避免先拿失效签名地址开一次流再走恢复链。
       PlaybackBundle? cached = directRetryBundle;
       if (cached == null &&
           stream == null &&
           _prefetchedEpisode == episode.number) {
-        cached = _prefetchedBundle;
+        final PlaybackBundle? prefetched = _prefetchedBundle;
         _clearPrefetch();
+        if (_isBundleFresh(prefetched)) {
+          cached = prefetched;
+        } else if (prefetched != null) {
+          repo.invalidate(episode.id);
+        }
       }
       usedCachedBundle = cached != null;
       // 预取到的若是全坏流地址（bytevc2），没被缓存也没必要拿它开流，
@@ -5378,7 +5385,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// Surface 冲突；Windows 之前被 `_isMobilePlatform` 挡掉，导致每次自动
   /// 连播都要现场取址（一次网络往返 + 可能的 1s/3s/6s 重试），换集明显卡顿。
   Future<void> _prefetchNext() async {
-    if (!_prefetchEnabled) {
+    if (!_prefetchEnabled || _cast != null) {
       return;
     }
     final int next = nextPreloadEpisode(_episode, _episodeCount);
@@ -5387,7 +5394,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     if (_prefetchedEpisode == next) {
-      return;
+      if (_isBundleFresh(_prefetchedBundle)) {
+        return;
+      }
+      final EpisodeInfo? staleInfo = _episodeByNumber(next);
+      if (staleInfo != null) {
+        ref.read(playbackRepositoryProvider).invalidate(staleInfo.id);
+      }
+      _clearPrefetch();
     }
     if (_prefetching) {
       // 切集很快时把请求排队，等当前预取结束后按新集重跑。
@@ -5408,7 +5422,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       if (!mounted) {
         return;
       }
-      if (_episode != next - 1 || seriesId != _seriesId || !_prefetchEnabled) {
+      if (_episode != next - 1 ||
+          seriesId != _seriesId ||
+          !_prefetchEnabled ||
+          _cast != null) {
         return;
       }
       _prefetchedBundle = bundle;
@@ -5872,6 +5889,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _switchingQuality ||
         _episode != next - 1;
     Player? player;
+    VideoController? controller;
     PlayerProbe? probe;
     PreloadSuperResolutionState? preappliedSr;
     bool reusedSlot = false;
@@ -5912,174 +5930,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         );
         return;
       }
-      VideoController? controller;
-      if (_desktopPoolEnabled && _standbySlot != null) {
-        final _StandbyPlayerSlot slot = _standbySlot!;
-        _standbySlot = null;
-        await slot.ready;
-        if (superseded() || slot.broken) {
-          slot.probe?.release();
-          unawaited(
-            _stopAndDisposePreload(
-              slot.player,
-              silenceActive: slot.audioSilenceActive,
-            ),
-          );
-          return;
-        }
-        player = slot.player;
-        controller = slot.controller;
-        probe = slot.probe;
-        reusedVideoKey = slot.videoKey;
-        slotHadSr = slot.hadSuperResolution;
-        reusedSlot = true;
-      }
-      widget.environment.diagnosticSink?.record(
-        'player_preload_start',
-        <String, Object>{
-          'episode': next,
-          'reused_slot': reusedSlot,
-        },
-      );
-      if (player == null) {
-        final VideoOutputMode preloadMode =
-            preloadOutputModeForPlatform(defaultTargetPlatform);
-        final PlayerBundle created = widget.environment.createPlayer(
-          videoOutputConfiguration(preloadMode),
-          role: PlayerRole.preload,
-          outputMode: preloadMode,
-        );
-        player = created.player;
-        probe = created.probe;
-        controller = created.controller;
-      }
-      if (controller == null) {
-        _preloadFailedEpisode = next;
-        probe?.note('player_preload_fail', <String, Object>{
-          'failure': PlayerOpenFailure.noOutput,
-        });
-        return;
-      }
-      final double preloadRate = _rate;
-      if (_isDesktopPlatform) {
-        await fastSetVolume(player, 0);
-        await fastSetRate(player, preloadRate);
-        if (bundle.hasKey || reusedSlot) {
-          // 加密流附带密钥，明文/本地集复用槽还原默认 `demuxer-lavf-o`
-          // （保留 HLS 重试与协议白名单，避免整串置空退化）。
-          await fastSetProperty(
-            player,
-            'demuxer-lavf-o',
-            buildDemuxerLavfOptions(
-              player,
-              decryptionKeyHex: bundle.hasKey ? bundle.contentKeyHex : '',
-            ),
-          );
-        }
-        await fastSetProperty(player, 'user-agent', kCdnUserAgent);
-      } else {
-        await player.setVolume(0);
-        await player.setRate(preloadRate);
-        if (bundle.hasKey) {
-          await (player.platform as dynamic).setProperty(
-            'demuxer-lavf-o',
-            buildDemuxerLavfOptions(
-              player,
-              decryptionKeyHex: bundle.contentKeyHex,
-            ),
-          );
-        }
-        await (player.platform as dynamic).setProperty(
-          'user-agent',
-          kCdnUserAgent,
-        );
-      }
-      await applyExternalAudioTrack(player, bundle);
-      if (superseded()) {
-        return;
-      }
-      if (_isWindowsPlatform) {
-        if (!reusedSlot) {
-          await _configureWindowsAudio(player);
-        } else if (_superResolutionSupported && slotHadSr) {
-          // 复用槽在上一集挂过超分时，趁 stop 空闲态先清掉旧着色器/VPP 与
-          // 2× 纹理覆写再开流，避免新集首帧命中已停用滤镜、二次纹理重建，
-          // 或旧 ArtCNN 在单渲染线程同步编译卡住当前主画面。
-          await _srRuntime.clearPreloadPlayer(
-            player: player,
-            videoController: controller,
-          );
-          slotHadSr = false;
-          if (superseded()) {
-            return;
-          }
-        }
-        await fastOpen(player, Media(chosen.url), play: false);
-        // Windows 初始化时也会分配 1×1 纹理。等真实尺寸和片头数据，
-        // 避免把尚在等 CDN 的播放器当成缓存命中；40ms 轮询压缩就绪延迟。
-        final deadline = Stopwatch()..start();
-        while (!_windowsPreloadReady(controller.rect.value, player.state)) {
-          if (superseded()) return;
-          if (deadline.elapsed >= _preloadLead) {
-            probe?.note('player_preload_timeout', <String, Object>{
-              'elapsed_s': deadline.elapsed.inSeconds,
-            });
-            throw TimeoutException('片头缓冲超时');
-          }
-          await Future<void>.delayed(const Duration(milliseconds: 40));
-        }
-      } else if (defaultTargetPlatform == TargetPlatform.android) {
-        // 安卓：先暂停开流（play:false），等解出首帧尺寸与时长才算备好。
-        // 等不到就抛超时走 catch 记失败集号，回退暖片头/冷开流的原链路，
-        // 不把一帧未出的播放器提升上来假装无缝（issue #149）。
-        await player.open(Media(chosen.url), play: false);
-        final deadline = Stopwatch()..start();
-        const readyTimeout = Duration(seconds: 5);
-        while (!preloadFirstFrameReady(
-          width: player.state.width ?? 0,
-          height: player.state.height ?? 0,
-          duration: player.state.duration,
-        )) {
-          if (superseded()) return;
-          if (deadline.elapsed >= readyTimeout) {
-            probe?.note('player_preload_timeout', <String, Object>{
-              'elapsed_s': deadline.elapsed.inSeconds,
-            });
-            throw TimeoutException('片头首帧超时');
-          }
-          await Future<void>.delayed(const Duration(milliseconds: 100));
-        }
-      } else {
-        // macOS / Linux 与 Windows 统一：暂停在第 0 帧开流并等纹理与片头缓冲
-        // 就绪，彻底消除旧路径先播再停导致交接时闪错帧与 `seek(0)` 重解卡顿。
-        // Linux 下 `media_kit_video` 在 `Texture` 挂载前 `rect` 恒为 1×1，
-        // 故 Linux 跳过纹理尺寸门槛、改以视频宽高/时长/缓冲判就绪。
-        await fastOpen(player, Media(chosen.url), play: false);
-        final deadline = Stopwatch()..start();
-        while (!desktopPreloadReady(
-          texture: controller.rect.value,
-          duration: player.state.duration,
-          buffer: player.state.buffer,
-          videoWidth: player.state.width ?? player.state.videoParams.dw,
-          videoHeight: player.state.height ?? player.state.videoParams.dh,
-          requireTextureSize: defaultTargetPlatform != TargetPlatform.linux,
-        )) {
-          if (superseded()) return;
-          if (deadline.elapsed >= _preloadLead) {
-            probe?.note('player_preload_timeout', <String, Object>{
-              'elapsed_s': deadline.elapsed.inSeconds,
-            });
-            throw TimeoutException('片头缓冲超时');
-          }
-          await Future<void>.delayed(const Duration(milliseconds: 40));
-        }
-      }
-      if (superseded()) {
-        return;
-      }
-      // Windows 预加载阶段提前挂载硬件 VPP 或已命中热缓存的 GLSL 超分，
-      // 把着色器加载与 2× D3D11 纹理分配消化在片尾窗口内，换集零重建。
-      final int srResetEpoch = _srPreloadResetEpoch;
+      double preloadRate = _rate;
+      int srResetEpoch = _srPreloadResetEpoch;
       bool isPreloadSrStale(PreloadSuperResolutionState state) =>
           shouldInvalidateInFlightPreloadSuperResolution(
             currentMode: _srMode,
@@ -6090,41 +5942,261 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             resetEpochChanged: srResetEpoch != _srPreloadResetEpoch,
             preloadState: state,
           );
-      if (_isWindowsPlatform &&
-          _superResolutionSupported &&
-          _srMode != SuperResolutionMode.off) {
-        preappliedSr = await _srRuntime.prewarmPreloadPlayer(
-          player: player,
-          videoController: controller,
-          mode: _srMode,
-          tier: _srTier,
+
+      Future<bool> openDesktopSlot({required bool allowReuse}) async {
+        if (allowReuse && _desktopPoolEnabled && _standbySlot != null) {
+          final _StandbyPlayerSlot slot = _standbySlot!;
+          _standbySlot = null;
+          await slot.ready;
+          if (superseded() || slot.broken) {
+            slot.probe?.release();
+            unawaited(
+              _stopAndDisposePreload(
+                slot.player,
+                silenceActive: slot.audioSilenceActive,
+              ),
+            );
+            return false;
+          }
+          player = slot.player;
+          controller = slot.controller;
+          probe = slot.probe;
+          reusedVideoKey = slot.videoKey;
+          slotHadSr = slot.hadSuperResolution;
+          reusedSlot = true;
+        }
+        if (allowReuse) {
+          widget.environment.diagnosticSink?.record(
+            'player_preload_start',
+            <String, Object>{
+              'episode': next,
+              'reused_slot': reusedSlot,
+            },
+          );
+        }
+        if (player == null) {
+          final VideoOutputMode preloadMode =
+              preloadOutputModeForPlatform(defaultTargetPlatform);
+          final PlayerBundle created = widget.environment.createPlayer(
+            videoOutputConfiguration(preloadMode),
+            role: PlayerRole.preload,
+            outputMode: preloadMode,
+          );
+          player = created.player;
+          probe = created.probe;
+          controller = created.controller;
+          reusedSlot = false;
+          slotHadSr = false;
+          reusedVideoKey = null;
+        }
+        if (controller == null) {
+          if (allowReuse) {
+            _preloadFailedEpisode = next;
+            probe?.note('player_preload_fail', <String, Object>{
+              'failure': PlayerOpenFailure.noOutput,
+            });
+          }
+          return false;
+        }
+        preloadRate = _rate;
+        final Player activePlayer = player!;
+        final VideoController activeController = controller!;
+        await fastSetVolume(activePlayer, 0);
+        await fastSetRate(activePlayer, preloadRate);
+        if (bundle.hasKey || reusedSlot) {
+          // 加密流附带密钥，明文/本地集复用槽还原默认 `demuxer-lavf-o`
+          // （保留 HLS 重试与协议白名单，避免整串置空退化）。
+          await fastSetProperty(
+            activePlayer,
+            'demuxer-lavf-o',
+            buildDemuxerLavfOptions(
+              activePlayer,
+              decryptionKeyHex: bundle.hasKey ? bundle.contentKeyHex : '',
+            ),
+          );
+        }
+        await fastSetProperty(activePlayer, 'user-agent', kCdnUserAgent);
+        await applyExternalAudioTrack(activePlayer, bundle);
+        if (superseded()) {
+          return false;
+        }
+        if (_isWindowsPlatform) {
+          if (!reusedSlot) {
+            await _configureWindowsAudio(activePlayer);
+          } else if (_superResolutionSupported && slotHadSr) {
+            // 复用槽在上一集挂过超分时，趁 stop 空闲态先清掉旧着色器/VPP 与
+            // 2× 纹理覆写再开流，避免新集首帧命中已停用滤镜、二次纹理重建，
+            // 或旧 ArtCNN 在单渲染线程同步编译卡住当前主画面。
+            await _srRuntime.clearPreloadPlayer(
+              player: activePlayer,
+              videoController: activeController,
+            );
+            slotHadSr = false;
+            if (superseded()) {
+              return false;
+            }
+          }
+          await fastOpen(activePlayer, Media(chosen.url), play: false);
+          // Windows 初始化时也会分配 1×1 纹理。等真实尺寸和片头数据，
+          // 避免把尚在等 CDN 的播放器当成缓存命中；40ms 轮询压缩就绪延迟。
+          final deadline = Stopwatch()..start();
+          while (!_windowsPreloadReady(
+            activeController.rect.value,
+            activePlayer.state,
+          )) {
+            if (superseded()) return false;
+            if (deadline.elapsed >= _preloadLead) {
+              probe?.note('player_preload_timeout', <String, Object>{
+                'elapsed_s': deadline.elapsed.inSeconds,
+              });
+              throw TimeoutException('片头缓冲超时');
+            }
+            await Future<void>.delayed(const Duration(milliseconds: 40));
+          }
+        } else {
+          // macOS / Linux 与 Windows 统一：暂停在第 0 帧开流并等纹理与片头缓冲
+          // 就绪，彻底消除旧路径先播再停导致交接时闪错帧与 `seek(0)` 重解卡顿。
+          // Linux 下 `media_kit_video` 在 `Texture` 挂载前 `rect` 恒为 1×1，
+          // 故 Linux 跳过纹理尺寸门槛、改以视频宽高/时长/缓冲判就绪。
+          await fastOpen(activePlayer, Media(chosen.url), play: false);
+          final deadline = Stopwatch()..start();
+          while (!desktopPreloadReady(
+            texture: activeController.rect.value,
+            duration: activePlayer.state.duration,
+            buffer: activePlayer.state.buffer,
+            videoWidth:
+                activePlayer.state.width ?? activePlayer.state.videoParams.dw,
+            videoHeight:
+                activePlayer.state.height ?? activePlayer.state.videoParams.dh,
+            requireTextureSize: defaultTargetPlatform != TargetPlatform.linux,
+          )) {
+            if (superseded()) return false;
+            if (deadline.elapsed >= _preloadLead) {
+              probe?.note('player_preload_timeout', <String, Object>{
+                'elapsed_s': deadline.elapsed.inSeconds,
+              });
+              throw TimeoutException('片头缓冲超时');
+            }
+            await Future<void>.delayed(const Duration(milliseconds: 40));
+          }
+        }
+        if (superseded()) {
+          return false;
+        }
+        // Windows 预加载阶段提前挂载硬件 VPP 或已命中热缓存的 GLSL 超分，
+        // 把着色器加载与 2× D3D11 纹理分配消化在片尾窗口内，换集零重建。
+        srResetEpoch = _srPreloadResetEpoch;
+        if (_isWindowsPlatform &&
+            _superResolutionSupported &&
+            _srMode != SuperResolutionMode.off) {
+          preappliedSr = await _srRuntime.prewarmPreloadPlayer(
+            player: activePlayer,
+            videoController: activeController,
+            mode: _srMode,
+            tier: _srTier,
+          );
+          if (superseded()) {
+            return false;
+          }
+          if (preappliedSr != null && isPreloadSrStale(preappliedSr!)) {
+            await _srRuntime.cancelPreloadSuperResolution(
+              player: activePlayer,
+              videoController: activeController,
+              state: preappliedSr!,
+            );
+            preappliedSr = null;
+            if (superseded()) {
+              return false;
+            }
+          }
+        }
+        // 复用槽位曾挂过超分、而本次未成功预挂载（用户关闭超分或命中冷缓存
+        // ArtCNN）时，立即清掉旧滤镜/着色器与 2× 纹理覆盖，防止跨集串味。
+        if (_isWindowsPlatform &&
+            _superResolutionSupported &&
+            reusedSlot &&
+            slotHadSr &&
+            preappliedSr == null) {
+          await _srRuntime.clearPreloadPlayer(
+            player: activePlayer,
+            videoController: activeController,
+          );
+          if (superseded()) {
+            return false;
+          }
+        }
+        return true;
+      }
+
+      if (_isDesktopPlatform) {
+        if (!await openDesktopSlot(allowReuse: true)) {
+          return;
+        }
+      } else {
+        widget.environment.diagnosticSink?.record(
+          'player_preload_start',
+          <String, Object>{
+            'episode': next,
+            'reused_slot': false,
+          },
         );
+        final VideoOutputMode preloadMode =
+            preloadOutputModeForPlatform(defaultTargetPlatform);
+        final PlayerBundle created = widget.environment.createPlayer(
+          videoOutputConfiguration(preloadMode),
+          role: PlayerRole.preload,
+          outputMode: preloadMode,
+        );
+        player = created.player;
+        probe = created.probe;
+        controller = created.controller;
+        if (controller == null) {
+          _preloadFailedEpisode = next;
+          probe?.note('player_preload_fail', <String, Object>{
+            'failure': PlayerOpenFailure.noOutput,
+          });
+          return;
+        }
+        final Player activePlayer = player!;
+        await activePlayer.setVolume(0);
+        await activePlayer.setRate(preloadRate);
+        if (bundle.hasKey) {
+          await (activePlayer.platform as dynamic).setProperty(
+            'demuxer-lavf-o',
+            buildDemuxerLavfOptions(
+              activePlayer,
+              decryptionKeyHex: bundle.contentKeyHex,
+            ),
+          );
+        }
+        await (activePlayer.platform as dynamic).setProperty(
+          'user-agent',
+          kCdnUserAgent,
+        );
+        await applyExternalAudioTrack(activePlayer, bundle);
         if (superseded()) {
           return;
         }
-        if (preappliedSr != null && isPreloadSrStale(preappliedSr)) {
-          await _srRuntime.cancelPreloadSuperResolution(
-            player: player,
-            videoController: controller,
-            state: preappliedSr,
-          );
-          preappliedSr = null;
-          if (superseded()) {
-            return;
+        // 安卓：先暂停开流（play:false），等解出首帧尺寸与时长才算备好。
+        // 等不到就抛超时走 catch 记失败集号，回退暖片头/冷开流的原链路，
+        // 不把一帧未出的播放器提升上来假装无缝（issue #149）。
+        await activePlayer.open(Media(chosen.url), play: false);
+        final deadline = Stopwatch()..start();
+        const readyTimeout = Duration(seconds: 5);
+        while (!preloadFirstFrameReady(
+          width: activePlayer.state.width ?? 0,
+          height: activePlayer.state.height ?? 0,
+          duration: activePlayer.state.duration,
+        )) {
+          if (superseded()) return;
+          if (deadline.elapsed >= readyTimeout) {
+            probe?.note('player_preload_timeout', <String, Object>{
+              'elapsed_s': deadline.elapsed.inSeconds,
+            });
+            throw TimeoutException('片头首帧超时');
           }
+          await Future<void>.delayed(const Duration(milliseconds: 100));
         }
-      }
-      // 复用槽位曾挂过超分、而本次未成功预挂载（用户关闭超分或命中冷缓存
-      // ArtCNN）时，立即清掉旧滤镜/着色器与 2× 纹理覆盖，防止跨集串味。
-      if (_isWindowsPlatform &&
-          _superResolutionSupported &&
-          reusedSlot &&
-          slotHadSr &&
-          preappliedSr == null) {
-        await _srRuntime.clearPreloadPlayer(
-          player: player,
-          videoController: controller,
-        );
         if (superseded()) {
           return;
         }
@@ -6138,6 +6210,24 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       bool warmed = false;
       bool silenceActive = false;
       if (_isDesktopPlatform && kEnableDesktopActiveWarmup) {
+        Future<void> configureColdStandbyAudio(Player activePlayer) async {
+          final bool keepSilence = _shouldKeepPreloadAudioSilence(
+            _player,
+            preloadReady: true,
+          );
+          try {
+            await fastSetProperty(activePlayer, 'hr-seek', 'yes');
+            if (keepSilence) {
+              await fastSetAudioStreamSilence(
+                activePlayer,
+                true,
+                reloadAudio: true,
+              );
+              silenceActive = true;
+            }
+          } catch (_) {}
+        }
+
         final Player? mainPlayer = _player;
         final Duration mainRemaining =
             mainPlayer != null && mainPlayer.state.duration > Duration.zero
@@ -6154,51 +6244,76 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         );
         if (allowActiveWarmup &&
             mainRemaining >= kDesktopWarmupMinMainRemaining) {
-          warmed = await warmUpDesktopPreloadPlayer(
-            player: player,
+          final DesktopWarmupOutcome outcome = await runDesktopPreloadWarmup(
+            player: player!,
             isCancelled: superseded,
             keepAudioSilence: keepSilenceNow,
           );
-          if (superseded()) {
+          if (outcome == DesktopWarmupOutcome.cancelled || superseded()) {
             return;
           }
-          if (!warmed && player.state.position > kDesktopWarmupZeroTolerance) {
-            try {
-              await fastPause(player);
-              await fastSeek(player, Duration.zero);
-              await Future<void>.delayed(const Duration(milliseconds: 120));
-            } catch (_) {}
-            if (superseded()) {
-              return;
-            }
-            if (player.state.position > kDesktopWarmupZeroTolerance) {
-              throw StateError('预加载预热回零失败');
-            }
-          }
-          silenceActive = warmed && keepSilenceNow;
-        } else {
-          try {
-            await fastSetProperty(player, 'hr-seek', 'yes');
-            if (keepSilenceNow) {
-              await fastSetAudioStreamSilence(
-                player,
-                true,
-                reloadAudio: true,
+          switch (outcome) {
+            case DesktopWarmupOutcome.warmed:
+              warmed = true;
+              silenceActive = keepSilenceNow;
+            case DesktopWarmupOutcome.settledAtZero:
+              await configureColdStandbyAudio(player!);
+              if (superseded()) {
+                return;
+              }
+            case DesktopWarmupOutcome.needsFreshSlot:
+              // 预热两次回零仍未停稳：销毁当前槽并重建一次普通零 seek 待命，
+              // 兑现预热失败不阻塞正常预加载、不记失败集号的契约。
+              debugPrint(
+                '[player] 预加载预热回零未停稳（${player!.state.position.inMilliseconds}ms），'
+                '销毁当前槽并退回普通零 seek 待命',
               );
-              silenceActive = true;
-            }
-          } catch (_) {}
+              final PreloadSuperResolutionState? brokenSr = preappliedSr;
+              preappliedSr = null;
+              _srRuntime.releasePreloadState(brokenSr);
+              if (brokenSr != null && brokenSr.failed) {
+                await _srRuntime.waitPreloadCleanup(brokenSr);
+              }
+              probe?.release();
+              probe = null;
+              final Player brokenPlayer = player!;
+              player = null;
+              controller = null;
+              reusedSlot = false;
+              slotHadSr = false;
+              reusedVideoKey = null;
+              await _stopAndDisposePreload(
+                brokenPlayer,
+                silenceActive: true,
+              );
+              if (superseded()) {
+                return;
+              }
+              if (!await openDesktopSlot(allowReuse: false)) {
+                return;
+              }
+              await configureColdStandbyAudio(player!);
+              if (superseded()) {
+                return;
+              }
+            case DesktopWarmupOutcome.cancelled:
+              return;
+          }
+        } else {
+          await configureColdStandbyAudio(player!);
           if (superseded()) {
             return;
           }
         }
       }
+      final Player readyPlayer = player!;
+      final VideoController readyController = controller!;
       if (preappliedSr != null) {
-        if (isPreloadSrStale(preappliedSr)) {
+        if (isPreloadSrStale(preappliedSr!)) {
           await _srRuntime.cancelPreloadSuperResolution(
-            player: player,
-            videoController: controller,
-            state: preappliedSr,
+            player: readyPlayer,
+            videoController: readyController,
+            state: preappliedSr!,
           );
           preappliedSr = null;
           if (superseded()) {
@@ -6206,9 +6321,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           }
         } else {
           final bool srHealthy = await _srRuntime.verifyPreloadSuperResolution(
-            player: player,
-            videoController: controller,
-            state: preappliedSr,
+            player: readyPlayer,
+            videoController: readyController,
+            state: preappliedSr!,
           );
           if (superseded()) {
             return;
@@ -6216,11 +6331,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           if (!srHealthy) {
             preappliedSr = null;
           }
-          if (preappliedSr != null && isPreloadSrStale(preappliedSr)) {
+          if (preappliedSr != null && isPreloadSrStale(preappliedSr!)) {
             await _srRuntime.cancelPreloadSuperResolution(
-              player: player,
-              videoController: controller,
-              state: preappliedSr,
+              player: readyPlayer,
+              videoController: readyController,
+              state: preappliedSr!,
             );
             preappliedSr = null;
             if (superseded()) {
@@ -6236,7 +6351,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         silenceActive = false;
         try {
           await fastSetAudioStreamSilence(
-            player,
+            readyPlayer,
             false,
             reloadAudio: true,
           );
@@ -6244,11 +6359,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         if (superseded()) {
           return;
         }
-        if (preappliedSr != null && isPreloadSrStale(preappliedSr)) {
+        if (preappliedSr != null && isPreloadSrStale(preappliedSr!)) {
           await _srRuntime.cancelPreloadSuperResolution(
-            player: player,
-            videoController: controller,
-            state: preappliedSr,
+            player: readyPlayer,
+            videoController: readyController,
+            state: preappliedSr!,
           );
           preappliedSr = null;
           if (superseded()) {
@@ -6258,8 +6373,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       }
       _preloadVideoKey =
           reusedVideoKey ?? GlobalKey(debugLabel: 'player.video.preload');
-      _preloadPlayer = player;
-      _preloadController = controller;
+      _preloadPlayer = readyPlayer;
+      _preloadController = readyController;
       _preloadEpisode = next;
       _preloadBundle = bundle;
       _preloadStream = chosen;
@@ -6296,16 +6411,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       debugPrint('[player] 下一集预加载失败: $error');
     } finally {
       _srRuntime.releasePreloadState(preappliedSr);
-      if (player != null) {
-        try {
-          await fastSetProperty(player, 'audio-stream-silence', 'no');
-        } catch (_) {}
-        try {
-          await fastStop(player);
-        } catch (_) {}
-        try {
-          await player.dispose();
-        } catch (_) {}
+      final Player? leftover = player;
+      if (leftover != null) {
+        await _stopAndDisposePreload(leftover, silenceActive: true);
       }
       probe?.release();
       _preloading = false;

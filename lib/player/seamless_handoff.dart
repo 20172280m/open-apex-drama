@@ -506,6 +506,72 @@ Future<bool> warmUpDesktopPreloadPlayer({
   }
 }
 
+/// 桌面端预加载主动静音预热的编排结果。
+enum DesktopWarmupOutcome {
+  /// 主动静音预热与回零均成功，槽位已热待命在第 0 帧。
+  warmed,
+
+  /// 主动预热未完成但播放器已停稳在第 0 帧容差内，可直接按普通零 seek 待命。
+  settledAtZero,
+
+  /// 二次回零后位置仍超出容差，调用方应销毁当前槽并退回普通零 seek 待命，
+  /// 不得把整集判为预加载失败。
+  needsFreshSlot,
+
+  /// 预热或回零期间被取消，调用方直接退出。
+  cancelled,
+}
+
+/// 执行桌面端主动静音预热，并在未停稳首帧时补做一次精准回零；
+/// 两次回零均失败时不抛异常，返回 [DesktopWarmupOutcome.needsFreshSlot]
+/// 交由调用方销毁污染槽并退回普通零 seek 待命。
+Future<DesktopWarmupOutcome> runDesktopPreloadWarmup({
+  required Player player,
+  required bool Function() isCancelled,
+  Future<void> Function(Player player, String property, String value)
+      setProperty = fastSetProperty,
+  Future<void> Function(Player player, List<String> args) command = fastCommand,
+  Duration targetPosition = kDesktopWarmupTargetPosition,
+  Duration stepTimeout = kDesktopWarmupStepTimeout,
+  Duration zeroTolerance = kDesktopWarmupZeroTolerance,
+  Duration retrySettleDelay = const Duration(milliseconds: 120),
+  bool enabled = kEnableDesktopActiveWarmup,
+  bool keepAudioSilence = true,
+}) async {
+  final bool warmed = await warmUpDesktopPreloadPlayer(
+    player: player,
+    isCancelled: isCancelled,
+    setProperty: setProperty,
+    command: command,
+    targetPosition: targetPosition,
+    stepTimeout: stepTimeout,
+    zeroTolerance: zeroTolerance,
+    enabled: enabled,
+    keepAudioSilence: keepAudioSilence,
+  );
+  if (isCancelled()) {
+    return DesktopWarmupOutcome.cancelled;
+  }
+  if (warmed) {
+    return DesktopWarmupOutcome.warmed;
+  }
+  if (player.state.position <= zeroTolerance) {
+    return DesktopWarmupOutcome.settledAtZero;
+  }
+  try {
+    await fastPause(player);
+    await fastSeek(player, Duration.zero);
+    await Future<void>.delayed(retrySettleDelay);
+  } catch (_) {}
+  if (isCancelled()) {
+    return DesktopWarmupOutcome.cancelled;
+  }
+  if (player.state.position <= zeroTolerance) {
+    return DesktopWarmupOutcome.settledAtZero;
+  }
+  return DesktopWarmupOutcome.needsFreshSlot;
+}
+
 /// 桌面端（Windows / macOS / Linux）统一预加载就绪判据：
 /// 纹理已摆脱 1×1 占位（Linux 下 `media_kit_video` 直到 `Texture` 挂载才
 /// 更新 `rect`，可由 [requireTextureSize] 关闭该项）、新流已解出视频宽高

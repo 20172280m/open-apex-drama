@@ -2527,7 +2527,245 @@ void main() {
         await player.dispose();
       });
     });
+
+    testWidgets('runDesktopPreloadWarmup 两次回零仍超容差时返回 needsFreshSlot 且不抛异常', (
+      WidgetTester tester,
+    ) async {
+      final _ControllableSeekFakePlatformPlayer fake =
+          _ControllableSeekFakePlatformPlayer(allowSeekResetAfter: 99);
+      final Player player = Player(platformPlayer: fake);
+      await player.open(Media('https://example.com/ep2.mp4'), play: false);
+      final List<(String, String)> props = <(String, String)>[];
+
+      final Future<DesktopWarmupOutcome> outcomeFuture =
+          runDesktopPreloadWarmup(
+            player: player,
+            isCancelled: () => false,
+            stepTimeout: const Duration(milliseconds: 80),
+            retrySettleDelay: const Duration(milliseconds: 40),
+            keepAudioSilence: true,
+            setProperty: (Player _, String key, String value) async {
+              props.add((key, value));
+            },
+          );
+
+      await tester.pump();
+      // 阶段 1 推进到 150ms，随后阶段 2 与补做回零均卡在 150ms。
+      fake.tickPosition(const Duration(milliseconds: 150));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 60));
+
+      final DesktopWarmupOutcome outcome = await outcomeFuture;
+      expect(outcome, DesktopWarmupOutcome.needsFreshSlot);
+      expect(
+        fake.calls.where((String c) => c == 'seek:${Duration.zero}').length,
+        2,
+        reason: '预热内回零一次、外层补做回零一次后仍超容差才请求重建零 seek 槽',
+      );
+      expect(
+        props.where(((String, String) p) => p.$1 == 'audio-stream-silence').last,
+        ('audio-stream-silence', 'no'),
+      );
+      await player.dispose();
+    });
+
+    testWidgets('runDesktopPreloadWarmup 二次回零停稳时返回 settledAtZero，中途取消返回 cancelled', (
+      WidgetTester tester,
+    ) async {
+      // 场景 A：第二次 seek 成功把位置回落到 20ms（<= 45ms 容差）。
+      final _ControllableSeekFakePlatformPlayer fakeA =
+          _ControllableSeekFakePlatformPlayer(
+            allowSeekResetAfter: 2,
+            resetPosition: const Duration(milliseconds: 20),
+          );
+      final Player playerA = Player(platformPlayer: fakeA);
+      await playerA.open(Media('https://example.com/ep2.mp4'), play: false);
+
+      final Future<DesktopWarmupOutcome> outcomeAFuture =
+          runDesktopPreloadWarmup(
+            player: playerA,
+            isCancelled: () => false,
+            stepTimeout: const Duration(milliseconds: 80),
+            retrySettleDelay: const Duration(milliseconds: 40),
+          );
+
+      await tester.pump();
+      fakeA.tickPosition(const Duration(milliseconds: 150));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 60));
+
+      expect(await outcomeAFuture, DesktopWarmupOutcome.settledAtZero);
+      await playerA.dispose();
+
+      // 场景 B：补做回零等待期间被取消。
+      final _ControllableSeekFakePlatformPlayer fakeB =
+          _ControllableSeekFakePlatformPlayer(allowSeekResetAfter: 99);
+      final Player playerB = Player(platformPlayer: fakeB);
+      await playerB.open(Media('https://example.com/ep2.mp4'), play: false);
+      bool cancelled = false;
+
+      final Future<DesktopWarmupOutcome> outcomeBFuture =
+          runDesktopPreloadWarmup(
+            player: playerB,
+            isCancelled: () => cancelled,
+            stepTimeout: const Duration(milliseconds: 80),
+            retrySettleDelay: const Duration(milliseconds: 60),
+          );
+
+      await tester.pump();
+      fakeB.tickPosition(const Duration(milliseconds: 150));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 90));
+      cancelled = true;
+      await tester.pump(const Duration(milliseconds: 80));
+
+      expect(await outcomeBFuture, DesktopWarmupOutcome.cancelled);
+      await playerB.dispose();
+    });
+
+    test('旧集超分 _scheduleFallback 排队期间被同模式同分辨率新集热接管，不误删共用暖缓存标记', () async {
+      await runWindows(() async {
+        final _TestBridge oldBridge = _TestBridge();
+        final _TestBridge newBridge = _TestBridge();
+        final _LogFakePlatformPlayer oldFake = _LogFakePlatformPlayer();
+        final _LogFakePlatformPlayer newFake = _LogFakePlatformPlayer();
+        final Player oldPlayer = Player(platformPlayer: oldFake);
+        final Player newPlayer = Player(platformPlayer: newFake);
+        final Completer<void> queueBlocker = Completer<void>();
+        bool blockedOnce = false;
+        int removedMarkers = 0;
+        int fallbackCallbacks = 0;
+
+        final SuperResolutionRuntime runtime = SuperResolutionRuntime(
+          bridgeFactory: (Player p) =>
+              identical(p, oldPlayer) ? oldBridge : newBridge,
+          shaderPreparer: (_) async => r'C:\shaders',
+          shaderCacheDirProvider: () async => 'C:/cache',
+          shaderCacheWarmChecker: (
+            String cacheDir,
+            SuperResolutionMode mode,
+            SuperResolutionTier tier,
+            List<String> names,
+            String dir, {
+            int? width,
+            int? height,
+            String? hwdec,
+          }) async => true,
+          shaderCacheWarmMarkerRemover: (
+            String cacheDir,
+            SuperResolutionMode mode,
+            SuperResolutionTier tier,
+            List<String> names,
+            String dir, {
+            int? width,
+            int? height,
+            String? hwdec,
+          }) async {
+            removedMarkers++;
+          },
+          textureSizeSetter: (_, int? w, int? h) async {
+            if (!blockedOnce && w == 1280 && h == 720) {
+              blockedOnce = true;
+              await queueBlocker.future;
+            }
+          },
+          precompileBackend: _UnusedPrecompileBackend(),
+          onFallback: (_) => fallbackCallbacks++,
+        );
+
+        // 旧集与新集同为 1280x720 + Anime4K 性能档，共用同一份磁盘暖缓存标记。
+        oldFake.emitVideoSize(1280, 720);
+        runtime.attachPlayer(
+          oldPlayer,
+          null,
+          mode: SuperResolutionMode.anime4k,
+          tier: SuperResolutionTier.performance,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        newFake.emitVideoSize(1280, 720);
+        final PreloadSuperResolutionState? preapplied = await runtime
+            .prewarmPreloadPlayer(
+              player: newPlayer,
+              videoController: null,
+              mode: SuperResolutionMode.anime4k,
+              tier: SuperResolutionTier.performance,
+            );
+        expect(preapplied, isNotNull);
+
+        // 用一次 _syncTextureSize(640x360 -> 1280x720) 占住主串行队列，
+        // 使随后排入的旧集 _scheduleFallback 在真正开始执行前处于排队态。
+        oldFake.emitVideoSize(640, 360);
+        await Future<void>.delayed(Duration.zero);
+
+        oldFake.emitLog(
+          prefix: 'vo/gpu',
+          level: 'error',
+          text: 'D3DCompile failed for user_shader',
+        );
+        await Future<void>.delayed(Duration.zero);
+
+        // 在旧回退任务真正执行前，新集完成热接管。
+        runtime.attachPlayer(
+          newPlayer,
+          null,
+          mode: SuperResolutionMode.anime4k,
+          tier: SuperResolutionTier.performance,
+          expectPlaying: true,
+          allowAutoPause: false,
+          preapplied: preapplied,
+        );
+
+        // 放行队列让旧回退任务执行完毕。
+        queueBlocker.complete();
+        await runtime.waitPendingTasks();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        expect(
+          removedMarkers,
+          0,
+          reason: '已失去当前归属的旧集回退任务不得删除与新集共用的磁盘暖缓存标记',
+        );
+        expect(fallbackCallbacks, 0);
+        expect(
+          oldBridge.props['glsl-shaders'],
+          isEmpty,
+          reason: '旧播放器自身仍需完成着色器清理',
+        );
+        expect(newBridge.props['glsl-shaders'], contains('Anime4K'));
+        expect(runtime.mayHaveEffectsOn(newPlayer), isTrue);
+
+        runtime.dispose();
+        await oldPlayer.dispose();
+        await newPlayer.dispose();
+      });
+    });
   });
+}
+
+class _ControllableSeekFakePlatformPlayer extends FakePlatformPlayer {
+  _ControllableSeekFakePlatformPlayer({
+    required this.allowSeekResetAfter,
+    this.resetPosition = Duration.zero,
+  });
+
+  final int allowSeekResetAfter;
+  final Duration resetPosition;
+  int _seekCalls = 0;
+
+  @override
+  Future<void> seek(Duration duration) async {
+    _seekCalls++;
+    calls.add('seek:$duration');
+    if (_seekCalls >= allowSeekResetAfter) {
+      state = state.copyWith(position: resetPosition, completed: false);
+      if (!positionController.isClosed) {
+        positionController.add(resetPosition);
+      }
+    }
+  }
 }
 
 class _VerifyRaceBridge extends _TestBridge {

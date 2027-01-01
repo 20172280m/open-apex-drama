@@ -2446,7 +2446,10 @@ class SuperResolutionRuntime {
     _pendingApplySub = null;
     _invalidateBackgroundCompile();
     _enqueueTask(() async {
-      if (markerContext != null) {
+      if (_disposed) return false;
+      final bool ownsCurrent =
+          fallbackGen == _generation && identical(_player, player);
+      if (ownsCurrent && markerContext != null) {
         await _removeWarmMarker(
           cacheDir: markerContext.cacheDir,
           mode: markerContext.mode,

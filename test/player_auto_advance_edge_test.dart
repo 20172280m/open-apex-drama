@@ -147,6 +147,49 @@ void main() {
     );
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
+  testWidgets('桌面端切集遇到落入 30 秒余量内的过期预取束时先作废重解析，不拿过期地址开流', (
+    WidgetTester tester,
+  ) async {
+    final _ExpiringPrefetchRepository repo = _ExpiringPrefetchRepository(
+      now: harness.now,
+    );
+    await harness.pump(tester, playback: repo);
+    final FakePlatformPlayer player = harness.player;
+
+    await player.play();
+    await tester.pump();
+    await harness.settle(tester);
+    expect(repo.resolveCount('${mockHero.id}-ep2'), 1, reason: '前置：已预解析第二集');
+
+    // 推进 35 秒使首次预取束剩余有效期降至 25 秒（落入 30 秒安全余量内）。
+    harness.advanceClock(const Duration(seconds: 35));
+
+    await tester.drag(find.byType(PlayerScreen), const Offset(0, -400));
+    await tester.pump(const Duration(milliseconds: 320));
+    await harness.settle(tester);
+
+    expect(
+      repo.invalidated,
+      contains('${mockHero.id}-ep2'),
+      reason: '过期预取束复用前应主动 invalidate 仓库缓存',
+    );
+    expect(
+      repo.resolveCount('${mockHero.id}-ep2'),
+      2,
+      reason: '过期预取束作废后应直接重新解析一次，避免先用旧地址开流',
+    );
+    expect(
+      player.calls,
+      isNot(contains('open:https://cdn.example.com/ep2-expired.mp4')),
+      reason: '不得先把过期预取地址交给播放器开流',
+    );
+    expect(
+      player.calls,
+      contains('open:https://cdn.example.com/ep2-fresh.mp4'),
+      reason: '应直接使用重解析后的新地址开流',
+    );
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
   testWidgets('连播过渡超时后加载圈也恢复（给用户反馈）', (WidgetTester tester) async {
     await harness.pump(tester, playback: _HangingNextEpisodeRepository());
     final FakePlatformPlayer player = harness.player;
@@ -239,6 +282,10 @@ class _Harness {
   FakePlatformPlayer get player => _created.single;
 
   _ScreenshotFake get shotPlayer => _created.single as _ScreenshotFake;
+
+  DateTime now() => _clock.now();
+
+  void advanceClock(Duration by) => _clock.advance(by);
 
   void reset() {
     _created.clear();
@@ -381,6 +428,48 @@ class _RecordingRepository extends MockPlaybackRepository {
   Future<PlaybackBundle> resolve(String episodeId) {
     resolved.add(episodeId);
     return super.resolve(episodeId);
+  }
+}
+
+/// 模拟带签名过期时间的预取仓库：第二集首次返回 60 秒后过期的地址，
+/// 作废重解析后返回 600 秒有效的新地址。
+class _ExpiringPrefetchRepository extends _RecordingRepository {
+  _ExpiringPrefetchRepository({required this.now});
+
+  final DateTime Function() now;
+  final List<String> invalidated = <String>[];
+
+  @override
+  void invalidate(String episodeId) {
+    invalidated.add(episodeId);
+  }
+
+  @override
+  Future<PlaybackBundle> resolve(String episodeId) async {
+    final PlaybackBundle base = await super.resolve(episodeId);
+    if (!episodeId.endsWith('-ep2')) {
+      return base;
+    }
+    final int count = resolveCount(episodeId);
+    final int nowSec = now().millisecondsSinceEpoch ~/ 1000;
+    final bool first = count == 1;
+    final String url = first
+        ? 'https://cdn.example.com/ep2-expired.mp4'
+        : 'https://cdn.example.com/ep2-fresh.mp4';
+    return PlaybackBundle(
+      episodeId: base.episodeId,
+      expiresAt: nowSec + (first ? 60 : 600),
+      streams: <StreamInfo>[
+        StreamInfo(
+          definition: '720p',
+          url: url,
+          backupUrl: '',
+          codec: 'h264',
+          width: 720,
+          height: 1280,
+        ),
+      ],
+    );
   }
 }
 
