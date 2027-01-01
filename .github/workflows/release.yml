@@ -1,6 +1,6 @@
 # 推送 v*.*.* tag 后自动构建并发布到本仓库 Release。
 #
-# 约定详见根目录 AGENTS.md：
+# 约定详见 docs/release.md：
 #   - 代码、tag、构建与 Release 都在本仓库完成
 #   - 版本号来自 tag（v1.1.2 -> 1.1.2，构建号 112）
 #   - Release 标题固定 ApexDrama vx.y.z，正文取 updates.json 中该版本的 notes

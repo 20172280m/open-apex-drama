@@ -4,10 +4,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目概览
 
-ApexDrama 是一个 Flutter 第三方短剧客户端，支持 Android / iOS / Windows / macOS。
-iOS 已由维护者在 Mac 上的模拟器验证播放与基本使用正常；发版保留自签安装说明，不再固定标注未测试。
+ApexDrama 是一个 Flutter 第三方短剧客户端，支持 Android / iOS / Windows / macOS / Linux。
+iOS 包未签名（自签安装），已由维护者在 Mac 模拟器验证播放与基本使用正常。
 数据来自非官方 SDK `openhongguo`（git 依赖指向自维护 fork，`ref` 锁 commit），匿名设备、免登录。
-仓库的协作与发版硬约定在 `AGENTS.md`，发版前必读；本文件只补充开发期需要的命令与架构。
+本文件记录开发期命令、项目结构、架构与踩坑；其他规则的查阅时机：
+
+- 协作门禁与通用红线：`AGENTS.md`（贡献者细则见 `CONTRIBUTING.md`）。
+- 构建环境、打包脚本、签名配置：`docs/build.md`。
+- **发版与发布契约（`docs/release.md`）**：仅在执行发版 / 预发布转正，或修改 `updates.json`、
+  Release 资产命名、`release.yml`、应用内更新清单与命名契约时阅读，日常开发不必加载。
 
 ## 常用命令
 
@@ -25,7 +30,6 @@ flutter build windows --release                   # Windows 产物
 ./tool/build_macos_sdk.sh                         # macOS：Go SDK → universal 静态库
 ./tool/package_macos.sh                           # macOS 打包（产物在 dist/）
 powershell -ExecutionPolicy Bypass -File tool\package_windows.ps1   # zip + Inno Setup 安装器（dist/）
-powershell -ExecutionPolicy Bypass -File tool\bump_version.ps1      # 版本自增，勿手改 pubspec
 ```
 
 CI（`.github/workflows/ci.yml`）用 Flutter 3.47.9 跑 `flutter analyze` + `flutter test`；PR 必须全绿。
@@ -40,6 +44,23 @@ CI（`.github/workflows/ci.yml`）用 Flutter 3.47.9 跑 `flutter analyze` + `fl
   `master` 对齐 `origin/master`，再开下一个分支。
 
 ## 架构
+
+### 目录结构速览
+
+```
+lib/
+  main.dart       # 入口：runApp 前同步加载偏好、平台初始化 gate
+  app_state/      # ValueNotifier 全局偏好（主题、播放、弹幕、投屏、项目信息）
+  models/         # App 业务模型（与 SDK 类型解耦）
+  data/           # mappers 转换 + remote（SDK 封装）/ repository（契约与双实现）/ local（存储）
+  providers/      # Riverpod 异步状态（数据请求、观看记录、同步、下载）
+  services/       # 纯 Dart 业务能力：dlna/ 投屏、download/ 下载、更新检查、WebDAV 同步等
+  screens/        # 页面（app_shell.dart 是主壳，player_screen.dart 是播放页）
+  widgets/        # 共享组件与自适应布局（duo_layout / duo_fold 等）
+  player/         # 播放器渲染决断（video_output.dart）与播放控制辅助
+  theme/          # 主题与语义颜色令牌（app_colors.dart）
+tool/             # 打包、安装、SDK 构建、发版辅助脚本（各自平台/发版说明见 docs/）
+```
 
 ### 启动与两套状态体系
 
@@ -119,11 +140,6 @@ SDK fork 的 Flutter 包没有 macos 平台，所以 **macOS 不走插件**：
   原生端自己监听 `didExitFullScreenNotification` 补回 floating level（原生全屏
   是独立 Space 会丢它）；退出播放页时 Dart 经 `apexduanju/window_pin` 通道发
   `unpin` 复位，避免窗口永久悬浮。不做持久化，与 Windows 一致。
-- 更新链路的平台分支统一走 `UpdateTarget`（android / windows / macos / linux / ios），
-  资产名 `ApexDrama-<版本>-macos-universal.zip`。macOS 只给网页下载，
-  `UpdatePrompt` 隐藏「直连下载」按钮；iOS 也不给应用内直连（未签名 IPA 装不上），
-  但探测到 SideStore / AltStore 时多「用 SideStore 安装」按钮递直装链接。
-  Android 按设备 ABI 选包（32 位设备只给 armeabi 包）。
 - `MACOSX_DEPLOYMENT_TARGET = 13.0` 由 Go 1.27 的运行时最低版本决定，不要调低。
 
 ### 播放器
@@ -199,36 +215,16 @@ Android / Windows / macOS 默认展示入口（`player_screen` 顶栏 cast 按�
   Mock 展示。成品落在 `<root>/ApexDrama/downloads/<seriesId>/<episodeId>.mp4`，两个 ID 都来自
   远端接口，落盘前必须过 `DownloadIds.isSafeId`（只认字母数字与 `_` `-`），改写盘路径不要绕过。
 
-## 更新与发版（摘要，详见 AGENTS.md）
+## 应用内更新（开发者安全红线）
 
-- 应用内更新先读 `api.github.com/repos/Sxuan-Coder/open-apex-drama/releases/latest`；失败
-  （403/网络）时读 `updates.json` 的国内镜像（xget → jsDelivr → raw），再按发布命名
-  拼资产地址（`services/update_manifest.dart`）。启动后后台测速三个下载镜像
-  （512KB 探针，结果缓存 6 小时），下载按实测顺序从快到慢尝试；默认 gh-proxy →
-  xget → ghfast.top → 官方直链。仓库标识同时硬编码在
-  `app_state/project_info.dart`，改仓库需两处同步。
-- `update_service` 按文件名筛选 Release 资产：Android `ApexDrama-v<ver>-arm64-v8a.apk` /
-  `-armeabi-v7a.apk`、Windows `ApexDrama-<ver>-windows-x64-setup.exe` / `-windows-x64.zip`、
-  macOS `-macos-universal.zip`、Linux `-linux-x64.tar.gz`。命名不符会回退到 Release 页面。
-- 中转镜像只负责传字节，不被信任（`services/update_integrity.dart`）：`downloadUrl` 只认
-  `https://github.com/<本仓库>/releases/…` 下该版本的路径，清单里的 `downloads` 覆盖值同样要过
-  白名单；候选下完先算 SHA-256，有 GitHub API 资产的 `digest` 就按它验，没有就要求两家独立
-  运营的来源字节一致，通过才改名落盘（`update_download_race.dart`）；交给系统打开前文件名还
-  必须是本平台的约定命名。改更新链路时不要绕过 `IntegrityGate`，`launchUrl` 只收 http/https。
-- 版本号只认 tag：`buildNumber = major*100 + minor*10 + patch`，patch 为单数字；
-  发版用 `tool/bump_version.ps1`，不要手改。
-- 正式版发版前在 `updates.json` **顶层**补该版本条目（`notes` 是 Markdown）：有顶层条目才判
-  `stable`；缺条目不会失败，会静默发成**预发布**（`prerelease.<ver>.notes` 手写摘要或自动 notes），
-  转正用 `tool/promote_release.ps1`。iOS 发版构建在 `xcode-27` runner 上跑（SDK 须 ≥ 27.1），
-  若排队约 15 分钟被取消按 `AGENTS.md` 用 `databaseId` 重跑该 job，不要删 Release 或重推 tag。
-- `notes` 里每个功能块要把贡献者 @ 在该功能标题行末尾，如 `**封面加载更快了** @xxx`，
-  只 @ 本版对该功能有代码合入的外部贡献者（GitHub 用户名），维护者自己不计入。
-  README 的「代码贡献」头像块由 `.github/workflows/contributors.yml` 随发版自动刷新，
-  不要手改；发版说明里的 @ 是手写项，两者互不替代。
-- `--split-per-abi` 会让 versionCode 加 ABI 偏移（arm64 → +2000），属正常现象，不要为对齐码值改发通用包。
-- 正式包必须用固定 release keystore（`android/key.properties`，仓库外保存）；绝不能用 debug 签名发版。
-  升级失败先查签名一致性，再看 versionCode。
-- 不要把 `USE_MOCK=true` 的包给用户验收。
+改 `lib/services/update_*` 或更新弹窗前阅读 `docs/release.md` 的「应用内更新与完整性契约」
+（含资产命名表、镜像与 `UpdateTarget` 平台差异），日常开发遵守：
+
+- **中转镜像只传字节，不被信任**：不要绕过 `IntegrityGate`（`services/update_integrity.dart`）——
+  `downloadUrl` 与清单 `downloads` 覆盖值都须过本仓 Release 路径白名单；SHA-256 按 API `digest`
+  验，无 `digest` 时要求两家独立来源字节一致才改名落盘（`update_download_race.dart`）。
+- 交给系统打开 / 执行前，文件名必须是本平台的约定命名；`launchUrl` 只收 http/https。
+- 仓库标识硬编码在 `app_state/project_info.dart` 与 `update_service` 中，改仓库需两处同步。
 
 ## 测试
 

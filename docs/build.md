@@ -225,7 +225,7 @@ Release 版本。tag 必须匹配 `vx.y.z`（单数字 patch），推送后不�
 
 命名前缀细节：Android APK 带 `v` 前缀；Windows、macOS、Linux 不带；iOS 用下划线 `_` 连接版本号
 且无 `v`。`release.yml` 每次发版固定上传**上面 7 个资产**，挑不到对应特征时应用会回退到 Release
-页面。手动发布时 7 个资产缺一不可（完整命令见根目录 `AGENTS.md`）。
+页面。手动发布时 7 个资产缺一不可（完整命令见 [release.md](release.md)）。
 
 ## macOS 分发
 
@@ -381,7 +381,7 @@ open build/macos/Build/Products/Release/apexduanju.app
    ```
 
 5. `publish` 使用默认 `GITHUB_TOKEN`（workflow 已声明 `contents: write`），无需跨仓 PAT。
-   协作门禁、手动兜底发布命令与常见失败表见根目录 `AGENTS.md`。
+   手动兜底发布命令、常见失败表与重跑方式见 [release.md](release.md)；协作门禁见根目录 `AGENTS.md`。
 
 ## SDK 说明
 
@@ -404,6 +404,8 @@ open build/macos/Build/Products/Release/apexduanju.app
 - 升级 SDK：在 fork 同步上游（或合入所需 PR）后，改 `pubspec.yaml` 中 `ref` 指向新 commit 并跑
   `flutter pub get`（同时更新 `pubspec.lock` 的 `resolved-ref`）。`ref` 必须写成带引号的字符串
   （纯数字 hash 不加引号会被 YAML 解析成数字，`pub get` 报 `ref must be a string`）。
+  上游 release 不及时但上游 `main` 已含所需修复时，由维护者在 fork 从源码重建原生库、升插件版本
+  并更新 `pubspec.yaml` 的 `ref`，不等上游 release（重建步骤见 fork 内 `bindings/flutter/windows/BUILD_DLL.md`）。
 
 ### iOS 原生核（xcframework）重编
 

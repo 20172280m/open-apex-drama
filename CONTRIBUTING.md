@@ -124,7 +124,8 @@ SDK（`openhongguo`）是 git 依赖，指向维护者的 fork，`ref` 锁定 co
 ## 发版
 
 发版由维护者执行：推送 `v*.*.*` tag 后由 CI 自动构建各平台安装包并发布到本仓
-Release，贡献者无需关心。版本号规则见 [docs/build.md](docs/build.md)。
+Release，贡献者无需关心。发版流程与 `updates.json` 规则见 [docs/release.md](docs/release.md)，
+版本号与本地签名配置见 [docs/build.md](docs/build.md)。
 
 ## 协议
 
