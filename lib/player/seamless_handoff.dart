@@ -511,10 +511,10 @@ enum DesktopWarmupOutcome {
   /// 主动静音预热与回零均成功，槽位已热待命在第 0 帧。
   warmed,
 
-  /// 主动预热未完成但播放器已停稳在第 0 帧容差内，可直接按普通零 seek 待命。
+  /// 主动预热未完成但播放器已停稳在第 0 帧容差内且未缓冲，可直接按普通零 seek 待命。
   settledAtZero,
 
-  /// 二次回零后位置仍超出容差，调用方应销毁当前槽并退回普通零 seek 待命，
+  /// 二次回零后位置仍超出容差或持续缓冲，调用方应销毁当前槽并退回普通零 seek 待命，
   /// 不得把整集判为预加载失败。
   needsFreshSlot,
 
@@ -523,8 +523,8 @@ enum DesktopWarmupOutcome {
 }
 
 /// 执行桌面端主动静音预热，并在未停稳首帧时补做一次精准回零；
-/// 两次回零均失败时不抛异常，返回 [DesktopWarmupOutcome.needsFreshSlot]
-/// 交由调用方销毁污染槽并退回普通零 seek 待命。
+/// 两次回零均未停稳（位置超容差或仍处于缓冲态）时不抛异常，返回
+/// [DesktopWarmupOutcome.needsFreshSlot] 交由调用方销毁污染槽并退回普通零 seek 待命。
 Future<DesktopWarmupOutcome> runDesktopPreloadWarmup({
   required Player player,
   required bool Function() isCancelled,
@@ -555,7 +555,9 @@ Future<DesktopWarmupOutcome> runDesktopPreloadWarmup({
   if (warmed) {
     return DesktopWarmupOutcome.warmed;
   }
-  if (player.state.position <= zeroTolerance) {
+  bool settledAtZero() =>
+      player.state.position <= zeroTolerance && !player.state.buffering;
+  if (settledAtZero()) {
     return DesktopWarmupOutcome.settledAtZero;
   }
   try {
@@ -566,7 +568,7 @@ Future<DesktopWarmupOutcome> runDesktopPreloadWarmup({
   if (isCancelled()) {
     return DesktopWarmupOutcome.cancelled;
   }
-  if (player.state.position <= zeroTolerance) {
+  if (settledAtZero()) {
     return DesktopWarmupOutcome.settledAtZero;
   }
   return DesktopWarmupOutcome.needsFreshSlot;

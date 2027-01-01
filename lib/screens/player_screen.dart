@@ -163,6 +163,8 @@ class PlayerScreen extends ConsumerStatefulWidget {
     this.environment = PlayerEnvironment.live,
     this.localEpisodeId,
     this.superResolutionRuntimeFactory,
+    this.castDevicePicker,
+    this.castControllerFactory,
   });
 
   final Drama drama;
@@ -179,6 +181,14 @@ class PlayerScreen extends ConsumerStatefulWidget {
   /// 测试注入超分 runtime（真实环境使用默认 Windows mpv 桥与后台编译后端）。
   @visibleForTesting
   final SuperResolutionRuntimeFactory? superResolutionRuntimeFactory;
+
+  /// 测试注入投屏设备选择器（真实环境弹出 DLNA 扫描/手动添加弹层）。
+  @visibleForTesting
+  final Future<DlnaDevice?> Function(BuildContext context)? castDevicePicker;
+
+  /// 测试注入投屏控制器（真实环境创建默认 [CastController]）。
+  @visibleForTesting
+  final CastController Function()? castControllerFactory;
 
   @override
   ConsumerState<PlayerScreen> createState() => _PlayerScreenState();
@@ -461,6 +471,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// DLNA 投屏会话；null 表示未投屏。
   CastController? _cast;
   bool _castLocalWasPlaying = false;
+  bool _castHadOpenErrorSub = false;
 
   void _rebuildForCast() {
     if (mounted) {
@@ -2621,6 +2632,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     final EpisodeHeadCache? previousHead = _activeHead;
     // 取到本次要播的分集之前为空：这期间若走切档失败兜底，不作废上一集的缓存。
     _resolvedEpisodeId = '';
+    _castHadOpenErrorSub = false;
     _cachedOpenErrorSub?.cancel();
     _cachedOpenErrorSub = null;
     // 本次是否复用了相邻集预解析结果（失败时丢弃缓存重试一次）。
@@ -5627,6 +5639,52 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
+  /// 为在线主播放流挂一次性错误监听：出错时立即走备用地址/重解析恢复链；
+  /// 供预加载热提升与投屏同集接回本地共用，投屏期间（`_cast != null`）不会触发。
+  void _attachOneShotOpenErrorSub({
+    required Player player,
+    required int token,
+    required PlaybackBundle? bundle,
+    required StreamInfo? stream,
+    required String logTag,
+    required Duration Function() resolveResumeFrom,
+    required bool Function() resolvePlayWhenReady,
+  }) {
+    _cancelCachedOpenErrorSub();
+    if (bundle == null || stream == null || stream.url.startsWith('file:')) {
+      return;
+    }
+    StreamSubscription<String>? sub;
+    sub = player.stream.error.listen((String message) {
+      debugPrint('[player] $logTag: $message');
+      unawaited(sub?.cancel());
+      if (identical(_cachedOpenErrorSub, sub)) {
+        _cachedOpenErrorSub = null;
+      }
+      if (!mounted ||
+          token != _bootToken ||
+          !identical(_player, player) ||
+          _cast != null ||
+          _switchingQuality ||
+          _cencRecoverInFlight ||
+          _recoveryBusy) {
+        return;
+      }
+      _recoveryBusy = true;
+      unawaited(
+        _runRecovery(
+          bundle: bundle,
+          stream: stream,
+          resumeFrom: resolveResumeFrom(),
+          playWhenReady: resolvePlayWhenReady(),
+        ).whenComplete(() {
+          _recoveryBusy = false;
+        }),
+      );
+    });
+    _cachedOpenErrorSub = sub;
+  }
+
   /// 立即关闭隐藏预加载槽上的 `audio-stream-silence` 并重载暂停态 AO，避免整集
   /// 驻留、暂停、息屏或老板键隐藏期间长期向系统音频后端输出静音流。
   void _resetSilenceOnPreload() {
@@ -6776,6 +6834,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
     _lastProgressWriteAt = 0;
 
+    _castHadOpenErrorSub = false;
     _cachedOpenErrorSub?.cancel();
     _cachedOpenErrorSub = null;
     final PlayerProbe? promoted = _preloadProbe;
@@ -6855,37 +6914,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _listenCompleted(nextPlayer);
     _observeProgress(nextPlayer);
     _listenPlayerLog(nextPlayer);
-    if (bundle != null && stream != null && !stream.url.startsWith('file:')) {
-      StreamSubscription<String>? sub;
-      sub = nextPlayer.stream.error.listen((String message) {
-        debugPrint('[player] 预加载提升流出错: $message');
-        unawaited(sub?.cancel());
-        if (identical(_cachedOpenErrorSub, sub)) {
-          _cachedOpenErrorSub = null;
-        }
-        if (!mounted ||
-            promotedToken != _bootToken ||
-            !identical(_player, nextPlayer) ||
-            _cast != null ||
-            _switchingQuality ||
-            _cencRecoverInFlight ||
-            _recoveryBusy) {
-          return;
-        }
-        _recoveryBusy = true;
-        unawaited(
-          _runRecovery(
-            bundle: bundle,
-            stream: stream,
-            resumeFrom: nextPlayer.state.position,
-            playWhenReady: nextPlayer.state.playing || _playing,
-          ).whenComplete(() {
-            _recoveryBusy = false;
-          }),
-        );
-      });
-      _cachedOpenErrorSub = sub;
-    }
+    _attachOneShotOpenErrorSub(
+      player: nextPlayer,
+      token: promotedToken,
+      bundle: bundle,
+      stream: stream,
+      logTag: '预加载提升流出错',
+      resolveResumeFrom: () => nextPlayer.state.position,
+      resolvePlayWhenReady: () => nextPlayer.state.playing || _playing,
+    );
     if (_superResolutionSupported) {
       // 先取消旧播放器可能挂着的后台编译，避免 setMediaContext 用新流地址
       // 启动一次旧播放器的无用编译；随后 attachPlayer 按预挂结果直接接管。

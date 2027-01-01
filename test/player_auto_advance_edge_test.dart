@@ -11,7 +11,13 @@ import 'package:apexduanju/models/series_detail.dart';
 import 'package:apexduanju/player/player_environment.dart';
 import 'package:apexduanju/providers/data_providers.dart';
 import 'package:apexduanju/screens/player_screen.dart';
+import 'package:apexduanju/services/dlna/cast_controller.dart';
+import 'package:apexduanju/services/dlna/cast_media.dart';
+import 'package:apexduanju/services/dlna/cast_proxy.dart';
+import 'package:apexduanju/services/dlna/dlna_control.dart';
+import 'package:apexduanju/services/dlna/dlna_device.dart';
 import 'package:apexduanju/theme/app_theme.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -190,6 +196,86 @@ void main() {
     );
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
+  testWidgets('投屏期间屏蔽本地流报错，同集接回本地后恢复一次性错误监听并重布防预取', (
+    WidgetTester tester,
+  ) async {
+    final _BackupStreamRepository repo = _BackupStreamRepository();
+    final _FakeCastTransport transport = _FakeCastTransport()
+      ..current = const Duration(seconds: 45);
+    final DlnaDevice tv = DlnaDevice(
+      name: '客厅电视',
+      location: Uri.parse('http://192.168.1.9:8080/desc.xml'),
+      avTransportUrl: Uri.parse('http://192.168.1.9:8080/av'),
+    );
+    await harness.pump(
+      tester,
+      playback: repo,
+      castDevicePicker: (_) async => tv,
+      castControllerFactory: () => CastController(
+        proxy: _StubCastProxy(),
+        transportFactory: (_) => transport,
+        pollInterval: const Duration(minutes: 5),
+      ),
+    );
+    final FakePlatformPlayer player = harness.player;
+
+    await player.play();
+    await tester.pump();
+    await harness.settle(tester);
+    expect(
+      player.calls.where((String c) => c.startsWith('open:')).toList(),
+      const <String>['open:https://cdn.example.com/ep1-primary.mp4'],
+    );
+    expect(repo.resolveCount('${mockHero.id}-ep2'), 1, reason: '前置：已预解析第二集');
+
+    // 晃动鼠标唤出桌面控制层，点击「投屏」并弹出投屏控制面板。
+    final TestGesture mouse = await tester.createGesture(
+      kind: PointerDeviceKind.mouse,
+    );
+    await mouse.addPointer(location: const Offset(600, 320));
+    addTearDown(mouse.removePointer);
+    await mouse.moveTo(const Offset(610, 320));
+    await tester.pumpAndSettle();
+    expect(harness.controlsOpacity(tester), 1);
+
+    await tester.tap(find.byTooltip('投屏').first);
+    await tester.pumpAndSettle();
+    expect(find.text('结束投屏'), findsOneWidget);
+
+    // 投屏期间暂停态本地流报错必须被屏蔽，不得触发恢复切流或打断投屏。
+    harness.emitPlayerError('connection reset during cast');
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(
+      player.calls.where((String c) => c.startsWith('open:')).toList(),
+      const <String>['open:https://cdn.example.com/ep1-primary.mp4'],
+      reason: '投屏期间不得因本地流错误触发恢复',
+    );
+    expect(find.text('结束投屏'), findsOneWidget);
+
+    // 结束投屏并同集接回本地：定位到电视进度、续播，并重新触发下一集预取。
+    await tester.tap(find.text('结束投屏'));
+    await harness.settle(tester);
+    expect(
+      player.calls,
+      contains('seek:${const Duration(seconds: 45)}'),
+      reason: '同集接回本地应定位到电视停下的进度',
+    );
+    expect(
+      repo.resolveCount('${mockHero.id}-ep2'),
+      2,
+      reason: '同集接回本地后应重新预取下一集',
+    );
+
+    // 接回后本地流再次报错（如原签名 URL 在投屏期间已过期）：应立即触发恢复切备用地址。
+    harness.emitPlayerError('403 forbidden after cast resume');
+    await harness.settle(tester);
+    expect(
+      player.calls,
+      contains('open:https://cdn.example.com/ep1-backup.mp4'),
+      reason: '同集接回后恢复的一次性错误监听应触发备用地址恢复',
+    );
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
   testWidgets('连播过渡超时后加载圈也恢复（给用户反馈）', (WidgetTester tester) async {
     await harness.pump(tester, playback: _HangingNextEpisodeRepository());
     final FakePlatformPlayer player = harness.player;
@@ -287,6 +373,9 @@ class _Harness {
 
   void advanceClock(Duration by) => _clock.advance(by);
 
+  void emitPlayerError(String message) =>
+      (_created.single as _ErrorCapableFakePlayer).emitStreamError(message);
+
   void reset() {
     _created.clear();
     screenshotBytes = null;
@@ -296,7 +385,7 @@ class _Harness {
     now: _clock.now,
     platformPlayerFactory: () {
       final FakePlatformPlayer created = screenshotBytes == null
-          ? FakePlatformPlayer()
+          ? _ErrorCapableFakePlayer()
           : _ScreenshotFake(screenshotBytes!);
       _created.add(created);
       return created;
@@ -317,6 +406,8 @@ class _Harness {
     PlaybackRepository? playback,
     int episodeNumber = 1,
     SeriesDetailData? detail,
+    Future<DlnaDevice?> Function(BuildContext context)? castDevicePicker,
+    CastController Function()? castControllerFactory,
   }) async {
     tester.view.physicalSize = const Size(1280, 720);
     tester.view.devicePixelRatio = 1;
@@ -338,6 +429,8 @@ class _Harness {
             drama: mockHero,
             episodeNumber: episodeNumber,
             environment: _environment(),
+            castDevicePicker: castDevicePicker,
+            castControllerFactory: castControllerFactory,
           ),
         ),
       ),
@@ -373,8 +466,17 @@ class _Harness {
   }
 }
 
+/// 支持按需注入 `stream.error` 的假播放器，用于验证开流/投屏接回的错误恢复链。
+class _ErrorCapableFakePlayer extends FakePlatformPlayer {
+  void emitStreamError(String message) {
+    if (!errorController.isClosed) {
+      errorController.add(message);
+    }
+  }
+}
+
 /// 支持截图的假播放器：返回一小张 PNG，用来验证遮罩链路。
-class _ScreenshotFake extends FakePlatformPlayer {
+class _ScreenshotFake extends _ErrorCapableFakePlayer {
   _ScreenshotFake(this.bytes);
 
   final Uint8List bytes;
@@ -471,6 +573,83 @@ class _ExpiringPrefetchRepository extends _RecordingRepository {
       ],
     );
   }
+}
+
+/// 为第一集提供主备双地址，用于验证投屏屏蔽与同集接回后的错误恢复链。
+class _BackupStreamRepository extends _RecordingRepository {
+  @override
+  Future<PlaybackBundle> resolve(String episodeId) async {
+    final PlaybackBundle base = await super.resolve(episodeId);
+    if (!episodeId.endsWith('-ep1')) {
+      return base;
+    }
+    return PlaybackBundle(
+      episodeId: base.episodeId,
+      streams: const <StreamInfo>[
+        StreamInfo(
+          definition: '720p',
+          url: 'https://cdn.example.com/ep1-primary.mp4',
+          backupUrl: 'https://cdn.example.com/ep1-backup.mp4',
+          codec: 'h264',
+          width: 720,
+          height: 1280,
+        ),
+      ],
+    );
+  }
+}
+
+class _FakeCastTransport implements CastTransport {
+  Duration current = Duration.zero;
+  String state = 'PLAYING';
+
+  @override
+  Future<void> setAvTransportUri({
+    required String uri,
+    required String title,
+    String mime = 'video/mp4',
+  }) async {}
+
+  @override
+  Future<void> play() async {
+    state = 'PLAYING';
+  }
+
+  @override
+  Future<void> pause() async {
+    state = 'PAUSED_PLAYBACK';
+  }
+
+  @override
+  Future<void> stop() async {
+    state = 'STOPPED';
+  }
+
+  @override
+  Future<void> seek(Duration position) async {
+    current = position;
+  }
+
+  @override
+  Future<String> transportState() async => state;
+
+  @override
+  Future<Duration?> position() async => current;
+
+  @override
+  void close() {}
+}
+
+class _StubCastProxy extends CastProxyServer {
+  @override
+  Future<String> start({
+    required CastMedia media,
+    required String userAgent,
+    String? towardHost,
+  }) async => 'http://127.0.0.1:9999/cast/t.${media.extension}';
+
+  @override
+  Future<void> stop() async {}
 }
 
 /// 1x1 透明 PNG：够 [instantiateImageCodec] 解出一帧即可。

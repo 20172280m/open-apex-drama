@@ -2625,6 +2625,51 @@ void main() {
       await playerB.dispose();
     });
 
+    testWidgets('runDesktopPreloadWarmup 在 seek(0) 后持续缓冲时返回 needsFreshSlot 而非 settledAtZero', (
+      WidgetTester tester,
+    ) async {
+      final _BufferingOnSeekFakePlatformPlayer fake =
+          _BufferingOnSeekFakePlatformPlayer();
+      final Player player = Player(platformPlayer: fake);
+      await player.open(Media('https://example.com/ep2.mp4'), play: false);
+      final List<(String, String)> props = <(String, String)>[];
+
+      final Future<DesktopWarmupOutcome> outcomeFuture =
+          runDesktopPreloadWarmup(
+            player: player,
+            isCancelled: () => false,
+            stepTimeout: const Duration(milliseconds: 80),
+            retrySettleDelay: const Duration(milliseconds: 40),
+            keepAudioSilence: true,
+            setProperty: (Player _, String key, String value) async {
+              props.add((key, value));
+            },
+          );
+
+      await tester.pump();
+      // 阶段 1 推进至 150ms，随后阶段 2 与补做回零均把 position 置 0 但持续 buffering=true。
+      fake.tickPosition(const Duration(milliseconds: 150));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 60));
+
+      final DesktopWarmupOutcome outcome = await outcomeFuture;
+      expect(
+        outcome,
+        DesktopWarmupOutcome.needsFreshSlot,
+        reason: '回零后位置虽为 0 但持续 buffering 不得判为 settledAtZero',
+      );
+      expect(
+        fake.calls.where((String c) => c == 'seek:${Duration.zero}').length,
+        2,
+      );
+      expect(
+        props.where(((String, String) p) => p.$1 == 'audio-stream-silence').last,
+        ('audio-stream-silence', 'no'),
+      );
+      await player.dispose();
+    });
+
     test('旧集超分 _scheduleFallback 排队期间被同模式同分辨率新集热接管，不误删共用暖缓存标记', () async {
       await runWindows(() async {
         final _TestBridge oldBridge = _TestBridge();
