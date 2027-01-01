@@ -6888,7 +6888,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _preloadEpisode == null) {
       return;
     }
-    if (_preloadAudioWarmup.isBusy(nextPlayer)) {
+    final bool needsAudioDrainOrRewind =
+        _preloadAudioWarmup.isBusy(nextPlayer) ||
+        (_isDesktopPlatform &&
+            (nextPlayer.state.position > kDesktopWarmupZeroTolerance ||
+                nextPlayer.state.buffering));
+    if (needsAudioDrainOrRewind) {
       if (!_promoteAfterAudioWarmup) {
         _promoteAfterAudioWarmup = true;
         _promoteGateAfterAudioWarmup = gateFirstMotion;
@@ -6941,12 +6946,19 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   /// 等待同一预加载实例上仍在途的静音预热或取消清理任务彻底退出，再复核
-  /// 切集请求有效性并执行提升，防止旧预热迟到把新主播放器静音或暂停。
+  /// 切集请求有效性并在同一实例串行队列内补做回零停稳校验，防止旧预热迟到
+  /// 把新主播放器静音/暂停、并发切集发出过期 seek(0) 或带着非零位置提升。
   Future<void> _promoteWhenAudioWarmupIdle(
     Player nextPlayer,
     int waitToken,
   ) async {
     await _preloadAudioWarmup.waitForIdle(nextPlayer);
+    bool isRequestCurrent() =>
+        mounted &&
+        waitToken == _promoteWaitToken &&
+        _promoteAfterAudioWarmup &&
+        _cast == null &&
+        !_switchingQuality;
     if (!mounted ||
         waitToken != _promoteWaitToken ||
         !_promoteAfterAudioWarmup) {
@@ -6963,21 +6975,37 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _playNext();
       return;
     }
-    if (nextPlayer.state.position > kDesktopWarmupZeroTolerance) {
-      try {
-        await fastPause(nextPlayer);
-        await fastSeek(nextPlayer, Duration.zero);
-      } catch (_) {}
+    if (_isDesktopPlatform &&
+        (nextPlayer.state.position > kDesktopWarmupZeroTolerance ||
+            nextPlayer.state.buffering)) {
+      final bool settled = await _preloadAudioWarmup.run<bool>(
+        nextPlayer,
+        () => settlePreloadPlayerAtZero(
+          player: nextPlayer,
+          isCancelled: () =>
+              !isRequestCurrent() || !identical(_preloadPlayer, nextPlayer),
+        ),
+      );
       if (!mounted ||
           waitToken != _promoteWaitToken ||
-          !_promoteAfterAudioWarmup ||
-          _cast != null ||
-          _switchingQuality) {
+          !_promoteAfterAudioWarmup) {
         return;
       }
-      if (!identical(_preloadPlayer, nextPlayer) || !_preloadReady) {
+      if (_cast != null || _switchingQuality) {
         _promoteAfterAudioWarmup = false;
         _promoteGateAfterAudioWarmup = false;
+        return;
+      }
+      if (!settled ||
+          !identical(_preloadPlayer, nextPlayer) ||
+          !_preloadReady ||
+          nextPlayer.state.position > kDesktopWarmupZeroTolerance ||
+          nextPlayer.state.buffering) {
+        _promoteAfterAudioWarmup = false;
+        _promoteGateAfterAudioWarmup = false;
+        if (identical(_preloadPlayer, nextPlayer)) {
+          _disposePreload(recycle: false);
+        }
         _playNext();
         return;
       }

@@ -3071,6 +3071,201 @@ void main() {
       await preload.dispose();
       await preload2.dispose();
     });
+
+    testWidgets('补做回零暂停在途时再次切集：旧请求复核 token 退出不发过期 seek(0)，新请求串行回零后正常起播', (
+      WidgetTester tester,
+    ) async {
+      final PreloadAudioWarmupCoordinator coordinator =
+          PreloadAudioWarmupCoordinator();
+      final Completer<void> firstPauseEntered = Completer<void>();
+      final Completer<void> firstPauseRelease = Completer<void>();
+      int pauseCalls = 0;
+      final _GatedPauseFakePlatformPlayer fake = _GatedPauseFakePlatformPlayer(
+        onPause: () async {
+          pauseCalls++;
+          if (pauseCalls == 1 && !firstPauseEntered.isCompleted) {
+            firstPauseEntered.complete();
+            await firstPauseRelease.future;
+          }
+        },
+      );
+      final Player preload = Player(platformPlayer: fake);
+      await preload.open(Media('https://example.com/ep2.mp4'), play: false);
+      fake.tickPosition(const Duration(milliseconds: 150));
+      await tester.pump();
+
+      Player? preloadSlot = preload;
+      int promoteWaitToken = 1;
+      bool promotePending = true;
+      int firstSeekObserved = 0;
+      bool secondPromoted = false;
+
+      // 第一次切集（自动连播）：进入串行补做回零并卡在 fastPause。
+      final int firstToken = promoteWaitToken;
+      final Future<void> firstPromote = () async {
+        final bool settled = await coordinator.run<bool>(
+          preload,
+          () => settlePreloadPlayerAtZero(
+            player: preload,
+            isCancelled: () =>
+                !promotePending ||
+                firstToken != promoteWaitToken ||
+                !identical(preloadSlot, preload),
+          ),
+        );
+        if (!settled || !promotePending || firstToken != promoteWaitToken) {
+          return;
+        }
+        firstSeekObserved++;
+      }();
+
+      await firstPauseEntered.future;
+      expect(
+        coordinator.isBusy(preload),
+        isTrue,
+        reason: '补做 fastPause 在途时实例必须保持 busy，防止二次切集直接提升',
+      );
+
+      // 在第一次补做 pause 尚未返回时，用户再次手动点「下一集」：
+      // 递增 waitToken 并经 coordinator.waitForIdle 等待第一次退出后再串行回零提升。
+      final int secondToken = ++promoteWaitToken;
+      final Future<void> secondPromote = () async {
+        await coordinator.waitForIdle(preload);
+        if (!promotePending ||
+            secondToken != promoteWaitToken ||
+            !identical(preloadSlot, preload)) {
+          return;
+        }
+        final bool settled = await coordinator.run<bool>(
+          preload,
+          () => settlePreloadPlayerAtZero(
+            player: preload,
+            isCancelled: () =>
+                !promotePending ||
+                secondToken != promoteWaitToken ||
+                !identical(preloadSlot, preload),
+          ),
+        );
+        if (!settled ||
+            !promotePending ||
+            secondToken != promoteWaitToken ||
+            !identical(preloadSlot, preload)) {
+          return;
+        }
+        promotePending = false;
+        preloadSlot = null;
+        await fastSetVolume(preload, 85);
+        await fastPlay(preload);
+        secondPromoted = true;
+      }();
+
+      await tester.pump();
+      expect(secondPromoted, isFalse, reason: '第一次补做暂停未退出前不得提前提升');
+      expect(
+        fake.calls.where((String c) => c == 'seek:${Duration.zero}'),
+        isEmpty,
+      );
+
+      // 放行第一次 fastPause：第一次复核 token 发现已过期，不发 seek(0) 直接退出；
+      // 第二次随后串行回零并提升起播。
+      firstPauseRelease.complete();
+      await firstPromote;
+      await secondPromote;
+      await tester.pump();
+
+      expect(firstSeekObserved, 0);
+      expect(secondPromoted, isTrue);
+      expect(
+        fake.calls.where((String c) => c == 'seek:${Duration.zero}').length,
+        1,
+        reason: '只有有效的第二次请求发出一次 seek(0)，过期第一次请求在 pause 返回后立即放弃',
+      );
+      final int seekIdx = fake.calls.indexOf('seek:${Duration.zero}');
+      final int volIdx = fake.calls.indexOf('volume:85.0');
+      final int playIdx = fake.calls.lastIndexOf('play');
+      expect(seekIdx, lessThan(volIdx));
+      expect(volIdx, lessThan(playIdx));
+      expect(fake.state.playing, isTrue);
+      expect(fake.state.volume, 85.0);
+      expect(fake.state.position, Duration.zero);
+
+      await preload.dispose();
+    });
+
+    testWidgets('settlePreloadPlayerAtZero 在 seek 返回成功但位置不变或持续缓冲时判失败并回退普通开流', (
+      WidgetTester tester,
+    ) async {
+      // 场景 A：seek(0) 返回成功但位置始终停在 150ms -> 超时返回 false，丢弃脏槽并回退冷开流。
+      final _ControllableSeekFakePlatformPlayer stuckFake =
+          _ControllableSeekFakePlatformPlayer(allowSeekResetAfter: 99);
+      final Player stuckPlayer = Player(platformPlayer: stuckFake);
+      await stuckPlayer.open(Media('https://example.com/ep2.mp4'), play: false);
+      stuckFake.tickPosition(const Duration(milliseconds: 150));
+      await tester.pump();
+
+      final Future<bool> stuckFuture = settlePreloadPlayerAtZero(
+        player: stuckPlayer,
+        isCancelled: () => false,
+        timeout: const Duration(milliseconds: 80),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(
+        await stuckFuture,
+        isFalse,
+        reason: 'seek(0) 返回但位置仍停在 150ms 不得判为停稳零点',
+      );
+      expect(stuckFake.calls, contains('seek:${Duration.zero}'));
+      expect(stuckFake.state.position, const Duration(milliseconds: 150));
+      await stuckPlayer.dispose();
+
+      // 场景 B：seek(0) 位置归零但持续 buffering=true -> 超时返回 false。
+      final _BufferingOnSeekFakePlatformPlayer bufferingFake =
+          _BufferingOnSeekFakePlatformPlayer();
+      final Player bufferingPlayer = Player(platformPlayer: bufferingFake);
+      await bufferingPlayer.open(
+        Media('https://example.com/ep2.mp4'),
+        play: false,
+      );
+      bufferingFake.tickPosition(const Duration(milliseconds: 150));
+      await tester.pump();
+
+      final Future<bool> bufferingFuture = settlePreloadPlayerAtZero(
+        player: bufferingPlayer,
+        isCancelled: () => false,
+        timeout: const Duration(milliseconds: 80),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(
+        await bufferingFuture,
+        isFalse,
+        reason: 'seek(0) 后持续 buffering=true 不得判为可提升',
+      );
+      await bufferingPlayer.dispose();
+
+      // 场景 C：seek(0) 后位置异步回到容差内（20ms）且未缓冲 -> 立即返回 true。
+      final _ControllableSeekFakePlatformPlayer asyncFake =
+          _ControllableSeekFakePlatformPlayer(allowSeekResetAfter: 99);
+      final Player asyncPlayer = Player(platformPlayer: asyncFake);
+      await asyncPlayer.open(Media('https://example.com/ep2.mp4'), play: false);
+      asyncFake.tickPosition(const Duration(milliseconds: 150));
+      await tester.pump();
+
+      final Future<bool> asyncFuture = settlePreloadPlayerAtZero(
+        player: asyncPlayer,
+        isCancelled: () => false,
+        timeout: const Duration(seconds: 2),
+      );
+      await tester.pump();
+      asyncFake.tickPosition(const Duration(milliseconds: 20));
+      await tester.pump();
+
+      expect(await asyncFuture, isTrue);
+      await asyncPlayer.dispose();
+    });
   });
 }
 

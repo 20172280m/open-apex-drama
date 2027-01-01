@@ -605,6 +605,87 @@ Future<DesktopWarmupOutcome> runDesktopPreloadWarmup({
   return DesktopWarmupOutcome.needsFreshSlot;
 }
 
+/// 在持有预加载播放器实例的串行任务内补做暂停与精准回零，并限时确认位置回到
+/// [zeroTolerance] 内且播放器已退出缓冲态。
+///
+/// - 暂停返回后、发出 `fastSeek(Duration.zero)` 前复核 [isCancelled]，避免过期
+///   请求向已移交的新主播放器发送回零命令；
+/// - 任意命令抛错、取消或超时后仍未停稳零点时返回 `false`，调用方据此丢弃脏槽
+///   并在切集请求仍有效时回退普通开流。
+Future<bool> settlePreloadPlayerAtZero({
+  required Player player,
+  required bool Function() isCancelled,
+  Duration zeroTolerance = kDesktopWarmupZeroTolerance,
+  Duration timeout = kDesktopWarmupStepTimeout,
+}) async {
+  bool settledAtZero() =>
+      player.state.position <= zeroTolerance && !player.state.buffering;
+
+  if (isCancelled()) {
+    return false;
+  }
+  if (settledAtZero()) {
+    return true;
+  }
+  try {
+    await fastPause(player);
+  } catch (_) {
+    return false;
+  }
+  if (isCancelled()) {
+    return false;
+  }
+  try {
+    await fastSeek(player, Duration.zero);
+  } catch (_) {
+    return false;
+  }
+  if (isCancelled()) {
+    return false;
+  }
+  if (settledAtZero()) {
+    return true;
+  }
+
+  final Completer<bool> settled = Completer<bool>();
+  StreamSubscription<Duration>? posSub;
+  StreamSubscription<bool>? bufSub;
+  Timer? timer;
+
+  void finish(bool ok) {
+    if (settled.isCompleted) return;
+    timer?.cancel();
+    timer = null;
+    final StreamSubscription<Duration>? s1 = posSub;
+    final StreamSubscription<bool>? s2 = bufSub;
+    posSub = null;
+    bufSub = null;
+    if (s1 != null) unawaited(s1.cancel());
+    if (s2 != null) unawaited(s2.cancel());
+    settled.complete(ok);
+  }
+
+  void check() {
+    if (isCancelled()) {
+      finish(false);
+    } else if (settledAtZero()) {
+      finish(true);
+    }
+  }
+
+  try {
+    posSub = player.stream.position.listen((_) => check());
+    bufSub = player.stream.buffering.listen((_) => check());
+    timer = Timer(timeout, () => finish(false));
+    check();
+    await settled.future;
+  } finally {
+    finish(false);
+  }
+
+  return !isCancelled() && settledAtZero();
+}
+
 /// 桌面端（Windows / macOS / Linux）统一预加载就绪判据：
 /// 纹理已摆脱 1×1 占位（Linux 下 `media_kit_video` 直到 `Texture` 挂载才
 /// 更新 `rect`，可由 [requireTextureSize] 关闭该项）、新流已解出视频宽高
