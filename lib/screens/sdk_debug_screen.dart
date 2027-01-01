@@ -16,6 +16,7 @@ import '../theme/app_colors.dart';
 import '../widgets/duo_layout.dart';
 import '../widgets/page_header.dart';
 import '../widgets/page_layout.dart';
+import '../widgets/ui_scale_scope.dart';
 
 /// SDK 链路 POC 页：发现/搜索 → 分集 → 播放解析 → media_kit 试播。
 /// 面向开发调试，界面从简，日志驱动。
@@ -368,6 +369,7 @@ class _SdkDebugScreenState extends ConsumerState<SdkDebugScreen> {
                       children: <Widget>[
                         Expanded(
                           child: TextField(
+                            contextMenuBuilder: UiScaleScope.buildTextContextMenu,
                             controller: _queryController,
                             decoration: const InputDecoration(
                               isDense: true,
