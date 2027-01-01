@@ -387,6 +387,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   bool _preloadWarmed = false;
   bool _preloadReusedSlot = false;
   bool _preloadSilenceActive = false;
+  bool _preloadSilenceWarming = false;
+  int _preloadSilenceArmToken = 0;
+  Player? _preloadSilenceFailedPlayer;
+  bool _promoteAfterAudioWarmup = false;
+  bool _promoteGateAfterAudioWarmup = false;
 
   /// 桌面端 Ping-Pong 双槽复用池：存放上一集退下来的空闲播放器，下一集
   /// 预加载直接复用其 `VideoOutput` 与 D3D11 上下文，彻底消除单渲染线程阻塞。
@@ -5688,6 +5693,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 立即关闭隐藏预加载槽上的 `audio-stream-silence` 并重载暂停态 AO，避免整集
   /// 驻留、暂停、息屏或老板键隐藏期间长期向系统音频后端输出静音流。
   void _resetSilenceOnPreload() {
+    _preloadSilenceArmToken++;
+    _preloadSilenceWarming = false;
+    _preloadSilenceFailedPlayer = null;
     if (!_preloadSilenceActive) {
       return;
     }
@@ -5731,8 +5739,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   /// 仅在主播放器正常播放并进入片尾临近窗口时，才对预加载槽开启
-  /// `audio-stream-silence=yes` 维持热待命；回拖离开窗口或不再满足条件时
-  /// 立即复位关闭，避免持续占用系统音频会话。
+  /// `audio-stream-silence=yes` 并做一次静音短跑 + 回零预热，让音频输出管线
+  /// 真正保持热待命（仅设属性无法消除 WASAPI 解暂停时约 200ms 的出声延迟）；
+  /// 回拖离开窗口或不再满足条件时立即复位关闭，避免长期占用系统音频会话。
   void _maybeArmPreloadAudioSilence(Player player, Duration position) {
     if (_preRollIgnited || _handoffCommitting || _autoAdvanceTransition) {
       return;
@@ -5743,26 +5752,84 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       position: position,
     );
     if (!shouldArm) {
-      if (_preloadSilenceActive) {
+      _preloadSilenceFailedPlayer = null;
+      if (_preloadSilenceActive || _preloadSilenceWarming) {
         _resetSilenceOnPreload();
       }
       return;
     }
-    if (_preloadSilenceActive) {
-      return;
-    }
     final Player? preload = _preloadPlayer;
-    if (preload == null) {
+    if (preload == null ||
+        _preloadSilenceActive ||
+        _preloadSilenceWarming ||
+        identical(_preloadSilenceFailedPlayer, preload)) {
       return;
     }
     _preloadSilenceActive = true;
-    unawaited(
-      fastSetAudioStreamSilence(
-        preload,
-        true,
-        reloadAudio: true,
-      ).catchError((Object _) {}),
+    _preloadSilenceWarming = true;
+    final int token = ++_preloadSilenceArmToken;
+    unawaited(_warmPreloadAudioSilence(preload, token));
+  }
+
+  Future<void> _warmPreloadAudioSilence(Player preload, int token) async {
+    final DesktopWarmupOutcome outcome = await runDesktopPreloadWarmup(
+      player: preload,
+      isCancelled: () =>
+          !mounted ||
+          token != _preloadSilenceArmToken ||
+          !identical(preload, _preloadPlayer) ||
+          !_preloadSilenceActive ||
+          _preRollIgnited ||
+          _handoffCommitting,
+      keepAudioSilence: true,
     );
+    if (!mounted ||
+        token != _preloadSilenceArmToken ||
+        !identical(preload, _preloadPlayer)) {
+      return;
+    }
+    _preloadSilenceWarming = false;
+    final bool promotePending = _promoteAfterAudioWarmup;
+    final bool promoteGate = _promoteGateAfterAudioWarmup;
+    _promoteAfterAudioWarmup = false;
+    _promoteGateAfterAudioWarmup = false;
+    if (!_preloadSilenceActive) {
+      return;
+    }
+    switch (outcome) {
+      case DesktopWarmupOutcome.warmed:
+        _afterAudioWarmupReady(promotePending, promoteGate);
+      case DesktopWarmupOutcome.settledAtZero:
+        try {
+          await fastSetAudioStreamSilence(preload, true, reloadAudio: true);
+        } catch (_) {}
+        if (!mounted ||
+            token != _preloadSilenceArmToken ||
+            !identical(preload, _preloadPlayer)) {
+          return;
+        }
+        _afterAudioWarmupReady(promotePending, promoteGate);
+      case DesktopWarmupOutcome.needsFreshSlot:
+        _preloadSilenceActive = false;
+        _disposePreload(recycle: true);
+        _preloadSilenceFailedPlayer = preload;
+        if (promotePending) {
+          _playNext();
+        }
+      case DesktopWarmupOutcome.cancelled:
+        break;
+    }
+  }
+
+  void _afterAudioWarmupReady(bool promotePending, bool promoteGate) {
+    if (promotePending && _preloadReady) {
+      _promotePreload(gateFirstMotion: promoteGate);
+      return;
+    }
+    final Player? mainPlayer = _player;
+    if (mainPlayer != null) {
+      _maybeSchedulePreRoll(mainPlayer, mainPlayer.state.position);
+    }
   }
 
   /// 立即关闭主播放器上临时开启的 `audio-stream-silence`，释放 WASAPI。
@@ -6440,6 +6507,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _preloadSrState = preappliedSr;
       _preloadWarmed = warmed;
       _preloadReusedSlot = reusedSlot;
+      _preloadSilenceArmToken++;
+      _preloadSilenceWarming = false;
+      _preloadSilenceFailedPlayer = null;
       _preloadSilenceActive = silenceActive;
       _preloadProbe = probe;
       preappliedSr = null;
@@ -6523,6 +6593,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     final bool eligible =
         _preloadReady &&
         _autoAdvanceExpected &&
+        !_preloadSilenceWarming &&
         !_preRollIgnited &&
         !_handoffCommitting &&
         !_loading &&
@@ -6609,6 +6680,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   void _disposePreload({bool recycle = false}) {
     _cancelSeamlessHandoff(disposePreloadIfIgnited: false);
+    _promoteAfterAudioWarmup = false;
+    _promoteGateAfterAudioWarmup = false;
     _preloadGeneration++;
     final Player? player = _preloadPlayer;
     final VideoController? controller = _preloadController;
@@ -6631,6 +6704,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _preloadSrState = null;
     _preloadWarmed = false;
     _preloadReusedSlot = false;
+    _preloadSilenceArmToken++;
+    _preloadSilenceWarming = false;
+    _preloadSilenceFailedPlayer = null;
+    _promoteAfterAudioWarmup = false;
+    _promoteGateAfterAudioWarmup = false;
     _preloadSilenceActive = false;
     _preloadVideoKey = GlobalKey(debugLabel: 'player.video.preload');
     _preloadProbe = null;
@@ -6689,6 +6767,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (nextPlayer == null ||
         _preloadController == null ||
         _preloadEpisode == null) {
+      return;
+    }
+    if (_preloadSilenceWarming) {
+      _promoteAfterAudioWarmup = true;
+      _promoteGateAfterAudioWarmup =
+          _promoteGateAfterAudioWarmup || gateFirstMotion;
       return;
     }
     if (_handoffCommitting) {
@@ -6849,6 +6933,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _preloadSrState = null;
     _preloadWarmed = false;
     _preloadReusedSlot = false;
+    _preloadSilenceArmToken++;
+    _preloadSilenceWarming = false;
+    _preloadSilenceFailedPlayer = null;
+    _promoteAfterAudioWarmup = false;
+    _promoteGateAfterAudioWarmup = false;
     _preloadSilenceActive = false;
     _preloadVideoKey = GlobalKey(debugLabel: 'player.video.preload');
     // 已提升的这一集不再走暖片头开流，挂着的回环服务随提升关掉（issue #149）。

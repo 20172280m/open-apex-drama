@@ -2528,6 +2528,47 @@ void main() {
       });
     });
 
+    testWidgets('runDesktopPreloadWarmup 成功预热后保持静音待命并停在零点', (
+      WidgetTester tester,
+    ) async {
+      final FakePlatformPlayer fake = FakePlatformPlayer();
+      final Player player = Player(platformPlayer: fake);
+      await player.open(Media('https://example.com/ep2.mp4'), play: false);
+      final List<(String, String)> props = <(String, String)>[];
+      final List<List<String>> cmds = <List<String>>[];
+
+      final Future<DesktopWarmupOutcome> outcomeFuture =
+          runDesktopPreloadWarmup(
+            player: player,
+            isCancelled: () => false,
+            keepAudioSilence: true,
+            setProperty: (Player _, String key, String value) async {
+              props.add((key, value));
+            },
+            command: (Player _, List<String> args) async {
+              cmds.add(List<String>.of(args));
+            },
+          );
+
+      await tester.pump();
+      fake.tickPosition(const Duration(milliseconds: 150));
+      await tester.pump();
+      await tester.pump();
+
+      expect(await outcomeFuture, DesktopWarmupOutcome.warmed);
+      expect(fake.calls, contains('play'));
+      expect(fake.calls, contains('pause'));
+      expect(fake.calls, contains('seek:${Duration.zero}'));
+      expect(fake.state.position, Duration.zero);
+      expect(
+        props.where(((String, String) p) => p.$1 == 'audio-stream-silence').last,
+        ('audio-stream-silence', 'yes'),
+        reason: '片尾二次静音预热结束后继续保持热待命，切集才不会再出现音频空窗',
+      );
+      expect(cmds, contains(equals(<String>['ao-reload'])));
+      await player.dispose();
+    });
+
     testWidgets('runDesktopPreloadWarmup 两次回零仍超容差时返回 needsFreshSlot 且不抛异常', (
       WidgetTester tester,
     ) async {
