@@ -276,6 +276,37 @@ bool shouldWarmUpDesktopPreload({
   return !hasAudioTrack && !(hasContentKey && isDash);
 }
 
+/// 片尾最后 5 秒为已就绪预加载槽触发二次静音预热时的流类型判据：
+/// 复用 [shouldWarmUpDesktopPreload]，缺少流信息、带独立外挂音轨或加密 DASH
+/// 分片流一律回退静态 `audio-stream-silence` 待命，避免播放并 `fastSeek(0)`。
+bool shouldWarmUpPreloadAudioSilence({
+  required bool hasBundle,
+  required bool hasStream,
+  required bool hasAudioTrack,
+  required bool hasContentKey,
+  required bool isDash,
+  bool enabled = kEnableDesktopActiveWarmup,
+}) {
+  if (!hasBundle || !hasStream) {
+    return false;
+  }
+  return shouldWarmUpDesktopPreload(
+    hasAudioTrack: hasAudioTrack,
+    hasContentKey: hasContentKey,
+    isDash: isDash,
+    enabled: enabled,
+  );
+}
+
+/// 当前是否处于任一待提交的无缝交接状态（微抢跑、首帧门控，或等待片尾静音预热
+/// 完成后立即提升）。暂停/取消路径据此识别并取消待交接，避免误把已结束旧集重播
+/// 或在预热结束后仍提交切集。
+bool isSeamlessHandoffPending({
+  required bool preRollIgnited,
+  required bool handoffCommitting,
+  required bool promoteAfterAudioWarmup,
+}) => preRollIgnited || handoffCommitting || promoteAfterAudioWarmup;
+
 /// 桌面端是否应立即启动下一集预加载（含提前预加载与片尾兜底窗口）。
 ///
 /// 与 [shouldStartPreload] 互补：后者继续作为跨平台/单测的经典片尾窗口判据；
@@ -787,5 +818,60 @@ class HandoffGate {
     if (sub != null) {
       unawaited(sub.cancel());
     }
+  }
+}
+
+/// 按播放器实例串行跟踪桌面端预加载静音预热及其清理任务。
+///
+/// 即便预热已被 token 取消，只要其 `abortSilently()` 或串行静音复位尚未落完，
+/// [isBusy] 仍保持为 true；提升、预抢跑、回收进待机槽或销毁前必须先经
+/// [waitForIdle] 排空同一实例的旧任务，避免旧预热迟到调用 `pause`/`setVolume(0)`
+/// 打断并静音已接管的新主播放器。
+class PreloadAudioWarmupCoordinator {
+  final Map<Player, Future<void>> _inFlight =
+      Map<Player, Future<void>>.identity();
+
+  /// 该播放器实例当前是否仍有在途的静音预热或清理任务（含已取消但尚未退出者）。
+  bool isBusy(Player player) => _inFlight.containsKey(player);
+
+  /// 等待该播放器实例上全部在途及排队中的预热/清理任务彻底结束。
+  Future<void> waitForIdle(Player player) async {
+    while (true) {
+      final Future<void>? current = _inFlight[player];
+      if (current == null) {
+        return;
+      }
+      try {
+        await current;
+      } catch (_) {}
+    }
+  }
+
+  /// 在指定播放器实例的串行队列上执行一段预热或静音清理任务。
+  Future<T> run<T>(Player player, Future<T> Function() action) {
+    final Future<void>? previous = _inFlight[player];
+    final Completer<void> done = Completer<void>();
+    final Future<void> marker = done.future;
+    _inFlight[player] = marker;
+
+    Future<T> execute() async {
+      if (previous != null) {
+        try {
+          await previous;
+        } catch (_) {}
+      }
+      try {
+        return await action();
+      } finally {
+        if (identical(_inFlight[player], marker)) {
+          _inFlight.remove(player);
+        }
+        if (!done.isCompleted) {
+          done.complete();
+        }
+      }
+    }
+
+    return execute();
   }
 }

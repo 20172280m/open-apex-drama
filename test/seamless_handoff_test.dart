@@ -2828,7 +2828,256 @@ void main() {
         await newPlayer.dispose();
       });
     });
+
+    test('shouldWarmUpPreloadAudioSilence 屏蔽外挂音轨与加密 DASH，缺流信息时回退静态待命', () {
+      expect(
+        shouldWarmUpPreloadAudioSilence(
+          hasBundle: true,
+          hasStream: true,
+          hasAudioTrack: false,
+          hasContentKey: false,
+          isDash: false,
+        ),
+        isTrue,
+      );
+      expect(
+        shouldWarmUpPreloadAudioSilence(
+          hasBundle: true,
+          hasStream: true,
+          hasAudioTrack: false,
+          hasContentKey: true,
+          isDash: false,
+        ),
+        isTrue,
+        reason: '单文件加密 MP4 允许片尾二次静音预热',
+      );
+      expect(
+        shouldWarmUpPreloadAudioSilence(
+          hasBundle: true,
+          hasStream: true,
+          hasAudioTrack: true,
+          hasContentKey: false,
+          isDash: false,
+        ),
+        isFalse,
+        reason: '外挂音轨禁止片尾主动预热与 fastSeek(0)',
+      );
+      expect(
+        shouldWarmUpPreloadAudioSilence(
+          hasBundle: true,
+          hasStream: true,
+          hasAudioTrack: false,
+          hasContentKey: true,
+          isDash: true,
+        ),
+        isFalse,
+        reason: '加密 DASH 禁止片尾主动预热与 fastSeek(0)',
+      );
+      expect(
+        shouldWarmUpPreloadAudioSilence(
+          hasBundle: false,
+          hasStream: true,
+          hasAudioTrack: false,
+          hasContentKey: false,
+          isDash: false,
+        ),
+        isFalse,
+      );
+      expect(
+        shouldWarmUpPreloadAudioSilence(
+          hasBundle: true,
+          hasStream: false,
+          hasAudioTrack: false,
+          hasContentKey: false,
+          isDash: false,
+        ),
+        isFalse,
+      );
+    });
+
+    test('isSeamlessHandoffPending 识别等待预热完成的待提升交接，暂停取消后不误重播已结束旧集', () {
+      final bool pending = isSeamlessHandoffPending(
+        preRollIgnited: false,
+        handoffCommitting: false,
+        promoteAfterAudioWarmup: true,
+      );
+      expect(pending, isTrue);
+      expect(
+        shouldPauseWithoutToggleAfterHandoffCancel(
+          wasHandoffActive: pending,
+          mainPlaying: false,
+        ),
+        isTrue,
+        reason: '旧集播完等待预热期间按暂停应取消交接并保持暂停，不得调用 playOrPause 重播旧集',
+      );
+      expect(
+        isSeamlessHandoffPending(
+          preRollIgnited: false,
+          handoffCommitting: false,
+          promoteAfterAudioWarmup: false,
+        ),
+        isFalse,
+      );
+    });
+
+    testWidgets('PreloadAudioWarmupCoordinator 暂停后立即切集再释放旧预热，新集持续播放且音量正常', (
+      WidgetTester tester,
+    ) async {
+      final PreloadAudioWarmupCoordinator coordinator =
+          PreloadAudioWarmupCoordinator();
+      final Completer<void> abortPauseEntered = Completer<void>();
+      final Completer<void> abortPauseRelease = Completer<void>();
+      final _GatedPauseFakePlatformPlayer fake = _GatedPauseFakePlatformPlayer(
+        onPause: () async {
+          if (!abortPauseEntered.isCompleted) {
+            abortPauseEntered.complete();
+            await abortPauseRelease.future;
+          }
+        },
+      );
+      final Player preload = Player(platformPlayer: fake);
+      await preload.open(Media('https://example.com/ep2.mp4'), play: false);
+      int armToken = 1;
+      bool silenceActive = true;
+
+      // 1) 片尾启动静音预热。
+      final int runToken = armToken;
+      final Future<void> warmupTask = coordinator.run<void>(preload, () async {
+        await runDesktopPreloadWarmup(
+          player: preload,
+          isCancelled: () => runToken != armToken || !silenceActive,
+          keepAudioSilence: true,
+        );
+      });
+
+      await tester.pump();
+      expect(coordinator.isBusy(preload), isTrue);
+
+      // 2) 预热短跑中用户按暂停：token 失效触发取消，但旧预热仍在 abortSilently 的 pause 处挂起。
+      armToken++;
+      silenceActive = false;
+      fake.tickPosition(const Duration(milliseconds: 90));
+      await tester.pump();
+      await abortPauseEntered.future;
+      expect(
+        coordinator.isBusy(preload),
+        isTrue,
+        reason: '即使预热已被暂停取消，其清理任务落完前仍必须保持 busy',
+      );
+
+      // 3) 暂停后立即切到下一集：提升前必须等待同一实例的旧预热清理完全结束。
+      bool promotePending = true;
+      int promoteWaitToken = 1;
+      bool promoted = false;
+      final Future<void> promoteFuture = () async {
+        final int myToken = promoteWaitToken;
+        await coordinator.waitForIdle(preload);
+        if (!promotePending || myToken != promoteWaitToken) {
+          return;
+        }
+        if (preload.state.position > kDesktopWarmupZeroTolerance) {
+          await fastPause(preload);
+          await fastSeek(preload, Duration.zero);
+        }
+        promotePending = false;
+        await fastSetVolume(preload, 85);
+        await fastPlay(preload);
+        promoted = true;
+      }();
+
+      await tester.pump();
+      expect(
+        promoted,
+        isFalse,
+        reason: '旧预热尚未退出前不得提前移交播放器',
+      );
+      expect(fake.calls, isNot(contains('volume:85.0')));
+
+      // 4) 释放旧预热清理：旧预热先完成静音与暂停，随后新集从零点以正常音量起播。
+      abortPauseRelease.complete();
+      await warmupTask;
+      await promoteFuture;
+      await tester.pump();
+
+      expect(promoted, isTrue);
+      expect(coordinator.isBusy(preload), isFalse);
+      expect(fake.state.playing, isTrue, reason: '新集应持续播放，不被旧预热迟到暂停');
+      expect(fake.state.volume, 85.0, reason: '新集音量应保持 85，不被旧预热迟到清零');
+      expect(fake.state.position, Duration.zero, reason: '被取消预热停在非零位时交接前应回零');
+      final int lastZeroVol = fake.calls.lastIndexOf('volume:0.0');
+      final int newVol = fake.calls.indexOf('volume:85.0');
+      final int finalPlay = fake.calls.lastIndexOf('play');
+      final int lastPause = fake.calls.lastIndexOf('pause');
+      expect(lastZeroVol, lessThan(newVol));
+      expect(lastPause, lessThan(finalPlay));
+
+      // 5) 验证待提升被暂停取消后，预热结束不再提交切集，且回收前等待旧预热落完再 stop。
+      final Completer<void> recycleGate = Completer<void>();
+      final _GatedPauseFakePlatformPlayer fake2 = _GatedPauseFakePlatformPlayer(
+        onPause: () async {
+          if (!recycleGate.isCompleted) {
+            await recycleGate.future;
+          }
+        },
+      );
+      final Player preload2 = Player(platformPlayer: fake2);
+      await preload2.open(Media('https://example.com/ep3.mp4'), play: false);
+      int armToken2 = 1;
+      bool promoted2 = false;
+      bool pending2 = true;
+      int waitToken2 = 1;
+
+      final Future<void> warmup2 = coordinator.run<void>(preload2, () async {
+        await runDesktopPreloadWarmup(
+          player: preload2,
+          isCancelled: () => armToken2 != 1,
+          keepAudioSilence: true,
+        );
+      });
+      await tester.pump();
+
+      final Future<void> cancelledPromote = () async {
+        final int t = waitToken2;
+        await coordinator.waitForIdle(preload2);
+        if (!pending2 || t != waitToken2) {
+          return;
+        }
+        promoted2 = true;
+      }();
+
+      // 暂停取消待提升请求并触发回收：必须等旧预热退出后才执行 stop，且不提交切集。
+      pending2 = false;
+      waitToken2++;
+      armToken2++;
+      fake2.tickPosition(const Duration(milliseconds: 60));
+      await tester.pump();
+      bool stoppedAfterIdle = false;
+      final Future<void> recycleStop = () async {
+        await coordinator.waitForIdle(preload2);
+        await fastStop(preload2);
+        stoppedAfterIdle = true;
+      }();
+      await tester.pump();
+      expect(stoppedAfterIdle, isFalse, reason: '旧预热未落完前回收槽不得提前执行 fastStop');
+
+      recycleGate.complete();
+      await warmup2;
+      await cancelledPromote;
+      await recycleStop;
+      expect(promoted2, isFalse, reason: '暂停取消待提升后，预热结束不得再提交切集');
+      expect(stoppedAfterIdle, isTrue);
+      expect(fake2.calls.last, 'stop');
+
+      await preload.dispose();
+      await preload2.dispose();
+    });
   });
+}
+
+class _GatedPauseFakePlatformPlayer extends FakePlatformPlayer {
+  _GatedPauseFakePlatformPlayer({Future<void> Function()? onPause}) {
+    this.onPause = onPause;
+  }
 }
 
 class _ControllableSeekFakePlatformPlayer extends FakePlatformPlayer {
