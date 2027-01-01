@@ -467,7 +467,52 @@ class _DramaDetailScreenState extends ConsumerState<DramaDetailScreen> {
       required IconData icon,
       required double iconSize,
       Color? color,
+      bool framed = false,
     }) {
+      if (framed) {
+        // 返回键带 40pt 圆面，外层保留调用方热区（横栏 44pt / Duo 竖栏 48pt），
+        // 颜色取详情页自己的调色板（背景随海报取色）。
+        return Semantics(
+          container: true,
+          button: true,
+          child: Tooltip(
+            message: tooltip,
+            child: SizedBox.square(
+              dimension: size,
+              child: Stack(
+                alignment: Alignment.center,
+                children: <Widget>[
+                  Container(
+                    width: 40,
+                    height: 40,
+                    decoration: BoxDecoration(
+                      color: palette.surface,
+                      shape: BoxShape.circle,
+                      border: Border.all(color: palette.hairline, width: 0.8),
+                    ),
+                    child: Center(
+                      child: Icon(
+                        icon,
+                        size: iconSize,
+                        color: color ?? palette.icon,
+                      ),
+                    ),
+                  ),
+                  Positioned.fill(
+                    child: Material(
+                      type: MaterialType.transparency,
+                      child: InkWell(
+                        onTap: onPressed,
+                        borderRadius: BorderRadius.circular(size / 2),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      }
       return IconButton(
         tooltip: tooltip,
         onPressed: onPressed,
@@ -481,7 +526,8 @@ class _DramaDetailScreenState extends ConsumerState<DramaDetailScreen> {
         tooltip: '返回',
         onPressed: () => Navigator.of(context).maybePop(),
         icon: Icons.arrow_back_ios_new_rounded,
-        iconSize: 19,
+        iconSize: 18,
+        framed: true,
       ),
       // 图标随收藏状态切换（实心高亮 / 空心）。
       button(

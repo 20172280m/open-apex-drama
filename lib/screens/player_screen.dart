@@ -55,6 +55,7 @@ import '../widgets/cast_control_sheet.dart';
 import '../widgets/cast_device_sheet.dart';
 import '../widgets/danmaku_layer.dart';
 import '../widgets/danmaku_settings.dart';
+import '../widgets/app_icon_button.dart';
 import '../widgets/duo_layout.dart';
 import '../widgets/fullscreen_clock.dart';
 import '../widgets/player_action_rail.dart';
@@ -9217,16 +9218,15 @@ class _PlayerTopBar extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(4, 2, 6, 0),
       child: Row(
         children: <Widget>[
-          IconButton(
+          // 画面之上的返回键：40pt 轻雾面圆面，点击热区保持原 44×44。
+          AppIconButton(
+            icon: Icons.arrow_back_ios_new_rounded,
             tooltip: '返回',
             onPressed: () => Navigator.of(context).maybePop(),
-            icon: const Icon(
-              Icons.arrow_back_ios_new_rounded,
-              size: 20,
-              color: Colors.white,
-            ),
-            padding: EdgeInsets.zero,
-            constraints: const BoxConstraints.tightFor(width: 44, height: 44),
+            size: 40,
+            iconSize: 18,
+            immersive: true,
+            hitSize: 44,
           ),
           Expanded(
             child: Column(

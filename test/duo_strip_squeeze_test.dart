@@ -165,11 +165,16 @@ void main() {
   });
 
   group('返回键', () {
-    Future<void> pumpPage(WidgetTester tester, {FoldableData? fold}) =>
+    Future<void> pumpPage(
+      WidgetTester tester, {
+      FoldableData? fold,
+      VoidCallback? onBack,
+    }) =>
         _pumpApp(
           tester,
           Scaffold(
             body: AdaptivePage(
+              onBack: onBack,
               child: Column(
                 children: const <Widget>[
                   PageHeader(title: '标题'),
@@ -183,11 +188,33 @@ void main() {
 
     _testIos('竖栏放得下时在竖栏里', (tester) async {
       _useWindow(tester, _outerLandscape);
-      await pumpPage(tester, fold: _closed(_outerLandscape, 250));
-      final Rect back = tester.getRect(find.byTooltip('返回'));
+      int backTaps = 0;
+      await pumpPage(
+        tester,
+        fold: _closed(_outerLandscape, 250),
+        onBack: () => backTaps++,
+      );
+      final Finder tip = find.byTooltip('返回');
+      final Rect back = tester.getRect(tip);
       expect(back.left, greaterThanOrEqualTo(_outerLandscape.width - _strip));
       expect(back.top, greaterThanOrEqualTo(250));
-      expect(back.height, 48);
+      // 保留原 48pt 点击热区，内层绘制 44pt 圆面。
+      expect(back.size, const Size(48, 48));
+      final Finder disc = find.descendant(
+        of: tip,
+        matching: find.byWidgetPredicate(
+          (Widget w) =>
+              w is Container &&
+              w.decoration is BoxDecoration &&
+              (w.decoration as BoxDecoration).shape == BoxShape.circle,
+        ),
+      );
+      expect(disc, findsOneWidget, reason: '返回键带圆框');
+      expect(tester.getSize(disc), const Size(44, 44));
+      // 44pt 圆面外、48pt 热区边缘仍能触发返回。
+      await tester.tapAt(back.center + const Offset(0, 23));
+      await tester.pump();
+      expect(backTaps, 1);
     });
 
     _testIos('键盘把竖栏压到放不下时回到标题栏，仍然只有一个且可点', (tester) async {
