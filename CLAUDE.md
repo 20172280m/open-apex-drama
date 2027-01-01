@@ -9,10 +9,11 @@ iOS 包未签名（自签安装），已由维护者在 Mac 模拟器验证播�
 数据来自非官方 SDK `openhongguo`（git 依赖指向自维护 fork，`ref` 锁 commit），匿名设备、免登录。
 本文件记录开发期命令、项目结构、架构与踩坑；其他规则的查阅时机：
 
-- 协作门禁与通用红线：`AGENTS.md`（贡献者细则见 `CONTRIBUTING.md`）。
-- 构建环境、打包脚本、签名配置：`docs/build.md`。
-- **发版与发布契约（`docs/release.md`）**：仅在执行发版 / 预发布转正，或修改 `updates.json`、
-  Release 资产命名、`release.yml`、应用内更新清单与命名契约时阅读，日常开发不必加载。
+- 协作门禁与通用红线（**动手前必读**）：`AGENTS.md`（贡献者细则见 `CONTRIBUTING.md`）。
+- 构建环境、打包脚本、本地签名配置模板：`docs/build.md`。
+- 发版与发布契约（`docs/release.md`，**仅以下场景阅读**，日常开发不必加载）：执行发版或预发布转正，
+  或修改版本号规则与发布脚本（`tool/bump_version.ps1`、`promote_release.ps1`、`build_release_notes.py`）、
+  `updates.json`、Release 资产命名、`release.yml` / `contributors.yml`，以及应用内更新的资产命名或完整性契约。
 
 ## 常用命令
 
@@ -40,7 +41,7 @@ CI（`.github/workflows/ci.yml`）用 Flutter 3.47.9 跑 `flutter analyze` + `fl
 - 单次改动（`git diff --stat` 的新增 + 删除行数合计）**超过 400 行必须提 PR**，禁止直接推 `master`；
   CI 全绿后合并。
 - **合并方式用 merge commit，不用 squash**（初期保留分支历史），即 `gh pr merge <n> --merge --delete-branch`。
-- **大功能必须新开单一分支**（`feat/` / `fix/` / `refactor/` 前缀）完成，再合并回来；合并后先把本地
+- **大功能必须新开单一分支**（分支前缀规范见 `CONTRIBUTING.md`）完成，再合并回来；合并后先把本地
   `master` 对齐 `origin/master`，再开下一个分支。
 
 ## 架构
@@ -223,7 +224,8 @@ Android / Windows / macOS 默认展示入口（`player_screen` 顶栏 cast 按�
 - **中转镜像只传字节，不被信任**：不要绕过 `IntegrityGate`（`services/update_integrity.dart`）——
   `downloadUrl` 与清单 `downloads` 覆盖值都须过本仓 Release 路径白名单；SHA-256 按 API `digest`
   验，无 `digest` 时要求两家独立来源字节一致才改名落盘（`update_download_race.dart`）。
-- 交给系统打开 / 执行前，文件名必须是本平台的约定命名；`launchUrl` 只收 http/https。
+- 交给系统打开 / 执行前，文件名必须是本平台的约定命名；网页跳转只放行 http/https
+  （`external_link.dart`），iOS 侧载直装仅允许代码内按约定拼装的 `sidestore://` / `altstore://` scheme。
 - 仓库标识硬编码在 `app_state/project_info.dart` 与 `update_service` 中，改仓库需两处同步。
 
 ## 测试

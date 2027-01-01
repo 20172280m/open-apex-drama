@@ -2,7 +2,8 @@
 
 感谢愿意为 ApexDrama 出力！本文件是贡献规范的唯一详细来源：开发环境、本地运行、
 分支与提交规范、PR 要求与代码约定都以这里为准。README 首页只保留摘要并链接到本文件，
-请不要在两处重复维护细则。完整的构建、签名、打包与版本规则见 [docs/build.md](docs/build.md)。
+请不要在两处重复维护细则。本地构建、签名与打包见 [docs/build.md](docs/build.md)；
+版本号规则与发版流程见 [docs/release.md](docs/release.md)。
 
 ## 快速开始
 
