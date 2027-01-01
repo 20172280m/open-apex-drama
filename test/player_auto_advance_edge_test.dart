@@ -266,13 +266,119 @@ void main() {
       reason: '同集接回本地后应重新预取下一集',
     );
 
-    // 接回后本地流再次报错（如原签名 URL 在投屏期间已过期）：应立即触发恢复切备用地址。
+    // 接回后本地流再次报错（即便报错前位置意外丢失归零）：应立即触发恢复切备用地址并回到 45s。
+    player.tickPosition(Duration.zero);
     harness.emitPlayerError('403 forbidden after cast resume');
     await harness.settle(tester);
     expect(
       player.calls,
       contains('open:https://cdn.example.com/ep1-backup.mp4'),
       reason: '同集接回后恢复的一次性错误监听应触发备用地址恢复',
+    );
+    expect(
+      player.state.position,
+      const Duration(seconds: 45),
+      reason: '非用户主动 seek 导致的错误归零仍应从 45s 接回点恢复',
+    );
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  testWidgets('投屏 45 秒同集接回后用户主动定位到 1 秒或零点再出错，均从用户所选位置恢复', (
+    WidgetTester tester,
+  ) async {
+    Future<void> verifyAfterCastSeek({
+      required double fraction,
+      required Duration expectedMin,
+      required Duration expectedMax,
+    }) async {
+      harness.reset();
+      final _BackupStreamRepository repo = _BackupStreamRepository();
+      final _FakeCastTransport transport = _FakeCastTransport()
+        ..current = const Duration(seconds: 45);
+      final DlnaDevice tv = DlnaDevice(
+        name: '客厅电视',
+        location: Uri.parse('http://192.168.1.9:8080/desc.xml'),
+        avTransportUrl: Uri.parse('http://192.168.1.9:8080/av'),
+      );
+      await harness.pump(
+        tester,
+        playback: repo,
+        castDevicePicker: (_) async => tv,
+        castControllerFactory: () => CastController(
+          proxy: _StubCastProxy(),
+          transportFactory: (_) => transport,
+          pollInterval: const Duration(minutes: 5),
+        ),
+      );
+      final FakePlatformPlayer player = harness.player;
+      await player.play();
+      await tester.pump();
+      await harness.settle(tester);
+
+      final TestGesture mouse = await tester.createGesture(
+        kind: PointerDeviceKind.mouse,
+      );
+      await mouse.addPointer(location: const Offset(600, 320));
+      try {
+        await mouse.moveTo(const Offset(610, 320));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byTooltip('投屏').first);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('结束投屏'));
+        await harness.settle(tester);
+        expect(player.state.position, const Duration(seconds: 45));
+
+        // 唤出进度条并主动点击目标位置（1 秒或零点）。
+        await mouse.moveTo(const Offset(620, 320));
+        await tester.pumpAndSettle();
+        final Finder bar = find.byKey(const Key('player-progress-bar'));
+        expect(bar, findsOneWidget);
+        final Rect rect = tester.getRect(bar);
+        await tester.tapAt(
+          Offset(rect.left + rect.width * fraction, rect.center.dy),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        // 同步模拟播放器回报新的实际进度（包括显式归零）。
+        player.tickPosition(player.state.position);
+        await tester.pump();
+
+        final int backupIndexBefore = player.calls.length;
+        harness.emitPlayerError('stream error after user seek');
+        await harness.settle(tester);
+
+        final List<String> afterError = player.calls.sublist(backupIndexBefore);
+        expect(
+          afterError,
+          contains('open:https://cdn.example.com/ep1-backup.mp4'),
+        );
+        expect(
+          player.state.position.inMilliseconds,
+          inInclusiveRange(
+            expectedMin.inMilliseconds,
+            expectedMax.inMilliseconds,
+          ),
+          reason:
+              '恢复位置应落在用户选择的 [$expectedMin, $expectedMax]，不应回退旧电视 45s（实际 ${player.state.position}）',
+        );
+      } finally {
+        await mouse.removePointer();
+        await tester.pumpWidget(const SizedBox());
+        await tester.pump();
+      }
+    }
+
+    // 场景 1：接回 45 秒后主动定位到约 1 秒（1 / 120）再出错，应从 ~1 秒恢复而非 45 秒。
+    await verifyAfterCastSeek(
+      fraction: 1 / 120,
+      expectedMin: const Duration(milliseconds: 200),
+      expectedMax: const Duration(seconds: 3),
+    );
+    // 场景 2：接回 45 秒后主动定位回零点再出错，应保留零点进度从开头恢复而非 45 秒。
+    await verifyAfterCastSeek(
+      fraction: 0.0,
+      expectedMin: Duration.zero,
+      expectedMax: Duration.zero,
     );
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 

@@ -217,25 +217,24 @@ extension _PlayerScreenCast on _PlayerScreenState {
         _cast != null ||
         _bootToken != bootToken ||
         _episode != episode;
+    if (last.position > Duration.zero) {
+      _lastKnownPosition = last.position;
+      _pendingSeekTarget = last.position;
+      _pendingSeekTargetAt = widget.environment.now();
+    }
     bool resumeSettled = false;
     if (restoreOpenErrorSub && !staleResume()) {
       // 投屏期间屏蔽了本地流错误监听，确认仍为同一播放器且已退出投屏后，
-      // 于本地 seek/play 前恢复一次性监听，避免同集接回后断连/过期失去恢复能力。
+      // 于本地 seek/play 前恢复一次性监听，避免同集接回后断连/过期失去恢复能力；
+      // 恢复进度统一经 `_cencResumePosition` 取当前集跟踪的有效进度，
+      // 既防错误导致 position 归零丢失接回点，又保留用户主动拖回零点或新位置。
       _attachOneShotOpenErrorSub(
         player: player,
         token: bootToken,
         bundle: _bundle,
         stream: _currentStream,
         logTag: '投屏接回流出错',
-        resolveResumeFrom: () {
-          if (!resumeSettled) {
-            return last.position > Duration.zero
-                ? last.position
-                : player.state.position;
-          }
-          final Duration pos = player.state.position;
-          return pos > Duration.zero ? pos : last.position;
-        },
+        resolveResumeFrom: () => _cencResumePosition(player),
         resolvePlayWhenReady: () => resumeSettled
             ? (player.state.playing ||
                   _playing ||
@@ -247,6 +246,12 @@ extension _PlayerScreenCast on _PlayerScreenState {
       await player.seek(last.position);
       if (staleResume()) {
         return;
+      }
+      if ((player.state.position - last.position).abs() <=
+              _PlayerScreenState._cencSeekTargetTolerance &&
+          _pendingSeekTarget == last.position) {
+        _pendingSeekTarget = null;
+        _pendingSeekTargetAt = null;
       }
     }
     if (_castLocalWasPlaying) {
