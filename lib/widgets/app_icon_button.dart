@@ -31,51 +31,55 @@ class AppIconButton extends StatelessWidget {
   final bool plain;
   final bool immersive;
 
-  /// immersive 模式下的最小点击热区边长（默认等于 [size]，仅放大热区不改视觉圆面）。
+  /// 最小点击热区边长（默认等于 [size]，仅放大方形热区、不改视觉圆面）。
   final double? hitSize;
 
   @override
   Widget build(BuildContext context) {
     final AppColors colors = context.colors;
-    if (immersive) {
-      final double extent = hitSize ?? size;
-      return Tooltip(
+    final double extent = hitSize ?? size;
+    // 视觉圆面在下、透明 Material + InkWell 铺满外层方形热区在上：
+    // 1) 圆面外四角和扩大后的 hitSize 槽位都能点中，不被 CircleBorder 裁剪；
+    // 2) 水波纹画在表面之上，不会被不透明圆面盖住；
+    // 3) immersive 下的 BackdropFilter 不被默认 Material 包裹，避免模糊失效。
+    return Semantics(
+      container: true,
+      button: true,
+      child: Tooltip(
         message: tooltip,
-        child: Material(
-          type: MaterialType.transparency,
-          child: InkWell(
-            onTap: onPressed,
-            borderRadius: BorderRadius.circular(extent / 2),
-            child: SizedBox.square(
-              dimension: extent,
-              child: Center(child: _buildImmersiveDisc()),
-            ),
+        child: SizedBox.square(
+          dimension: extent,
+          child: Stack(
+            alignment: Alignment.center,
+            children: <Widget>[
+              immersive ? _buildImmersiveDisc() : _buildSurfaceDisc(colors),
+              Positioned.fill(
+                child: Material(
+                  type: MaterialType.transparency,
+                  child: InkWell(
+                    onTap: onPressed,
+                    borderRadius: BorderRadius.circular(extent / 2),
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
-      );
-    }
-    return Tooltip(
-      message: tooltip,
-      child: Material(
+      ),
+    );
+  }
+
+  Widget _buildSurfaceDisc(AppColors colors) {
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
         color: plain ? Colors.transparent : colors.surface,
-        shape: CircleBorder(
-          side: BorderSide(
-            color: plain ? Colors.transparent : colors.hairline,
-            width: 0.8,
-          ),
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          onTap: onPressed,
-          customBorder: const CircleBorder(),
-          child: SizedBox(
-            width: size,
-            height: size,
-            child: Center(
-              child: Icon(icon, size: iconSize, color: colors.textPrimary),
-            ),
-          ),
-        ),
+        shape: BoxShape.circle,
+        border: plain ? null : Border.all(color: colors.hairline, width: 0.8),
+      ),
+      child: Center(
+        child: Icon(icon, size: iconSize, color: colors.textPrimary),
       ),
     );
   }

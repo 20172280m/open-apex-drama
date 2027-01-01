@@ -306,18 +306,14 @@ class AdaptivePage extends StatelessWidget {
               if (pose != null)
                 DuoStrip(
                   pose: pose,
-                  child: SizedBox.square(
-                    dimension: _backExtent,
-                    child: Center(
-                      child: AppIconButton(
-                        icon: Icons.arrow_back_ios_new_rounded,
-                        tooltip: '返回',
-                        onPressed:
-                            onBack ?? () => Navigator.of(context).maybePop(),
-                        size: 44,
-                        iconSize: 19,
-                      ),
-                    ),
+                  child: AppIconButton(
+                    icon: Icons.arrow_back_ios_new_rounded,
+                    tooltip: '返回',
+                    onPressed:
+                        onBack ?? () => Navigator.of(context).maybePop(),
+                    size: 44,
+                    iconSize: 19,
+                    hitSize: _backExtent,
                   ),
                 ),
             ],
