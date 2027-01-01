@@ -21,6 +21,7 @@ import 'app_state/privacy_prefs.dart';
 import 'app_state/profile.dart';
 import 'app_state/search_history.dart';
 import 'app_state/tv_prefs.dart';
+import 'app_state/ui_scale.dart';
 import 'app_state/update_channel_prefs.dart';
 import 'data/local/atomic_preferences_store.dart';
 import 'dev/perf_probe.dart';
@@ -84,6 +85,7 @@ Future<void> main() async {
     return;
   }
   await loadAppearance();
+  await loadUiScale();
   await loadProfile();
   await loadPlaybackPrefs();
   await loadBossKeyPrefs();
