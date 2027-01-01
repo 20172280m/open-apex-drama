@@ -307,6 +307,47 @@ bool isSeamlessHandoffPending({
   required bool promoteAfterAudioWarmup,
 }) => preRollIgnited || handoffCommitting || promoteAfterAudioWarmup;
 
+/// `_promotePreload` 的状态路由动作。
+enum PreloadPromoteAction {
+  /// 已有门控/微抢跑在途且本次为手动切集：取消门控、确保 `fastPlay` 后立即提交。
+  commitActiveHandoff,
+
+  /// 已有门控/微抢跑在途且本次为重复自动触发：忽略，继续等待现有门控。
+  ignoreDuplicateHandoff,
+
+  /// 预加载实例仍有在途静音预热/清理，或桌面端停在非零位/缓冲态：先串行排空/回零。
+  waitAndSettleAudio,
+
+  /// 预加载实例空闲且已停稳零点：直接下发音量与 `fastPlay` 启动提升。
+  startPromote,
+}
+
+/// 决定 `_promotePreload` 的下一步动作：
+/// 已进入 `_handoffCommitting` 或 `_preRollIgnited` 的播放器已起播，必须先于
+/// 桌面端缓冲/位置回零判据处理，避免起播缓冲期手动切集误触发暂停回零后再提交
+/// 导致新集停在暂停态。
+PreloadPromoteAction resolvePreloadPromoteAction({
+  required bool handoffCommitting,
+  required bool preRollIgnited,
+  required bool gateFirstMotion,
+  required bool audioWarmupBusy,
+  required bool isDesktop,
+  required Duration position,
+  required bool buffering,
+  Duration zeroTolerance = kDesktopWarmupZeroTolerance,
+}) {
+  if (handoffCommitting || preRollIgnited) {
+    return gateFirstMotion
+        ? PreloadPromoteAction.ignoreDuplicateHandoff
+        : PreloadPromoteAction.commitActiveHandoff;
+  }
+  if (audioWarmupBusy ||
+      (isDesktop && (position > zeroTolerance || buffering))) {
+    return PreloadPromoteAction.waitAndSettleAudio;
+  }
+  return PreloadPromoteAction.startPromote;
+}
+
 /// 桌面端是否应立即启动下一集预加载（含提前预加载与片尾兜底窗口）。
 ///
 /// 与 [shouldStartPreload] 互补：后者继续作为跨平台/单测的经典片尾窗口判据；

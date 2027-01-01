@@ -3266,6 +3266,137 @@ void main() {
       expect(await asyncFuture, isTrue);
       await asyncPlayer.dispose();
     });
+
+    testWidgets('已有首帧门控且缓冲中手动切集：直接确保 fastPlay 并提交，不再误入暂停回零把新集留在暂停态', (
+      WidgetTester tester,
+    ) async {
+      // 1) 路由判据：门控/微抢跑在途时即便处于缓冲或位置超容差，手动切集也走 commitActiveHandoff。
+      expect(
+        resolvePreloadPromoteAction(
+          handoffCommitting: true,
+          preRollIgnited: false,
+          gateFirstMotion: false,
+          audioWarmupBusy: false,
+          isDesktop: true,
+          position: Duration.zero,
+          buffering: true,
+        ),
+        PreloadPromoteAction.commitActiveHandoff,
+      );
+      expect(
+        resolvePreloadPromoteAction(
+          handoffCommitting: false,
+          preRollIgnited: true,
+          gateFirstMotion: false,
+          audioWarmupBusy: false,
+          isDesktop: true,
+          position: const Duration(milliseconds: 60),
+          buffering: true,
+        ),
+        PreloadPromoteAction.commitActiveHandoff,
+      );
+      expect(
+        resolvePreloadPromoteAction(
+          handoffCommitting: true,
+          preRollIgnited: false,
+          gateFirstMotion: true,
+          audioWarmupBusy: false,
+          isDesktop: true,
+          position: Duration.zero,
+          buffering: true,
+        ),
+        PreloadPromoteAction.ignoreDuplicateHandoff,
+      );
+      expect(
+        resolvePreloadPromoteAction(
+          handoffCommitting: false,
+          preRollIgnited: false,
+          gateFirstMotion: false,
+          audioWarmupBusy: false,
+          isDesktop: true,
+          position: const Duration(milliseconds: 120),
+          buffering: false,
+        ),
+        PreloadPromoteAction.waitAndSettleAudio,
+      );
+
+      // 2) 真实状态机顺序：EOF 自动提升起播并挂 HandoffGate -> 进入 buffering -> 手动切集立即提交。
+      final _BufferingOnSeekFakePlatformPlayer fake =
+          _BufferingOnSeekFakePlatformPlayer();
+      final Player nextPlayer = Player(platformPlayer: fake);
+      await nextPlayer.open(Media('https://example.com/ep2.mp4'), play: false);
+      bool handoffCommitting = false;
+      bool preRollIgnited = false;
+      HandoffGate? activeGate;
+      int commits = 0;
+
+      void promote({required bool gateFirstMotion}) {
+        final PreloadPromoteAction action = resolvePreloadPromoteAction(
+          handoffCommitting: handoffCommitting,
+          preRollIgnited: preRollIgnited,
+          gateFirstMotion: gateFirstMotion,
+          audioWarmupBusy: false,
+          isDesktop: true,
+          position: nextPlayer.state.position,
+          buffering: nextPlayer.state.buffering,
+        );
+        switch (action) {
+          case PreloadPromoteAction.ignoreDuplicateHandoff:
+            return;
+          case PreloadPromoteAction.commitActiveHandoff:
+            activeGate?.cancel();
+            activeGate = null;
+            unawaited(fastPlay(nextPlayer));
+            handoffCommitting = false;
+            preRollIgnited = false;
+            commits++;
+            return;
+          case PreloadPromoteAction.waitAndSettleAudio:
+            fail('已有首帧门控在途时手动切集不得回退进入暂停回零路径');
+          case PreloadPromoteAction.startPromote:
+            unawaited(fastSetVolume(nextPlayer, 80));
+            unawaited(fastPlay(nextPlayer));
+            if (!gateFirstMotion) {
+              commits++;
+              return;
+            }
+            handoffCommitting = true;
+            final HandoffGate gate = HandoffGate(timeout: kHandoffGateTimeout);
+            activeGate = gate;
+            gate.start(
+              player: nextPlayer,
+              onCommit: () {
+                if (!identical(activeGate, gate)) return;
+                activeGate = null;
+                handoffCommitting = false;
+                commits++;
+              },
+            );
+        }
+      }
+
+      // EOF 自动提升：起播并进入首帧门控。
+      promote(gateFirstMotion: true);
+      await tester.pump();
+      expect(handoffCommitting, isTrue);
+      expect(commits, 0);
+
+      // 尚未推进首帧即进入缓冲（模拟弱网缓冲抖动），此时用户点击手动下一集。
+      fake.state = fake.state.copyWith(buffering: true);
+      promote(gateFirstMotion: false);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 150));
+
+      expect(commits, 1, reason: '手动切集应立即提交且门控超时不得重复提交');
+      expect(fake.state.playing, isTrue, reason: '提交后新集必须处于播放态而非暂停态');
+      expect(fake.state.volume, 80.0);
+      expect(
+        fake.calls,
+        isNot(contains('pause')),
+        reason: '已有门控在途的播放器不应被误暂停回零',
+      );
+      await nextPlayer.dispose();
+    });
   });
 }
 

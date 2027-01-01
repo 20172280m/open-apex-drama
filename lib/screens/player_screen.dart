@@ -6888,29 +6888,37 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _preloadEpisode == null) {
       return;
     }
-    final bool needsAudioDrainOrRewind =
-        _preloadAudioWarmup.isBusy(nextPlayer) ||
-        (_isDesktopPlatform &&
-            (nextPlayer.state.position > kDesktopWarmupZeroTolerance ||
-                nextPlayer.state.buffering));
-    if (needsAudioDrainOrRewind) {
-      if (!_promoteAfterAudioWarmup) {
-        _promoteAfterAudioWarmup = true;
-        _promoteGateAfterAudioWarmup = gateFirstMotion;
-      } else if (!gateFirstMotion) {
-        _promoteGateAfterAudioWarmup = false;
-      }
-      final int waitToken = ++_promoteWaitToken;
-      unawaited(_promoteWhenAudioWarmupIdle(nextPlayer, waitToken));
-      return;
-    }
-    if (_handoffCommitting) {
-      if (!gateFirstMotion) {
+    final PreloadPromoteAction action = resolvePreloadPromoteAction(
+      handoffCommitting: _handoffCommitting,
+      preRollIgnited: _preRollIgnited,
+      gateFirstMotion: gateFirstMotion,
+      audioWarmupBusy: _preloadAudioWarmup.isBusy(nextPlayer),
+      isDesktop: _isDesktopPlatform,
+      position: nextPlayer.state.position,
+      buffering: nextPlayer.state.buffering,
+    );
+    switch (action) {
+      case PreloadPromoteAction.ignoreDuplicateHandoff:
+        return;
+      case PreloadPromoteAction.commitActiveHandoff:
         _handoffGate?.cancel();
         _handoffGate = null;
-        _commitPromotedPreload(fromPreRoll: _preRollIgnited);
-      }
-      return;
+        final bool wasPreRoll = _preRollIgnited;
+        unawaited(fastPlay(nextPlayer).catchError((Object _) {}));
+        _commitPromotedPreload(fromPreRoll: wasPreRoll);
+        return;
+      case PreloadPromoteAction.waitAndSettleAudio:
+        if (!_promoteAfterAudioWarmup) {
+          _promoteAfterAudioWarmup = true;
+          _promoteGateAfterAudioWarmup = gateFirstMotion;
+        } else if (!gateFirstMotion) {
+          _promoteGateAfterAudioWarmup = false;
+        }
+        final int waitToken = ++_promoteWaitToken;
+        unawaited(_promoteWhenAudioWarmupIdle(nextPlayer, waitToken));
+        return;
+      case PreloadPromoteAction.startPromote:
+        break;
     }
     _preRollScheduler.cancel();
     _handoffGate?.cancel();
