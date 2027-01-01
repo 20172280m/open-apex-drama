@@ -102,8 +102,8 @@ static auto TestResolve() {
 int main() {
   TestReset();
   auto p = TestResolve();
-  TestCheck(p.bounds.right-p.bounds.left == 1632 &&
-             p.bounds.bottom-p.bounds.top == 884 && p.bounds.left == 144 &&
+  TestCheck(p.bounds.right-p.bounds.left == 1344 &&
+             p.bounds.bottom-p.bounds.top == 728 && p.bounds.left == 288 &&
              !p.maximized, "first-launch-1080p");
   TestReset(3840, 2080);
   p = TestResolve();
@@ -111,8 +111,13 @@ int main() {
              p.bounds.bottom-p.bounds.top == 1200, "4k-default-cap");
   TestReset(3840, 2080, 192);
   p = TestResolve();
-  TestCheck(p.bounds.right-p.bounds.left == 3264 &&
-             p.bounds.bottom-p.bounds.top == 1768, "4k-200-percent-dpi");
+  TestCheck(p.bounds.right-p.bounds.left == 2688 &&
+             p.bounds.bottom-p.bounds.top == 1456, "4k-200-percent-dpi");
+  TestReset(1366, 728);
+  p = TestResolve();
+  TestCheck(p.bounds.right-p.bounds.left == 960 &&
+             p.bounds.bottom-p.bounds.top == 640 && p.bounds.left == 203 &&
+             p.bounds.top == 44, "laptop-1366-adaptive-floor");
   TestReset();
   TestStore({200, 100, 1200, 800}, true);
   p = TestResolve();
@@ -121,7 +126,7 @@ int main() {
   TestReset();
   TestStore({5000, 4000, 6000, 4700});
   p = TestResolve();
-  TestCheck(p.bounds.left == 144, "disconnected-monitor-fallback");
+  TestCheck(p.bounds.left == 288, "disconnected-monitor-fallback");
   TestReset();
   TestStore({1840, 100, 2840, 800});
   p = TestResolve();
@@ -130,7 +135,7 @@ int main() {
   TestReset();
   TestStore({1841, 100, 2841, 800});
   p = TestResolve();
-  TestCheck(p.bounds.left == 144, "79-pixel-overlap-fallback");
+  TestCheck(p.bounds.left == 288, "79-pixel-overlap-fallback");
   TestReset();
   TestStore({100, 100, 300, 300});
   p = TestResolve();
@@ -151,12 +156,12 @@ int main() {
   TestStore({100, 100, 1100, 800});
   test_values.erase(L"Height");
   p = TestResolve();
-  TestCheck(p.bounds.left == 144, "incomplete-storage-fallback");
+  TestCheck(p.bounds.left == 288, "incomplete-storage-fallback");
   TestReset();
   TestStore({100, 100, 1100, 800});
   test_values[L"Width"] = 32769;
   p = TestResolve();
-  TestCheck(p.bounds.left == 144, "corrupt-width-fallback");
+  TestCheck(p.bounds.left == 288, "corrupt-width-fallback");
   TestReset();
   TestStore({100, 100, 100, 800});
   TestCheck(!test_has_registry, "empty-bounds-not-written");

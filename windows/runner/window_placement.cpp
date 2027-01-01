@@ -17,9 +17,11 @@ constexpr const wchar_t kValueWidth[] = L"Width";
 constexpr const wchar_t kValueHeight[] = L"Height";
 constexpr const wchar_t kValueMaximized[] = L"Maximized";
 
-// 首次启动按工作区大小选择窗口尺寸，并限制最大值，避免宽屏内容过于分散。
-constexpr double kAdaptiveWorkAreaFraction = 0.85;
+// 首次启动按工作区大小选择窗口尺寸，并限制上下限，兼顾大屏不分散、小屏不贴边。
+constexpr double kAdaptiveWorkAreaFraction = 0.70;
 constexpr double kAdaptiveMarginLogical = 16.0;
+constexpr double kAdaptiveMinLogicalWidth = 960.0;
+constexpr double kAdaptiveMinLogicalHeight = 640.0;
 constexpr double kAdaptiveMaxLogicalWidth = 1920.0;
 constexpr double kAdaptiveMaxLogicalHeight = 1200.0;
 
@@ -152,16 +154,14 @@ RECT AdaptiveBounds(HMONITOR monitor,
   const double available_height =
       std::max(1.0, logical_work_height - 2.0 * kAdaptiveMarginLogical);
 
-  const double width_floor = std::min(
-      static_cast<double>(default_logical_width), available_width);
+  const double width_floor = std::min(kAdaptiveMinLogicalWidth, available_width);
   const double width_ceiling =
       std::min(kAdaptiveMaxLogicalWidth, available_width);
   const double target_width = std::clamp(
       logical_work_width * kAdaptiveWorkAreaFraction,
       std::min(width_floor, width_ceiling), width_ceiling);
 
-  const double height_floor = std::min(
-      static_cast<double>(default_logical_height), available_height);
+  const double height_floor = std::min(kAdaptiveMinLogicalHeight, available_height);
   const double height_ceiling =
       std::min(kAdaptiveMaxLogicalHeight, available_height);
   const double target_height = std::clamp(
