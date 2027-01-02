@@ -153,29 +153,10 @@ LIBGL_ALWAYS_SOFTWARE=1 ./apexduanju
 
 ## 版本号
 
-```
-pubspec.yaml: version: <major>.<minor>.<patch>+<buildNumber>
-buildNumber = major*100 + minor*10 + patch      # 1.4.0 -> 140
-```
-
-- patch 固定一位数（0–9），满 9 自动进位到 minor（`1.1.9 -> 1.2.0`）
-- 用脚本自增，不要手改（脚本拒绝两位 patch）：
-
-```bash
-powershell -ExecutionPolicy Bypass -File tool\bump_version.ps1          # patch+1
-powershell -ExecutionPolicy Bypass -File tool\bump_version.ps1 -Version 1.2.0
-```
-
-### 发版时 CI 以 tag 为准
-
-CI 发版从 `vx.y.z` tag 解析版本并回填 `pubspec.yaml`，本地 `pubspec.yaml` 里的版本号不会改变
-Release 版本。tag 必须匹配 `vx.y.z`（单数字 patch），推送后不要移动或重打 tag。
-
-### 分 ABI 打包的 versionCode 偏移
-
-`--split-per-abi` 会让实际 APK 的 versionCode 变成 `1000*ABI + 基础码`（如 arm64 为 `+2000`），
-这是正常偏移，不要为它改发通用 APK：通用包 versionCode 低于已装的分 ABI 包会被判定为降级装不上，
-而且打进全 ABI 的 libmpv 后体积大得多。
+本地打包脚本（如 `package_windows.ps1`）从 `pubspec.yaml` 解析 `<major>.<minor>.<patch>+<buildNumber>`
+的三位版本号（忽略 `+build`），`buildNumber = major*100 + minor*10 + patch`。
+版本自增脚本用法、单数字 patch 约束、CI 以 tag 为准与分 ABI versionCode 偏移规则统一见
+[release.md](release.md#版本号规则)，本节不再重复维护。
 
 ## Android 签名
 
@@ -211,21 +192,8 @@ Release 版本。tag 必须匹配 `vx.y.z`（单数字 patch），推送后不�
 
 ## 产物命名约定
 
-`update_service` 按文件名筛选 Release 资产（应用内检查更新），命名必须严格匹配下表：
-
-| 平台 | 文件名 | 应用内更新方式 |
-|---|---|---|
-| Android arm64 | `ApexDrama-v<版本>-arm64-v8a.apk` | 下载安装（按设备 ABI 选包） |
-| Android armv7 | `ApexDrama-v<版本>-armeabi-v7a.apk` | 下载安装 |
-| Windows 安装器 | `ApexDrama-<版本>-windows-x64-setup.exe` | 下载安装（应用内优先挑它） |
-| Windows 便携版 | `ApexDrama-<版本>-windows-x64.zip` | 手动解压运行（无 exe 时的回退候选） |
-| iOS（未签名） | `ApexDrama-<版本>_ios_unsigned.ipa` | 网页下载 / SideStore 拉起 |
-| macOS 通用包 | `ApexDrama-<版本>-macos-universal.zip` | 只给网页下载 |
-| Linux x64 桌面包 | `ApexDrama-<版本>-linux-x64.tar.gz` | 下载后 `data/update.sh` 原地替换 |
-
-命名前缀细节：Android APK 带 `v` 前缀；Windows、macOS、Linux 不带；iOS 用下划线 `_` 连接版本号
-且无 `v`。`release.yml` 每次发版固定上传**上面 7 个资产**，挑不到对应特征时应用会回退到 Release
-页面。手动发布时 7 个资产缺一不可（完整命令见根目录 `AGENTS.md`）。
+应用内更新按 Release 资产文件名筛选，命名不符会回退到 Release 页面。完整的 7 个资产命名表、
+前缀细节与各平台更新方式统一维护在 [release.md](release.md#产物命名约定)。
 
 ## macOS 分发
 
@@ -349,39 +317,13 @@ open build/macos/Build/Products/Release/apexduanju.app
 | `.github/workflows/release.yml` | 推送 `v*.*.*` tag | 5 个平台 job 并行构建，汇总 7 个资产发布到本仓 Release |
 | `.github/workflows/ios.yml` | 仅手动（`workflow_dispatch`） | `xcode-27` runner 出未签名 IPA 并校验 SDK ≥ 27.1，上传 artifact `ios-ipa`（不发 Release） |
 | `.github/workflows/sdk-ios-core.yml` | 仅手动 | 在 `macos-15` 用 Go 1.27.x + 指定版本 gomobile 重编 iOS `OpenhongguoCore.xcframework`（见下节） |
-| `.github/workflows/contributors.yml` | 推送 `v*.*.*` tag（可手动） | 刷新 README `<!-- contributors:start/end -->` 之间的头像块并提交到 `master`（勿手改该区） |
+| `.github/workflows/contributors.yml` | 推送 `v*.*.*` tag（可手动） | 刷新 README `<!-- contributors:start/end -->` 之间的头像块，强推 bot 分支并开 PR（勿手改该区；合并细则见 [release.md](release.md)） |
 
-### `release.yml` 流水线要点
+### `release.yml` 流水线
 
-1. 5 个构建 job 统一用 Flutter `3.47.9`，先从 tag 解析 `x.y.z`（不匹配 `vx.y.z` 直接失败），
-   按 `major*100+minor*10+patch` 回填 `pubspec.yaml` 的 version：
-   - `android`（`ubuntu-latest`）：先校验并还原 keystore Secrets → `flutter build apk --release --split-per-abi`。
-   - `windows`（`windows-latest`）：`choco install innosetup` → `tool/package_windows.ps1`。
-   - `macos`（`macos-15`）：Go 1.27.x → `./tool/build_macos_sdk.sh` 并检查 `.a` 存在 →
-     `SKIP_SDK=1 ./tool/package_macos.sh` → `verify_darwin_video_plugin.py`。
-   - `ios`（`xcode-27`）：`flutter build ios --release --no-codesign` → 校验 `DTSDKName >= 27.1` →
-     打 IPA → `verify_darwin_video_plugin.py`。
-   - `linux`（`ubuntu-24.04`）：apt 依赖 + Go 1.27.x → `flutter build linux --release` → 校验可执行文件
-     与 `libopenhongguo.so` → tar.gz 里顶层目录为 `bundle`。
-2. `publish` job 汇总 7 个资产，按 `updates.json` 分三种发布模式（缺条目**不会**报错）：
-   - `stable`：顶层有 `<ver>` 且 `notes` 非空 → 正式发布，正文取 `notes`，标 latest。
-   - `pre-manual`：`prerelease.<ver>.notes` 非空 → 预发布，正文原样用手写摘要，不自动追加
-     `What's Changed`（`prerelease` 子对象不会被应用内更新当成稳定版；**禁止**把预发布版本号
-     写进顶层，否则会被稳定通道抓到）。
-   - `pre-generated`：两者都没有 → 预发布，`--generate-notes` 自动生成 What's Changed，再用
-     `tool/build_release_notes.py` 插入预发布说明与下载徽标。
-   - 同名 Release 已存在（失败重跑）时走 `gh release edit` + `gh release upload --clobber`，幂等；
-     `pre-generated` 重跑不会把已转正版本打回预发布。
-3. `release.yml` 虽声明了 `workflow_dispatch`，但 `publish` 强制要求 ref 是 `vx.y.z` tag，
-   在分支上手动 Run workflow 必然失败。发版只认推 tag，且不要再手工 `gh release create` 重复发布。
-4. 预发布转正：先在 `updates.json` 顶层补好该版本非空 `notes`，再执行（不换包、不动 tag）：
-
-   ```bash
-   powershell -ExecutionPolicy Bypass -File tool\promote_release.ps1 -Version <ver>
-   ```
-
-5. `publish` 使用默认 `GITHUB_TOKEN`（workflow 已声明 `contents: write`），无需跨仓 PAT。
-   协作门禁、手动兜底发布命令与常见失败表见根目录 `AGENTS.md`。
+推送 `v*.*.*` tag 触发 5 个平台并行构建与 `publish` 汇总。版本号回填、三模式判定（`stable` /
+`pre-manual` / `pre-generated`）、7 个资产上传、预发布转正、常见失败与单 job 重跑方式全部维护在
+[release.md](release.md#自动发版github-actions)，本地打包注意事项见本文其余各节。
 
 ## SDK 说明
 
@@ -404,6 +346,8 @@ open build/macos/Build/Products/Release/apexduanju.app
 - 升级 SDK：在 fork 同步上游（或合入所需 PR）后，改 `pubspec.yaml` 中 `ref` 指向新 commit 并跑
   `flutter pub get`（同时更新 `pubspec.lock` 的 `resolved-ref`）。`ref` 必须写成带引号的字符串
   （纯数字 hash 不加引号会被 YAML 解析成数字，`pub get` 报 `ref must be a string`）。
+  上游 release 不及时但上游 `main` 已含所需修复时，由维护者在 fork 从源码重建原生库、升插件版本
+  并更新 `pubspec.yaml` 的 `ref`，不等上游 release（重建步骤见 fork 内 `bindings/flutter/windows/BUILD_DLL.md`）。
 
 ### iOS 原生核（xcframework）重编
 

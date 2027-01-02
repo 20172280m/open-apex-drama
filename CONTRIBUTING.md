@@ -2,7 +2,8 @@
 
 感谢愿意为 ApexDrama 出力！本文件是贡献规范的唯一详细来源：开发环境、本地运行、
 分支与提交规范、PR 要求与代码约定都以这里为准。README 首页只保留摘要并链接到本文件，
-请不要在两处重复维护细则。完整的构建、签名、打包与版本规则见 [docs/build.md](docs/build.md)。
+请不要在两处重复维护细则。本地构建、签名与打包见 [docs/build.md](docs/build.md)；
+版本号规则与发版流程见 [docs/release.md](docs/release.md)。
 
 ## 快速开始
 
@@ -124,7 +125,8 @@ SDK（`openhongguo`）是 git 依赖，指向维护者的 fork，`ref` 锁定 co
 ## 发版
 
 发版由维护者执行：推送 `v*.*.*` tag 后由 CI 自动构建各平台安装包并发布到本仓
-Release，贡献者无需关心。版本号规则见 [docs/build.md](docs/build.md)。
+Release，贡献者无需关心。发版流程与 `updates.json` 规则见 [docs/release.md](docs/release.md)，
+版本号与本地签名配置见 [docs/build.md](docs/build.md)。
 
 ## 协议
 
