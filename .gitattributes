@@ -7,3 +7,6 @@
 # Flutter 会在 pub get / build 时重写 macos/Flutter/GeneratedPluginRegistrant.swift，
 # 这条规则让重写后的文件与索引逐字节相同，不再产生假的 M。
 *.swift text eol=lf
+
+# Shell 脚本在 Windows 检出时也固定 LF，避免 bash 执行与换行断言失败。
+*.sh text eol=lf

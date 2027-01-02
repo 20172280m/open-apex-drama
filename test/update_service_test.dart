@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:apexduanju/app_state/update_channel_prefs.dart';
+import 'package:apexduanju/services/update_integrity.dart';
 import 'package:apexduanju/services/update_manifest.dart';
 import 'package:apexduanju/services/update_service.dart';
 import 'package:flutter/foundation.dart';
@@ -892,6 +893,227 @@ void main() {
         asset('ApexDrama-v1.6.1-arm64-v8a.apk'),
       ]);
       expect(url, 'https://example.com/ApexDrama-v1.6.1-arm64-v8a.apk');
+    });
+  });
+
+  group('Linux 架构资产筛选与回退', () {
+    Map<String, String> asset(String tag, String name, {String? digest}) =>
+        <String, String>{
+          'name': name,
+          'browser_download_url': gh(tag, name),
+          'digest': ?digest,
+        };
+
+    test('pickLinuxAssetUrlForTest：x64 挑 linux-x64 包，非 x64 直接回退 Release 页', () {
+      final List<dynamic> assets = <dynamic>[
+        asset('v1.5.1', 'ApexDrama-1.5.1-linux-x64.tar.gz'),
+      ];
+      expect(
+        UpdateService.pickLinuxAssetUrlForTest(assets, linuxArch: 'x64'),
+        gh('v1.5.1', 'ApexDrama-1.5.1-linux-x64.tar.gz'),
+      );
+      for (final String arch in <String>['arm64', 'armv7', 'riscv64']) {
+        expect(
+          UpdateService.pickLinuxAssetUrlForTest(assets, linuxArch: arch),
+          releasePage,
+          reason: arch,
+        );
+      }
+    });
+
+    test('稳定通道 /releases/latest：非 x64 Linux 回退 Release 页且不带 sha256', () async {
+      server.listen((HttpRequest request) {
+        final String body = jsonEncode(<String, dynamic>{
+          'tag_name': 'v1.5.1',
+          'body': 'linux stable',
+          'assets': <Map<String, String>>[
+            asset(
+              'v1.5.1',
+              'ApexDrama-1.5.1-linux-x64.tar.gz',
+              digest: apkDigest,
+            ),
+          ],
+        });
+        request.response
+          ..statusCode = HttpStatus.ok
+          ..write(body);
+        request.response.close();
+      });
+
+      final UpdateInfo? x64Info = await UpdateService.check(
+        '1.5.0',
+        useCache: false,
+        apiUrl: '$base/latest',
+        manifestUrls: <String>['$base/updates.json'],
+        targetOverride: UpdateTarget.linux,
+        linuxArchOverride: 'x64',
+      );
+      expect(
+        x64Info?.downloadUrl,
+        gh('v1.5.1', 'ApexDrama-1.5.1-linux-x64.tar.gz'),
+      );
+      expect(x64Info?.sha256, apkDigest.substring(7));
+
+      for (final String arch in <String>['arm64', 'armv7', 'riscv64']) {
+        final UpdateInfo? nonX64 = await UpdateService.check(
+          '1.5.0',
+          useCache: false,
+          apiUrl: '$base/latest',
+          manifestUrls: <String>['$base/updates.json'],
+          targetOverride: UpdateTarget.linux,
+          linuxArchOverride: arch,
+        );
+        expect(nonX64?.version, '1.5.1', reason: arch);
+        expect(nonX64?.downloadUrl, releasePage, reason: arch);
+        expect(nonX64?.sha256, isNull, reason: arch);
+        expect(
+          UpdateIntegrity.allowedDownloadUrl(
+            nonX64!.downloadUrl,
+            owner: 'Sxuan-Coder',
+            repo: 'open-apex-drama',
+            version: '1.5.1',
+          ),
+          releasePage,
+          reason: arch,
+        );
+        expect(
+          UpdateIntegrity.isReleaseAsset(nonX64.downloadUrl),
+          isFalse,
+          reason: arch,
+        );
+      }
+    });
+
+    test('预发布通道 /releases：非 x64 Linux 回退该版本 tag Release 页', () async {
+      server.listen((HttpRequest request) {
+        final String body = jsonEncode(<dynamic>[
+          <String, dynamic>{
+            'tag_name': 'v1.14.0',
+            'prerelease': true,
+            'body': 'linux pre',
+            'published_at': '2027-01-02T00:00:00Z',
+            'assets': <Map<String, String>>[
+              asset(
+                'v1.14.0',
+                'ApexDrama-1.14.0-linux-x64.tar.gz',
+                digest: apkDigest,
+              ),
+            ],
+          },
+        ]);
+        request.response
+          ..statusCode = HttpStatus.ok
+          ..headers.contentType = ContentType.json
+          ..write(body);
+        request.response.close();
+      });
+
+      final UpdateInfo? x64Info = await UpdateService.check(
+        '1.13.0',
+        useCache: false,
+        apiUrl: '$base/latest',
+        releasesUrl: '$base/releases',
+        manifestUrls: <String>['$base/updates.json'],
+        channel: UpdateChannel.prerelease,
+        targetOverride: UpdateTarget.linux,
+        linuxArchOverride: 'x64',
+      );
+      expect(
+        x64Info?.downloadUrl,
+        gh('v1.14.0', 'ApexDrama-1.14.0-linux-x64.tar.gz'),
+      );
+      expect(x64Info?.sha256, apkDigest.substring(7));
+
+      final UpdateInfo? arm64Info = await UpdateService.check(
+        '1.13.0',
+        useCache: false,
+        apiUrl: '$base/latest',
+        releasesUrl: '$base/releases',
+        manifestUrls: <String>['$base/updates.json'],
+        channel: UpdateChannel.prerelease,
+        targetOverride: UpdateTarget.linux,
+        linuxArchOverride: 'arm64',
+      );
+      const String tagPage =
+          'https://github.com/Sxuan-Coder/open-apex-drama/releases/tag/v1.14.0';
+      expect(arm64Info?.version, '1.14.0');
+      expect(arm64Info?.isPrerelease, isTrue);
+      expect(arm64Info?.downloadUrl, tagPage);
+      expect(arm64Info?.sha256, isNull);
+      expect(
+        UpdateIntegrity.allowedDownloadUrl(
+          arm64Info!.downloadUrl,
+          owner: 'Sxuan-Coder',
+          repo: 'open-apex-drama',
+          version: '1.14.0',
+        ),
+        tagPage,
+      );
+      expect(UpdateIntegrity.isReleaseAsset(arm64Info.downloadUrl), isFalse);
+    });
+
+    test('updates.json 兜底（含显式 downloads.linux-x64）：非 x64 Linux 忽略覆盖并回退 Release 页', () async {
+      final String x64Url = gh('v1.5.1', 'ApexDrama-1.5.1-linux-x64.tar.gz');
+      server.listen((HttpRequest request) {
+        if (request.uri.path == '/latest') {
+          request.response.statusCode = HttpStatus.forbidden;
+          request.response.close();
+          return;
+        }
+        final String body = jsonEncode(<String, dynamic>{
+          '1.5.1': <String, dynamic>{
+            'date': '2026-11-19',
+            'notes': 'manifest with linux-x64 override',
+            'downloads': <String, String>{'linux-x64': x64Url},
+          },
+        });
+        request.response
+          ..statusCode = HttpStatus.ok
+          ..headers.contentType = ContentType.json
+          ..write(body);
+        request.response.close();
+      });
+
+      final UpdateInfo? x64Info = await UpdateService.check(
+        '1.5.0',
+        useCache: false,
+        apiUrl: '$base/latest',
+        manifestUrls: <String>['$base/updates.json'],
+        targetOverride: UpdateTarget.linux,
+        linuxArchOverride: 'x64',
+      );
+      expect(x64Info?.downloadUrl, x64Url);
+
+      const String tagPage =
+          'https://github.com/Sxuan-Coder/open-apex-drama/releases/tag/v1.5.1';
+      for (final String arch in <String>['arm64', 'armv7', 'riscv64']) {
+        final UpdateInfo? nonX64 = await UpdateService.check(
+          '1.5.0',
+          useCache: false,
+          apiUrl: '$base/latest',
+          manifestUrls: <String>['$base/updates.json'],
+          targetOverride: UpdateTarget.linux,
+          linuxArchOverride: arch,
+        );
+        expect(nonX64?.version, '1.5.1', reason: arch);
+        expect(nonX64?.downloadUrl, tagPage, reason: arch);
+        expect(nonX64?.sha256, isNull, reason: arch);
+        expect(
+          UpdateIntegrity.allowedDownloadUrl(
+            nonX64!.downloadUrl,
+            owner: 'Sxuan-Coder',
+            repo: 'open-apex-drama',
+            version: '1.5.1',
+          ),
+          tagPage,
+          reason: arch,
+        );
+        expect(
+          UpdateIntegrity.isReleaseAsset(nonX64.downloadUrl),
+          isFalse,
+          reason: arch,
+        );
+      }
     });
   });
 }

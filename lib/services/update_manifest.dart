@@ -1,3 +1,6 @@
+import 'dart:ffi' show Abi;
+import 'dart:io' show Platform;
+
 /// `updates.json` 国内兜底清单。
 ///
 /// GitHub API 在国内可能不可达或触发限流，此时改读仓库里的
@@ -22,8 +25,46 @@
 class UpdateManifest {
   const UpdateManifest._();
 
+  /// 当前 CI 发布的 Linux 架构标识；其余 Linux 架构无预编包，须回退 Release 页。
+  static const String linuxX64Arch = 'x64';
+
   /// 版本号只接受数字与点，避免把描述性 key 当成版本。
   static final RegExp _versionPattern = RegExp(r'^\d+(?:\.\d+)*$');
+
+  /// 当前进程的 Linux CPU 架构标识。
+  ///
+  /// 使用 `dart:ffi` 的 [Abi.current] 区分 x64 与非 x64（arm64 / armv7 /
+  /// riscv64 / ia32 等）；非 Linux 宿主返回 null（仅测试通过 `targetOverride`
+  /// 模拟 Linux 时会出现，由调用方按 x64 默认行为处理）。
+  static String? currentLinuxArchToken({Abi? abi}) {
+    final Abi current = abi ?? Abi.current();
+    return switch (current) {
+      Abi.linuxX64 => linuxX64Arch,
+      Abi.linuxArm64 => 'arm64',
+      Abi.linuxArm => 'armv7',
+      Abi.linuxIA32 => 'ia32',
+      Abi.linuxRiscv64 => 'riscv64',
+      Abi.linuxRiscv32 => 'riscv32',
+      _ => Platform.isLinux ? current.toString() : null,
+    };
+  }
+
+  /// 当前 Linux 架构是否有对应的官方预编压缩包。
+  static bool isSupportedLinuxArch(String linuxArch) =>
+      linuxArch == linuxX64Arch;
+
+  /// Release 页面地址：提供 [version] 时指向对应版本页，否则指向 latest 页。
+  static String releasePageUrl({
+    required String owner,
+    required String repo,
+    String? version,
+  }) {
+    final String? trimmed = version?.trim();
+    if (trimmed != null && trimmed.isNotEmpty) {
+      return 'https://github.com/$owner/$repo/releases/tag/v$trimmed';
+    }
+    return 'https://github.com/$owner/$repo/releases/latest';
+  }
 
   /// 清单候选地址：xget 优先（国内直连最快），jsDelivr 双节点兜底，
   /// 最后才是 GitHub raw 官方地址。
@@ -75,20 +116,46 @@ class UpdateManifest {
   /// 不带 `v`（`ApexDrama-1.5.1-macos-universal.zip`），Linux 也是
   /// （`ApexDrama-1.5.1-linux-x64.tar.gz`），iOS 是下划线连版本号的
   /// 未签名 IPA（`ApexDrama-1.5.1_ios_unsigned.ipa`），与 release.yml 的
-  /// 产物命名一致。Android 的架构由 [androidAbi] 给出，默认 arm64。
+  /// 产物命名一致。Android 的架构由 [androidAbi] 给出，默认 arm64；
+  /// Linux 仅 x64 提供预编包，非 x64（如 arm64 / armv7 / riscv64）直接
+  /// 回退到该版本的 Release 页面，避免误拉 x64 包。
   static String assetUrl({
     required String owner,
     required String repo,
     required String version,
     required UpdateTarget target,
     String androidAbi = 'arm64-v8a',
+    String linuxArch = linuxX64Arch,
   }) {
-    final String file = assetName(
+    final String? file = assetNameOrNull(
       version: version,
       target: target,
       androidAbi: androidAbi,
+      linuxArch: linuxArch,
     );
+    if (file == null) {
+      return releasePageUrl(owner: owner, repo: repo, version: version);
+    }
     return 'https://github.com/$owner/$repo/releases/download/v$version/$file';
+  }
+
+  /// 当前平台是否存在可直连下载的约定资产文件名；非 x64 Linux 无预编包，
+  /// 返回 null，由调用方引导打开 Release 页。
+  static String? assetNameOrNull({
+    required String version,
+    required UpdateTarget target,
+    String androidAbi = 'arm64-v8a',
+    String linuxArch = linuxX64Arch,
+  }) {
+    if (target == UpdateTarget.linux && !isSupportedLinuxArch(linuxArch)) {
+      return null;
+    }
+    return assetName(
+      version: version,
+      target: target,
+      androidAbi: androidAbi,
+      linuxArch: linuxArch,
+    );
   }
 
   /// 资产文件名（不含路径）。命名规则只在这里写一份：下载地址、Release
@@ -97,11 +164,12 @@ class UpdateManifest {
     required String version,
     required UpdateTarget target,
     String androidAbi = 'arm64-v8a',
+    String linuxArch = linuxX64Arch,
   }) {
     return switch (target) {
       UpdateTarget.windows => 'ApexDrama-$version-windows-x64-setup.exe',
       UpdateTarget.macos => 'ApexDrama-$version-macos-universal.zip',
-      UpdateTarget.linux => 'ApexDrama-$version-linux-x64.tar.gz',
+      UpdateTarget.linux => 'ApexDrama-$version-linux-$linuxArch.tar.gz',
       UpdateTarget.ios => 'ApexDrama-${version}_ios_unsigned.ipa',
       UpdateTarget.android => 'ApexDrama-v$version-$androidAbi.apk',
     };
@@ -162,8 +230,16 @@ class UpdateManifestEntry {
   /// `macos-universal` / `linux-x64`。
   final Map<String, String> downloads;
 
-  /// 当前平台的显式下载地址；没有配置时返回 null，由调用方按命名规则拼接。
-  String? downloadFor({required UpdateTarget target}) {
+  /// 当前平台的显式下载地址；没有配置或当前架构不支持（如非 x64 Linux
+  /// 不能复用 `linux-x64` 条目）时返回 null，由调用方按命名规则拼接或回退。
+  String? downloadFor({
+    required UpdateTarget target,
+    String linuxArch = UpdateManifest.linuxX64Arch,
+  }) {
+    if (target == UpdateTarget.linux &&
+        !UpdateManifest.isSupportedLinuxArch(linuxArch)) {
+      return null;
+    }
     return downloads[target.manifestKey];
   }
 }

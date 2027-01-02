@@ -7,6 +7,8 @@ import 'package:url_launcher/url_launcher.dart';
 import '../widgets/simple_markdown.dart';
 import '../app_state/update_channel_prefs.dart';
 import 'update_in_app.dart';
+import 'update_integrity.dart';
+import 'update_manifest.dart';
 import 'update_notes.dart';
 import 'update_service.dart';
 
@@ -71,7 +73,10 @@ class UpdatePrompt {
     // iOS 同理不给「直连下载」（应用内下载完也装不上）：包是未签名 IPA，
     // 只能用 AltStore / SideStore 等工具侧载。检测到工具已安装时改递
     // 直装 scheme，由工具自己下载、签名、安装；没装则只给网页下载。
-    final bool inAppDownload = !Platform.isMacOS && !Platform.isIOS;
+    // 非 x64 Linux 或下载地址已回退到 Release 页时同样不展示「直连下载」，
+    // 直接引导打开 Release 页。
+    final String webUrl = webDownloadUrl(update);
+    final bool inAppDownload = canOfferInAppDownload(downloadUrl: webUrl);
     final String? sideloadScheme = Platform.isIOS
         ? await _detectSideloadScheme()
         : null;
@@ -109,9 +114,11 @@ class UpdatePrompt {
           TextButton(
             onPressed: () {
               Navigator.of(dialogContext).pop();
-              UpdateInApp.openWeb(update!.downloadUrl);
+              UpdateInApp.openWeb(webUrl);
             },
-            child: const Text('网页下载'),
+            child: Text(
+              UpdateIntegrity.isReleaseAsset(webUrl) ? '网页下载' : '打开 Release 页',
+            ),
           ),
           if (inAppDownload)
             FilledButton(
@@ -141,6 +148,60 @@ class UpdatePrompt {
         ],
       ),
     );
+  }
+
+  /// 计算「网页下载 / 打开 Release 页」按钮打开的地址：非 x64 Linux 即使
+  /// 拿到资产直链也回退到 Release 页面，避免在浏览器里误下 x64 压缩包。
+  @visibleForTesting
+  static String webDownloadUrl(
+    UpdateInfo update, {
+    bool? isLinux,
+    String? linuxArch,
+  }) {
+    final bool linux = isLinux ?? Platform.isLinux;
+    if (linux) {
+      final String effectiveArch =
+          linuxArch ??
+          UpdateManifest.currentLinuxArchToken() ??
+          UpdateManifest.linuxX64Arch;
+      if (!UpdateManifest.isSupportedLinuxArch(effectiveArch)) {
+        return UpdateInApp.releasePageUrlFor(
+          update.downloadUrl,
+          version: update.version,
+        );
+      }
+    }
+    return update.downloadUrl;
+  }
+
+  /// 是否展示应用内「直连下载」按钮：
+  /// - macOS / iOS 不走应用内包替换；
+  /// - Linux 仅 x64 支持应用内 tar.gz 更新，非 x64 直接引导打开 Release 页；
+  /// - [downloadUrl] 已是 Release 页（非资产直链）时同样不展示。
+  @visibleForTesting
+  static bool canOfferInAppDownload({
+    required String downloadUrl,
+    bool? isMacos,
+    bool? isIos,
+    bool? isLinux,
+    String? linuxArch,
+  }) {
+    final bool macos = isMacos ?? Platform.isMacOS;
+    final bool ios = isIos ?? Platform.isIOS;
+    if (macos || ios) {
+      return false;
+    }
+    final bool linux = isLinux ?? Platform.isLinux;
+    if (linux) {
+      final String effectiveArch =
+          linuxArch ??
+          UpdateManifest.currentLinuxArchToken() ??
+          UpdateManifest.linuxX64Arch;
+      if (!UpdateManifest.isSupportedLinuxArch(effectiveArch)) {
+        return false;
+      }
+    }
+    return UpdateIntegrity.isReleaseAsset(downloadUrl);
   }
 
   /// 探测 iOS 上已安装的侧载工具（SideStore 优先，其次 AltStore）。
