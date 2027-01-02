@@ -48,6 +48,25 @@ void main() {
         latestPage,
       );
     });
+
+    test('normalizeDirPath 在 Linux 保留末尾字面反斜杠，仅去除末尾 /', () {
+      expect(
+        UpdateInApp.normalizeDirPathForTest('/opt/bundle\\', isWindows: false),
+        '/opt/bundle\\',
+      );
+      expect(
+        UpdateInApp.normalizeDirPathForTest('/opt/bundle///', isWindows: false),
+        '/opt/bundle',
+      );
+      expect(
+        UpdateInApp.normalizeDirPathForTest(r'C:\opt\bundle\\', isWindows: true),
+        r'C:\opt\bundle',
+      );
+      expect(
+        UpdateInApp.normalizeDirPathForTest(r'C:\', isWindows: true),
+        r'C:\',
+      );
+    });
   });
 
   group('Linux 预检 checkLinuxInAppUpdate', () {

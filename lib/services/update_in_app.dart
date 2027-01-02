@@ -291,17 +291,27 @@ class UpdateInApp {
     return null;
   }
 
-  static String _normalizeDirPath(String path) {
+  static String _normalizeDirPath(String path, {bool? isWindows}) {
+    final bool windows = isWindows ?? Platform.isWindows;
     String normalized = path;
-    while (normalized.length > 1 &&
-        (normalized.endsWith('/') || normalized.endsWith('\\'))) {
-      if (normalized.length == 3 && normalized[1] == ':') {
+    while (normalized.length > 1) {
+      final bool trailingSep =
+          normalized.endsWith('/') || (windows && normalized.endsWith('\\'));
+      if (!trailingSep) {
+        break;
+      }
+      if (windows && normalized.length == 3 && normalized[1] == ':') {
         break;
       }
       normalized = normalized.substring(0, normalized.length - 1);
     }
     return normalized;
   }
+
+  /// 仅测试用：验证不同平台下目录末尾分隔符规范化（Linux 保留字面 `\`）。
+  @visibleForTesting
+  static String normalizeDirPathForTest(String path, {bool? isWindows}) =>
+      _normalizeDirPath(path, isWindows: isWindows);
 
   /// 用真实探针文件创建并立即删除的方式检测目录是否可写，避免只读挂载、
   /// ACL 等场景下权限位误判。探针文件名带 pid/时间戳/序号，finally 清理。

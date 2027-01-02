@@ -611,7 +611,10 @@ download_and_verify_tarball() {
       rm -f "$cand" 2>/dev/null || true
       continue
     fi
-    actual="$(compute_sha256 "$cand")"
+    if ! actual="$(compute_sha256 "$cand")" || [ -z "$actual" ]; then
+      rm -f "$cand" 2>/dev/null || true
+      continue
+    fi
 
     if [ -n "$expected_sha256" ]; then
       if [ "$actual" = "$expected_sha256" ]; then

@@ -597,6 +597,42 @@ download_and_verify_tarball "1.13.0" ${_shellQuote(_toBashPath(destFile.path))} 
       expect(singleOpRes.exitCode, isNot(0));
       expect(destFile.existsSync(), isFalse);
       expect(outDir.listSync(), isEmpty);
+
+      // 场景 3：无期望摘要且 sha256sum 返回非零时（即使在 || 关闭 set -e 下），
+      // 绝不能把两个空摘要误判为“双来源一致”而放行未校验的包。
+      final Directory failingShaBin = Directory('${tmp.path}${Platform.pathSeparator}fail_sha_bin')
+        ..createSync(recursive: true);
+      final String failingShaBinBash = _toBashPath(failingShaBin.path);
+      final ProcessResult prepFailSha = runBash('''
+set -eu
+cat > ${_shellQuote(failingShaBinBash)}/sha256sum <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod +x ${_shellQuote(failingShaBinBash)}/sha256sum
+''');
+      expect(prepFailSha.exitCode, 0, reason: '构造失败 sha256sum 替身失败: ${prepFailSha.stderr}');
+
+      final ProcessResult failShaRes = runBash('''
+set -eu
+export PATH=${_shellQuote(failingShaBinBash)}:"\$PATH"
+APEX_INSTALL_SOURCE_ONLY=1 source ${_shellQuote(installScriptBash)}
+tarball_candidates() {
+  printf '%s\\t%s\\n' "gh-proxy" ${_shellQuote(_toBashPath(pkg1.path))}
+  printf '%s\\t%s\\n' "xget" ${_shellQuote(_toBashPath(pkg2.path))}
+}
+fetch_url() {
+  cp "\$1" "\$2"
+}
+if download_and_verify_tarball "1.13.0" ${_shellQuote(_toBashPath(destFile.path))} ""; then
+  exit 0
+else
+  exit 1
+fi
+''');
+      expect(failShaRes.exitCode, isNot(0), reason: '摘要计算失败时绝不能放行候选包');
+      expect(destFile.existsSync(), isFalse);
+      expect(outDir.listSync(), isEmpty);
     });
 
     test('APEX_TARBALL + APEX_SHA256 端到端校验通过与失败', () {
@@ -612,9 +648,28 @@ download_and_verify_tarball "1.13.0" ${_shellQuote(_toBashPath(destFile.path))} 
       final Directory fakeHome = Directory('${tmp.path}${Platform.pathSeparator}home')..createSync();
       final Directory prefixDir = Directory('${tmp.path}${Platform.pathSeparator}opt${Platform.pathSeparator}apexduanju');
 
+      // 前置返回 x86_64 的 uname 替身，保证 Apple Silicon / ARM Linux 宿主也能跑通安装端到端测试。
+      final Directory fakeUnameBin = Directory('${tmp.path}${Platform.pathSeparator}uname_x64_bin')
+        ..createSync(recursive: true);
+      final String fakeUnameBinBash = _toBashPath(fakeUnameBin.path);
+      final ProcessResult prepUname = runBash('''
+set -eu
+real_uname="\$(command -v uname)"
+cat > ${_shellQuote(fakeUnameBinBash)}/uname <<EOF
+#!/bin/sh
+if [ "\\\${1:-}" = "-m" ]; then
+  echo x86_64
+  exit 0
+fi
+exec "\$real_uname" "\\\$@"
+EOF
+chmod +x ${_shellQuote(fakeUnameBinBash)}/uname
+''');
+      expect(prepUname.exitCode, 0, reason: '构造 uname 替身失败: ${prepUname.stderr}');
+
       // 1) 正确 APEX_SHA256（带大写与 sha256: 前缀）应安装成功。
       final ProcessResult okRes = runBash(
-        'bash ${_shellQuote(installScriptBash)}',
+        'export PATH=${_shellQuote(fakeUnameBinBash)}:"\$PATH"; bash ${_shellQuote(installScriptBash)}',
         environment: <String, String>{
           'HOME': _toBashPath(fakeHome.path),
           'XDG_DATA_HOME': _toBashPath('${fakeHome.path}${Platform.pathSeparator}share'),
@@ -636,7 +691,7 @@ download_and_verify_tarball "1.13.0" ${_shellQuote(_toBashPath(destFile.path))} 
         marker: 'offline-1.14.0',
       );
       final ProcessResult badRes = runBash(
-        'bash ${_shellQuote(installScriptBash)}',
+        'export PATH=${_shellQuote(fakeUnameBinBash)}:"\$PATH"; bash ${_shellQuote(installScriptBash)}',
         environment: <String, String>{
           'HOME': _toBashPath(fakeHome.path),
           'XDG_DATA_HOME': _toBashPath('${fakeHome.path}${Platform.pathSeparator}share'),
@@ -646,6 +701,7 @@ download_and_verify_tarball "1.13.0" ${_shellQuote(_toBashPath(destFile.path))} 
         },
       );
       expect(badRes.exitCode, isNot(0));
+      expect(badRes.stderr as String, contains('SHA-256'));
       expect(
         File('${prefixDir.path}${Platform.pathSeparator}version.txt').readAsStringSync().trim(),
         'offline-1.13.0',
@@ -657,7 +713,7 @@ download_and_verify_tarball "1.13.0" ${_shellQuote(_toBashPath(destFile.path))} 
         '${tmp.path}${Platform.pathSeparator}opt${Platform.pathSeparator}pipe_install',
       );
       final ProcessResult pipeRes = runBash(
-        'bash < ${_shellQuote(installScriptBash)}',
+        'export PATH=${_shellQuote(fakeUnameBinBash)}:"\$PATH"; bash < ${_shellQuote(installScriptBash)}',
         environment: <String, String>{
           'HOME': _toBashPath(fakeHome.path),
           'XDG_DATA_HOME': _toBashPath('${fakeHome.path}${Platform.pathSeparator}share'),
