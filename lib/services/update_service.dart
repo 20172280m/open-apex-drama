@@ -112,6 +112,11 @@ class UpdateService {
     /// 测试注入用；Android 按设备 ABI 选包的架构 token。默认查设备
     /// 通道，查不到（非 Android、无通道）走 arm64 历史行为。
     @visibleForTesting String? androidAbiTokenOverride,
+
+    /// 测试注入用；Linux 按 CPU 架构选包的标识（如 `'x64'` / `'arm64'` /
+    /// `'armv7'` / `'riscv64'`）。默认在 Linux 上按 `dart:ffi` 的
+    /// `Abi.current()` 判定，非 Linux 宿主走 x64 历史行为。
+    @visibleForTesting String? linuxArchOverride,
   }) async {
     if (!isSupported) {
       return null;
@@ -128,6 +133,11 @@ class UpdateService {
         androidAbiToken = null;
       }
     }
+    final String? linuxArch =
+        linuxArchOverride ??
+        (target == UpdateTarget.linux
+            ? UpdateManifest.currentLinuxArchToken()
+            : null);
     if (useCache) {
       final UpdateInfo? cached = await _readCache(currentVersion, channel);
       if (cached != null) {
@@ -156,6 +166,7 @@ class UpdateService {
               channel,
               target,
               androidAbiToken: androidAbiToken,
+              linuxArch: linuxArch,
             )
           : await _checkViaApi(
               currentVersion,
@@ -163,6 +174,7 @@ class UpdateService {
               channel,
               target,
               androidAbiToken: androidAbiToken,
+              linuxArch: linuxArch,
             );
       return info;
     } catch (error) {
@@ -175,6 +187,7 @@ class UpdateService {
         target: target,
         manifestUrls: manifestUrls,
         androidAbiToken: androidAbiToken,
+        linuxArch: linuxArch,
       );
       if (reached) {
         return info;
@@ -204,6 +217,7 @@ class UpdateService {
     UpdateChannel channel,
     UpdateTarget target, {
     String? androidAbiToken,
+    String? linuxArch,
   }) async {
     final HttpClient client = HttpClient()..connectionTimeout = _apiTimeout;
     try {
@@ -243,7 +257,12 @@ class UpdateService {
           UpdateManifest.isNewerVersion(latest, currentVersion);
       final List<dynamic>? assets = json['assets'] as List<dynamic>?;
       final String url = _trustedUrl(
-        _pickApkUrl(assets, target, androidAbiToken: androidAbiToken),
+        _pickApkUrl(
+          assets,
+          target,
+          androidAbiToken: androidAbiToken,
+          linuxArch: linuxArch,
+        ),
         version: latest,
         fallback: _releasePageUrl(),
       );
@@ -274,6 +293,7 @@ class UpdateService {
     UpdateChannel channel,
     UpdateTarget target, {
     String? androidAbiToken,
+    String? linuxArch,
   }) async {
     final HttpClient client = HttpClient()..connectionTimeout = _apiTimeout;
     try {
@@ -338,6 +358,7 @@ class UpdateService {
         assets,
         target,
         androidAbiToken: androidAbiToken,
+        linuxArch: linuxArch,
       );
       final String tagPage =
           'https://github.com/$_owner/$_repo/releases/tag/v$bestVersion';
@@ -374,6 +395,7 @@ class UpdateService {
     required UpdateTarget target,
     List<String>? manifestUrls,
     String? androidAbiToken,
+    String? linuxArch,
   }) async {
     final Map<String, dynamic>? json = await _fetchManifest(manifestUrls);
     if (json == null) {
@@ -387,26 +409,35 @@ class UpdateService {
       entry.version,
       currentVersion,
     );
+    final String effectiveLinuxArch =
+        linuxArch ?? UpdateManifest.linuxX64Arch;
     // 清单来自镜像，里面的 `downloads` 覆盖值不可信：只认本仓库该版本
-    // 的 Release 资产，否则一律按命名规则拼装。
+    // 的 Release 资产，否则一律按命名规则拼装；非 x64 Linux 直接回退
+    // 该版本的 Release 页面，不拼接也不采纳 `linux-x64` 覆盖值。
     final String built = UpdateManifest.assetUrl(
       owner: _owner,
       repo: _repo,
       version: entry.version,
       target: target,
       androidAbi: androidAbiToken ?? 'arm64-v8a',
+      linuxArch: effectiveLinuxArch,
     );
     // 清单显式 `downloads.android-arm64` 只对 arm64 设备成立；32 位
     // 设备跳过它，用按 ABI 拼出的 armeabi 地址。
     final bool arm64ExplicitMismatch =
         target == UpdateTarget.android &&
         androidAbiToken == 'armeabi-v7a';
+    final String? explicit = arm64ExplicitMismatch
+        ? null
+        : entry.downloadFor(
+            target: target,
+            linuxArch: effectiveLinuxArch,
+          );
     final UpdateInfo info = UpdateInfo(
       version: entry.version,
       notes: entry.notes,
       downloadUrl: _trustedUrl(
-        (arm64ExplicitMismatch ? null : entry.downloadFor(target: target)) ??
-            built,
+        explicit ?? built,
         version: entry.version,
         fallback: built,
       ),
@@ -650,6 +681,7 @@ class UpdateService {
     List<dynamic>? assets,
     UpdateTarget target, {
     String? androidAbiToken,
+    String? linuxArch,
   }) {
     if (assets == null || assets.isEmpty) {
       return _releasePageUrl();
@@ -657,15 +689,16 @@ class UpdateService {
     return switch (target) {
       UpdateTarget.windows => _pickWindowsAssetUrl(assets),
       UpdateTarget.macos => _pickMacosAssetUrl(assets),
-      UpdateTarget.linux => _pickLinuxAssetUrl(assets),
+      UpdateTarget.linux => _pickLinuxAssetUrl(assets, linuxArch: linuxArch),
       UpdateTarget.ios => _pickIosAssetUrl(assets),
       UpdateTarget.android =>
         _pickAndroidApkUrl(assets, abiToken: androidAbiToken),
     };
   }
 
-  /// Linux 资产筛选：只认名称含 `linux-x64` 的 tar.gz（发布命名约定
-  /// `ApexDrama-<版本>-linux-x64.tar.gz`），找不到就回退 release 页面。
+  /// Linux 资产筛选：仅 x64 设备认名称含 `linux-x64` 的 tar.gz（发布命名约定
+  /// `ApexDrama-<版本>-linux-x64.tar.gz`）；非 x64 设备（arm64 / armv7 /
+  /// riscv64 等）或找不到时直接回退 release 页面。
   ///
   /// 与 macOS 一样不能宽松到「任意 tar.gz 都算」：仓库里的源码包也是
   /// tar.gz，下回来只会得到一个解不出安装目录的包。Windows / macOS 用户
@@ -673,7 +706,14 @@ class UpdateService {
   ///
   /// 拿到地址后由 [UpdatePrompt] 下载，再交给随包的 `data/update.sh`
   /// 替换安装目录——Linux 没有「系统安装器」可交合。
-  static String _pickLinuxAssetUrl(List<dynamic> assets) {
+  static String _pickLinuxAssetUrl(
+    List<dynamic> assets, {
+    String? linuxArch,
+  }) {
+    final String effectiveArch = linuxArch ?? UpdateManifest.linuxX64Arch;
+    if (!UpdateManifest.isSupportedLinuxArch(effectiveArch)) {
+      return _releasePageUrl();
+    }
     for (final dynamic asset in assets) {
       final Map<String, dynamic> a = asset as Map<String, dynamic>;
       final String name = (a['name'] as String?) ?? '';
@@ -687,6 +727,13 @@ class UpdateService {
     }
     return _releasePageUrl();
   }
+
+  /// 仅测试用：暴露 [Linux 资产筛选][_pickLinuxAssetUrl]，理由同 macOS。
+  @visibleForTesting
+  static String pickLinuxAssetUrlForTest(
+    List<dynamic> assets, {
+    String? linuxArch,
+  }) => _pickLinuxAssetUrl(assets, linuxArch: linuxArch);
 
   /// macOS 资产筛选：只认名称含 `macos` 的 zip（发布命名约定
   /// `ApexDrama-<版本>-macos-universal.zip`），找不到就回退 release 页面。

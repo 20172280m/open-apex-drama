@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:ffi' show Abi;
 import 'dart:io';
 
 import 'package:apexduanju/services/update_manifest.dart';
@@ -82,6 +83,18 @@ void main() {
         entry?.downloadFor(target: UpdateTarget.linux),
         'https://example.com/linux.tar.gz',
       );
+      expect(
+        entry?.downloadFor(target: UpdateTarget.linux, linuxArch: 'arm64'),
+        isNull,
+      );
+      expect(
+        entry?.downloadFor(target: UpdateTarget.linux, linuxArch: 'armv7'),
+        isNull,
+      );
+      expect(
+        entry?.downloadFor(target: UpdateTarget.linux, linuxArch: 'riscv64'),
+        isNull,
+      );
       expect(entry?.downloadFor(target: UpdateTarget.android), isNull);
       expect(entry?.downloadFor(target: UpdateTarget.macos), isNull);
       expect(entry?.downloadFor(target: UpdateTarget.ios), isNull);
@@ -133,6 +146,39 @@ void main() {
         'https://github.com/o/r/releases/download/v1.5.1/'
         'ApexDrama-1.5.1-linux-x64.tar.gz',
       );
+      expect(
+        UpdateManifest.assetNameOrNull(
+          version: '1.5.1',
+          target: UpdateTarget.linux,
+          linuxArch: 'x64',
+        ),
+        'ApexDrama-1.5.1-linux-x64.tar.gz',
+      );
+    });
+
+    test('Linux 非 x64 架构不拼 linux-x64 包地址，直接回退 Release 页', () {
+      for (final String arch in <String>['arm64', 'armv7', 'riscv64', 'ia32']) {
+        expect(
+          UpdateManifest.assetNameOrNull(
+            version: '1.5.1',
+            target: UpdateTarget.linux,
+            linuxArch: arch,
+          ),
+          isNull,
+          reason: arch,
+        );
+        expect(
+          UpdateManifest.assetUrl(
+            owner: 'o',
+            repo: 'r',
+            version: '1.5.1',
+            target: UpdateTarget.linux,
+            linuxArch: arch,
+          ),
+          'https://github.com/o/r/releases/tag/v1.5.1',
+          reason: arch,
+        );
+      }
     });
 
     test('iOS 用未签名 IPA，下划线连版本号、不带 v 前缀', () {
@@ -154,6 +200,45 @@ void main() {
         ),
         'https://github.com/o/r/releases/download/v1.5.1/'
         'ApexDrama-v1.5.1-armeabi-v7a.apk',
+      );
+    });
+  });
+
+  group('Linux 架构探测与 Release 页', () {
+    test('currentLinuxArchToken 按 Abi 区分 x64 与非 x64', () {
+      expect(
+        UpdateManifest.currentLinuxArchToken(abi: Abi.linuxX64),
+        UpdateManifest.linuxX64Arch,
+      );
+      expect(UpdateManifest.currentLinuxArchToken(abi: Abi.linuxArm64), 'arm64');
+      expect(UpdateManifest.currentLinuxArchToken(abi: Abi.linuxArm), 'armv7');
+      expect(
+        UpdateManifest.currentLinuxArchToken(abi: Abi.linuxRiscv64),
+        'riscv64',
+      );
+      expect(UpdateManifest.currentLinuxArchToken(abi: Abi.linuxIA32), 'ia32');
+      expect(
+        UpdateManifest.currentLinuxArchToken(abi: Abi.linuxRiscv32),
+        'riscv32',
+      );
+    });
+
+    test('isSupportedLinuxArch 仅接受 x64', () {
+      expect(UpdateManifest.isSupportedLinuxArch('x64'), isTrue);
+      expect(UpdateManifest.isSupportedLinuxArch('arm64'), isFalse);
+      expect(UpdateManifest.isSupportedLinuxArch('armv7'), isFalse);
+      expect(UpdateManifest.isSupportedLinuxArch('riscv64'), isFalse);
+      expect(UpdateManifest.isSupportedLinuxArch(''), isFalse);
+    });
+
+    test('releasePageUrl 支持 latest 与指定版本 tag 页', () {
+      expect(
+        UpdateManifest.releasePageUrl(owner: 'o', repo: 'r'),
+        'https://github.com/o/r/releases/latest',
+      );
+      expect(
+        UpdateManifest.releasePageUrl(owner: 'o', repo: 'r', version: '1.14.0'),
+        'https://github.com/o/r/releases/tag/v1.14.0',
       );
     });
   });

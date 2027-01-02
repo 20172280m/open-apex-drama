@@ -5,12 +5,14 @@
 #   update.sh <tar.gz> [安装目录] [等待退出的进程号]
 #
 # 由应用以 detached 方式拉起。顺序刻意是「能失败的都先做完」：
-#   1) 校验包、解压到安装目录旁的暂存目录并检查内容；
+#   1) 检查运行环境（拒绝 AppImage/Flatpak/Snap）与目录写权限，校验包并
+#      解压到安装目录旁的暂存目录检查内容；
 #   2) 等旧进程退出（最多 WAIT_TIMEOUT 秒）；
 #   3) 旧目录改名备份 → 暂存目录改名为安装目录 → 删备份；
 #   4) RELAUNCH=1 时重新拉起应用。
-# 所以包损坏、磁盘不够、目录没权限都发生在旧版本还完好的时候；改名这一
-# 步失败会把备份放回去，不会留下「两个目录都跑不起来」的状态。
+# 所以包损坏、磁盘不够、目录没权限、沙箱打包环境都发生在旧版本还完好的
+# 时候，并会清理拷入安装目录的暂存残包 apexduanju.update.tar.gz；改名
+# 这一步失败会把备份放回去，不会留下「两个目录都跑不起来」的状态。
 #
 # 环境变量：
 #   RELAUNCH=0       替换完不自动重新打开应用（默认 1）
@@ -35,9 +37,12 @@ RELAUNCH="${RELAUNCH:-1}"
 
 # 脚本固定在 <安装目录>/data/ 下，所以不带参数时按脚本位置反推安装目录。
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
-APP_DIR="$(readlink -f "${APP_DIR_ARG:-$(dirname "$SCRIPT_DIR")}")"
+RAW_APP_DIR="${APP_DIR_ARG:-$(dirname "$SCRIPT_DIR")}"
+APP_DIR="$(readlink -f "$RAW_APP_DIR" 2>/dev/null || printf '%s' "$RAW_APP_DIR")"
 APP_PARENT="$(dirname "$APP_DIR")"
 APP_NAME="$(basename "$APP_DIR")"
+TARBALL_REAL="$(readlink -f "$TARBALL" 2>/dev/null || printf '%s' "$TARBALL")"
+EXPECTED_STAGED="$APP_DIR/apexduanju.update.tar.gz"
 
 # 日志放在安装目录的父级：替换过程中安装目录本身会被改名，日志不能跟着走。
 LOG_FILE="${APEX_UPDATE_LOG:-$APP_PARENT/$APP_NAME-update.log}"
@@ -57,10 +62,19 @@ die() {
 }
 
 STAGING=""
+REPLACED=0
 cleanup() {
   # 成功路径上暂存目录已被改名为安装目录，这里什么都不做。
   if [ -n "$STAGING" ] && [ -d "$STAGING" ]; then
     rm -rf "$STAGING" 2>/dev/null || true
+  fi
+  # 替换未完成时清理应用内更新拷入安装目录的暂存包，避免残留；
+  # 仅当规范路径严格等于 <APP_DIR>/apexduanju.update.tar.gz 时才删除，
+  # 避免误删用户手动传入的外部 tar.gz 文件。
+  if [ "$REPLACED" -eq 0 ] && [ -n "$TARBALL_REAL" ] &&
+    [ "$TARBALL_REAL" = "$EXPECTED_STAGED" ] &&
+    { [ -f "$TARBALL_REAL" ] || [ -L "$TARBALL_REAL" ]; }; then
+    rm -f "$TARBALL_REAL" 2>/dev/null || true
   fi
 }
 trap cleanup EXIT
@@ -68,9 +82,20 @@ trap cleanup EXIT
 log "开始：包=$TARBALL 安装目录=$APP_DIR 等待进程=${WAIT_PID:-无}"
 
 # ---- 1. 前置检查（这一步失败，应用还在跑，用户无感）----
+if [ -n "${APPIMAGE:-}" ]; then
+  die "检测到 AppImage 打包环境，不支持应用内更新"
+fi
+if [ -n "${FLATPAK_ID:-}" ]; then
+  die "检测到 Flatpak 打包环境，不支持应用内更新"
+fi
+if [ -n "${SNAP:-}" ]; then
+  die "检测到 Snap 打包环境，不支持应用内更新"
+fi
+
 [ -f "$TARBALL" ] || die "找不到更新包 $TARBALL"
 [ -s "$TARBALL" ] || die "更新包是空文件 $TARBALL"
 [ -d "$APP_DIR" ] || die "安装目录不存在 $APP_DIR"
+[ -w "$APP_DIR" ] || die "安装目录不可写 $APP_DIR"
 [ -w "$APP_PARENT" ] || die "安装目录的父目录不可写 $APP_PARENT"
 
 # 暂存目录与安装目录必须同文件系统：跨文件系统的 mv 不是 rename 而是
@@ -162,6 +187,7 @@ if ! mv "$NEW_ROOT" "$APP_DIR"; then
   fi
   die "新版本无法就位，且恢复失败；旧版本在 $BACKUP"
 fi
+REPLACED=1
 log "已切换到新版本"
 
 # 备份删除只是回收磁盘：失败不影响新版本运行。
